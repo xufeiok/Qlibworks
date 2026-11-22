@@ -496,25 +496,409 @@ class FactorReportGenerator:
         fig.update_layout(height=350, margin=dict(l=40, r=40, t=40, b=40), showlegend=False)
         return fig.to_html(include_plotlyjs=False, full_html=False)
 
+    @staticmethod
+    def _bivariate_layer_cols(df: pd.DataFrame) -> list:
+        """提取因子层收益列 q0_mean..q{N-1}_mean，按层号排序（排除 qN_mean 别名）。"""
+        cols = []
+        for c in df.columns:
+            if len(c) >= 3 and c[0] == 'q' and c[1].isdigit() and c.endswith('_mean'):
+                cols.append(c)
+        return sorted(cols, key=lambda c: int(c[1:-5]))
+
     def _bivariate_plot(self, df: pd.DataFrame) -> str:
-        """双变量分组柱状图。"""
+        """市值 × 因子层 双变量分组热力图。
+
+        行=市值组（从小到大），列=因子层（Q1 因子值最低 → Q5 最高），
+        格值为该组合的标签平均收益（未年化、未扣费）。横向同一行即控制市值
+        后因子自身的分层形态，可直接读出行内 Q1→Q5 是否单调。
+        """
         if df.empty:
             return ''
-        fig = go.Figure()
-        fig.add_trace(go.Bar(
-            x=[f'Q{g+1}' for g in df['primary_group']],
-            y=(df['ls_return'].values * 100).tolist(),
-            marker_color=px.colors.sequential.Viridis[:len(df)],
-            text=[f'{v:.4f}%' for v in (df['ls_return'].values * 100).tolist()],
-            textposition='outside',
+        layer_cols = self._bivariate_layer_cols(df)
+        if not layer_cols:
+            return ''
+        z = (df[layer_cols].apply(pd.to_numeric, errors='coerce')
+             .fillna(0).values * 100).tolist()
+        y_labels = [f'市值Q{int(g) + 1}' for g in df['primary_group']]
+        x_labels = [f'因子Q{int(c[1:-5]) + 1}' for c in layer_cols]
+        text = [[f'{v:.3f}%' for v in row] for row in z]
+        fig = go.Figure(go.Heatmap(
+            z=z, x=x_labels, y=y_labels,
+            text=text, texttemplate='%{text}',
+            colorscale='RdBu_r', zmid=0,
+            colorbar=dict(title='平均收益(%)'),
+            hovertemplate='%{y} × %{x}<br>%{text}<extra></extra>',
         ))
         fig.update_layout(
-            title='双变量分组（先按市值分5组，再按因子二次分层）',
-            xaxis_title='市值分组（从小到大）',
-            yaxis_title='组内多空收益 (%)',
+            title='双变量分组：市值 × 因子层 平均收益（先控市值，再按因子分层）',
+            xaxis_title='因子分层（Q1 因子值最低 → Q5 最高）',
+            yaxis_title='市值分组（从小到大）',
             height=350, margin=dict(l=40, r=40, t=40, b=40),
         )
         return fig.to_html(include_plotlyjs=False, full_html=False)
+
+    # ── 结论速览：纯 Alpha / 有效环境 / 稳定性 / 成本 / 有效期 ──
+
+    @staticmethod
+    def _safe(v, default=np.nan):
+        import math
+        if v is None:
+            return default
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            return default
+        return v
+
+    # ── 经验基准分档（A 股截面因子、5 日持有；仅供参考，非系统硬阈值） ──
+    @staticmethod
+    def _grade(kind: str, value):
+        """按行业经验区间给出 (档位文字, 颜色)。数值口径见 _metric_guide_section。"""
+        import math
+        if value is None or (isinstance(value, float) and (math.isnan(value) or math.isinf(value))):
+            return ("数据不足", "#94a3b8")
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return ("数据不足", "#94a3b8")
+        a = abs(v)
+        if kind == "ic":
+            if a < 0.02: return ("很弱/接近无效", "#94a3b8")
+            if a < 0.03: return ("偏弱", "#d97706")
+            if a < 0.05: return ("可用", "#f59e0b")
+            if a < 0.08: return ("较好", "#059669")
+            return ("强", "#047857")
+        if kind == "icir_nw":
+            if a < 0.5: return ("不足", "#dc2626")
+            if a < 1.0: return ("偏弱", "#d97706")
+            if a < 2.0: return ("良好", "#059669")
+            return ("强", "#047857")
+        if kind == "win_rate":
+            if v < 0.50: return ("偏弱", "#dc2626")
+            if v < 0.55: return ("中性", "#d97706")
+            if v < 0.60: return ("偏好", "#059669")
+            return ("稳定", "#047857")
+        if kind == "mono_rank":
+            if a < 0.2: return ("弱", "#dc2626")
+            if a < 0.3: return ("一般", "#d97706")
+            if a < 0.5: return ("较好", "#059669")
+            return ("强", "#047857")
+        if kind == "ls_sharpe":
+            if v < 0.5: return ("弱", "#dc2626")
+            if v < 1.0: return ("可接受", "#d97706")
+            if v < 1.5: return ("良好", "#059669")
+            return ("强", "#047857")
+        if kind == "ls_ann":
+            if v <= 0: return ("扣费后无超额", "#dc2626")
+            if v < 5: return ("偏弱", "#d97706")
+            if v < 10: return ("可接受", "#f59e0b")
+            return ("较好", "#059669")
+        if kind == "mdd":
+            if a <= 10: return ("可控", "#059669")
+            if a <= 20: return ("偏大", "#d97706")
+            return ("偏大/差", "#dc2626")
+        if kind == "turnover":
+            if v < 0.20: return ("低换手", "#059669")
+            if v < 0.40: return ("中等", "#d97706")
+            return ("偏高(成本敏感)", "#dc2626")
+        if kind == "half_life":
+            if v <= 5: return ("短周期信号", "#d97706")
+            if v <= 20: return ("中短周期", "#f59e0b")
+            if v <= 60: return ("中长周期", "#059669")
+            return ("信号持久", "#047857")
+        return ("—", "#94a3b8")
+
+    def _metric_guide_section(self, label_expr: Optional[str],
+                              eval_period: Optional[dict],
+                              preprocess_info: Optional[dict]) -> str:
+        """顶部可折叠的“指标口径与计算方式”说明，公式与源码实现保持一致。"""
+        label_txt = label_expr if label_expr else "N/A"
+        period_txt = "N/A"
+        if eval_period:
+            period_txt = f"{eval_period.get('start', 'N/A')} ~ {eval_period.get('end', 'N/A')}"
+        prep = "；".join(f"{k}={v}" for k, v in (preprocess_info or {}).items()) or "N/A"
+
+        groups = [
+            ("标签与样本", [
+                ("标签（预测目标）", f"{label_txt}，即 T+1 开盘买入、持有至 T+5 收盘的 5 日收益。IC 主口径在行业+市值中性化后的残差标签上计算，原始收益 IC 仅作参考并列。"),
+                ("截面与频率", "每个交易日横截面上对全部可交易股票计算因子值与未来收益的相关性，再把日 IC 跨交易日汇总为均值/波动等统计量。"),
+                ("样本预处理", f"{prep}（去极值 / 标准化 / 中性化方式）。"),
+            ]),
+            ("IC 类指标", [
+                ("IC（RankIC）", "每日截面因子排名与收益排名的 Spearman 秩相关（先各自排序再算 Pearson 相关）；报告 IC 均值为日 IC 序列的算术平均。取值 [-1,1]，绝对值越大预测力越强。"),
+                ("IC 标准差", "日 IC 序列的样本标准差，衡量预测力的日间波动，越小越稳定。"),
+                ("ICIR（年化）", "IC 均值 / IC 标准差 × √252（日频年化因子 252）；未修正自相关，5 日重叠标签下会系统性偏高。"),
+                ("ICIR_NW（自相关修正）", "用 Newey-West HAC 稳健标准误替换普通标准差后再年化，修正重叠标签自相关造成的高估，更保守、更可信，是稳定性主参考。"),
+                ("IC 胜率", "IC 与因子方向同号的交易日占比：正因子统计 IC>0，负向反转因子统计 IC<0。"),
+                ("IC > 0 占比", "IC 为正的交易日比例（不随因子方向翻转）。"),
+                ("t 统计量", "单样本 t 检验，判断日 IC 均值是否显著异于 0；|t|>2 约对应 p<0.05。"),
+            ]),
+            ("分层与多空", [
+                ("单调性得分(符号)", "逐日比较相邻分组收益的涨跌方向，方向一致天数占比的均值，[-1,1]；只看方向、不看差值大小。"),
+                ("单调性秩相关", "分组序号与各组平均收益的 Spearman 秩相关，[-1,1]，对组间收益差值大小敏感；±1 为严格单调，0 为无排序规律。"),
+                ("多空年化收益", "最高组(Q10) 减最低组(Q1) 的日收益，转日频等效后 ×252；毛口径未扣费，净口径已扣双边滑点+冲击成本。"),
+                ("年化波动", "日频等效多空收益标准差 × √252。"),
+                ("夏普比率", "年化收益 / 年化波动；净夏普基于扣费后收益，毛夏普为未扣费理论值。"),
+                ("最大回撤", "累计净值相对历史峰值的最大回落幅度（负值，单位 %）。"),
+            ]),
+            ("风险与稳定性", [
+                ("VaR (95%/99%)", "多空日收益分布的 5%/1% 分位数，正常/极端情景下的最大单日损失；负值代表亏损。"),
+                ("CVaR (95%/99%)", "超过 VaR 的尾部交易日平均损失，比 VaR 更能反映极端尾部风险。"),
+                ("IC 半衰期", "IC 序列自相关系数衰减到 50% 所需的交易日数；越短信号衰减越快、调仓需越频繁。"),
+                ("滚动 ICIR", "252 日滚动窗口内 IC 均值/标准差年化；均值衡量持续强度，标准差衡量时序稳定性（越低越稳）。"),
+                ("换手率", "月内组合成分股相对上月的变更比例（Jaccard 距离）均值；越高交易成本侵蚀越多。"),
+            ]),
+        ]
+
+        parts = [f'<details class="guide" open>',
+                 '<summary>📖 指标口径与计算方式（回顾每个指标怎么算的）</summary>',
+                 f'<div style="margin-top:6px;font-size:12px;color:#64748b;">评测区间：{period_txt}　|　下方公式与本系统源码实现一致；经验档位见各模块“怎么看”提示。</div>',
+                 '<div class="guide-grid">']
+        for gname, items in groups:
+            parts.append(f'<div><div style="font-weight:700;color:#1a365d;margin:6px 0 2px;">{gname}</div>')
+            for name, desc in items:
+                parts.append(f'<div class="guide-item"><span class="g-name">{name}</span>：<span class="g-formula">{desc}</span></div>')
+            parts.append('</div>')
+        parts.append('</div></details>')
+        return "".join(parts)
+
+    def _benchmark_table(self, ic_stats: dict, ls_stats: dict,
+                         turnover_stats: Optional[dict],
+                         thresholds_info: Optional[dict]) -> str:
+        """核心指标“本因子值 / 经验档位 / 系统判定线”对照表。"""
+        th = thresholds_info or {}
+        def _line(key, default):
+            return th.get(key, default)
+        # ls_ret 兼容小数比率(0.10)与百分数(10)两种传入口径
+        _ls_ret_line = _line('ls_ret', 10)
+        _ls_ret_line = _ls_ret_line * 100 if abs(_ls_ret_line) <= 1 else _ls_ret_line
+
+        ic_mean = ic_stats.get("ic_mean")
+        icir_nw = ic_stats.get("icir_nw") or ic_stats.get("icir")
+        win_rate = ic_stats.get("win_rate")
+        mono_rank = ic_stats.get("monotonicity_rank")
+        ls_ann = ls_stats.get("annual_return")
+        ls_sharpe = ls_stats.get("sharpe")
+        mdd = ls_stats.get("max_drawdown")
+        turnover = (turnover_stats or {}).get("avg_turnover")
+
+        rows = [
+            ("IC 均值(主口径)", self._fmt(ic_mean, ".4f"), "ic", ic_mean,
+             f"系统线 |IC|≥{_line('ic', 0.05)}（WorldQuant 交易价值线）"),
+            ("ICIR_NW", self._fmt(icir_nw, ".4f"), "icir_nw", icir_nw,
+             f"系统线 ≥{_line('icir', 1.0)}（AQR 最低可接受）；准入样本外 ≥0.5"),
+            ("IC 胜率", self._fmt_pct(win_rate), "win_rate", win_rate,
+             f"系统线 ≥{_line('win_rate', 0.55):.0%}"),
+            ("单调性秩相关", self._fmt(mono_rank, ".4f"), "mono_rank", mono_rank,
+             "参考线 |ρ|≥0.3 分层较好，≥0.5 强单调"),
+            ("多空净年化收益", f"{self._fmt(ls_ann, '.2f')}%", "ls_ann", ls_ann,
+             f"系统线 ≥{_ls_ret_line:.0f}%"),
+            ("多空夏普(净)", self._fmt(ls_sharpe, ".4f"), "ls_sharpe", ls_sharpe,
+             f"系统线 ≥{_line('ls_sharpe', 1.0)}"),
+            ("最大回撤", f"{self._fmt(mdd, '.2f')}%", "mdd", mdd,
+             "参考：绝对值越小越好；多空组合一般 -10% 内可控"),
+            ("平均换手率", self._fmt_pct(turnover), "turnover", turnover,
+             "参考：月均 <20% 低、20%~40% 中、>40% 成本敏感"),
+        ]
+
+        html = ['<div class="bench" style="background:#f8fafc;border-left-color:#94a3b8;">',
+                '<b>关键指标基准对照</b>（经验档位为 A 股截面因子通用参考，随股票池/周期/成本变化；“系统判定线”为本报告入库硬阈值）',
+                '<table class="bench-table" style="margin-top:8px;"><tr><th>指标</th><th>本因子</th><th>经验档位</th><th>系统判定线 / 参考</th></tr>']
+        for name, val, kind, raw, line in rows:
+            grade, color = self._grade(kind, raw)
+            html.append(
+                f'<tr><td>{name}</td><td><strong>{val}</strong></td>'
+                f'<td><span class="grade-pill" style="background:{color}1a;color:{color};">{grade}</span></td>'
+                f'<td style="color:#64748b;">{line}</td></tr>')
+        html.append('</table></div>')
+        return "".join(html)
+
+    def _build_verdict(self, ic_stats, ls_stats, scenario_results, control_results,
+                       ic_half_life, rolling_ic_stability, hpr_df, decay_df,
+                       turnover_stats=None):
+        """汇总四块结论，返回结论卡片行列表。
+
+        每条结论均基于本报告已算出的指标，阈值在注释中标注；数据缺失时明确写
+        "数据不足"，不做无依据推断。
+        """
+        ic_mean = self._safe(ic_stats.get("ic_mean"), 0.0) or 0.0
+        icir_nw = self._safe(ic_stats.get("icir_nw") or ic_stats.get("icir"), 0.0) or 0.0
+        win_rate = self._safe(ic_stats.get("win_rate"), 0.0) or 0.0
+        rank_mono = self._safe(ls_stats.get("monotonicity_rank"), 0.0) or 0.0
+        net_ret = self._safe(ls_stats.get("annual_return"), 0.0) or 0.0
+        gross_ret = self._safe(ls_stats.get("annual_return_gross"), net_ret) or net_ret
+        net_sharpe = self._safe(ls_stats.get("sharpe"), 0.0) or 0.0
+        mdd = self._safe(ls_stats.get("max_drawdown"), 0.0) or 0.0
+        turnover = self._safe((turnover_stats or {}).get("avg_turnover"), np.nan)
+
+        # 1) 纯 Alpha：残差因子（剔除市值+行业后）是否仍有独立预测力
+        residual = (control_results or {}).get("residual", {}) or {}
+        res_ic = self._safe(
+            (residual.get("residual_ic_stats") or residual.get("ic_stats") or {}).get("ic_mean"),
+            np.nan)
+        res_ls_raw = self._safe(
+            (residual.get("residual_ls_stats") or residual.get("ls_stats") or {}).get("annual_return"),
+            np.nan)
+        # 负 IC 因子按信号正确方向（反转）对齐多空收益，便于阅读
+        _ic_dir = 1.0 if (ic_mean or 0) >= 0 else -1.0
+        res_ls = res_ls_raw if np.isnan(res_ls_raw) else res_ls_raw * _ic_dir
+        if not np.isnan(res_ic):
+            if abs(res_ic) >= 0.02:
+                alpha_tag, alpha_color = "独立 Alpha 较强", "#059669"
+                alpha_note = (f"剔除市值/行业后残差 IC={res_ic:.4f}（|IC|={abs(res_ic):.4f}）、"
+                              f"按信号方向多空年化 {res_ls:.2f}%，收益主要来自因子本身而非风格暴露。")
+            elif abs(res_ic) >= 0.01:
+                alpha_tag, alpha_color = "部分独立 Alpha", "#d97706"
+                alpha_note = (f"剔除市值/行业后残差 IC={res_ic:.4f}（|IC|={abs(res_ic):.4f}）、"
+                              f"按信号方向多空年化 {res_ls:.2f}%，存在独立预测力，但仍含部分风格成分。")
+            else:
+                alpha_tag, alpha_color = "非纯 Alpha（偏风格暴露）", "#dc2626"
+                alpha_note = (f"剔除市值/行业后残差 IC={res_ic:.4f}，分层收益多由市值/行业等风格解释，"
+                              "需与风格因子搭配或进一步中性化。")
+        else:
+            alpha_tag, alpha_color, alpha_note = "数据不足", "#94a3b8", "缺少市值/行业控制变量数据，无法判定纯 Alpha 属性。"
+
+        # 2) 有效环境：分市值 / 牛熊 / 行业三段，统计有效占比
+        def _env_lines(df, bucket_col):
+            if df is None or df.empty:
+                return None, 0, 0
+            valid = df[df["ic_mean"].notna()] if "ic_mean" in df.columns else df
+            n = len(valid)
+            if n == 0:
+                return None, 0, 0
+            eff = int((valid["ic_mean"].abs() >= 0.02).sum())
+            rows = []
+            for _, r in valid.iterrows():
+                label = str(r[bucket_col])
+                # 牛熊分段带 period 时段，避免同名"熊市/震荡"重复混淆
+                if "period" in r and pd.notna(r.get("period")):
+                    label = f"{label}({str(r['period'])[:7]})"
+                rows.append(f"{label}: IC={r['ic_mean']:.4f} / 多空 {r.get('ls_ann_ret', np.nan):.2f}%")
+            return rows, eff, n
+
+        env_parts = []
+        env_ok, env_total = 0, 0
+        cap_rows, c_eff, c_n = _env_lines((scenario_results or {}).get("market_cap_ic"), "bucket")
+        if cap_rows:
+            env_parts.append("**分市值**：" + "；".join(cap_rows))
+            env_ok += c_eff; env_total += c_n
+        reg_rows, r_eff, r_n = _env_lines((scenario_results or {}).get("market_regime"), "regime")
+        if reg_rows:
+            env_parts.append("**牛熊/震荡**：" + "；".join(reg_rows))
+            env_ok += r_eff; env_total += r_n
+        sec_df = (scenario_results or {}).get("industry_sector")
+        if sec_df is not None and not sec_df.empty:
+            s_valid = sec_df[sec_df["ic_mean"].notna()]
+            s_eff = int((s_valid["ic_mean"].abs() >= 0.02).sum())
+            env_parts.append(f"**行业板块**：{len(s_valid)} 个板块中 {s_eff} 个 IC 达标")
+            env_ok += s_eff; env_total += len(s_valid)
+        if env_total == 0:
+            env_tag, env_color, env_note = "数据不足", "#94a3b8", "缺少场景分段数据，无法判断有效环境。"
+        else:
+            ratio = env_ok / env_total
+            if ratio >= 0.75:
+                env_tag, env_color = "环境普适性较好", "#059669"
+            elif ratio >= 0.5:
+                env_tag, env_color = "部分环境有效", "#d97706"
+            else:
+                env_tag, env_color = "环境依赖较强", "#dc2626"
+            env_note = f"{env_ok}/{env_total} 个分段环境 IC 达标（|IC|≥0.02）。" + " ".join(env_parts)
+
+        # 3) 稳定性：ICIR-NW / 胜率 / 秩相关单调性 / 滚动 ICIR 波动
+        rs = rolling_ic_stability or {}
+        rs_std = self._safe(rs.get("rolling_icir_std"), np.nan)
+        has_ic = bool(ic_stats) and ic_stats.get("ic_mean") is not None
+        stab_signals = []
+        if not has_ic:
+            stab_tag, stab_color, stab_note = "数据不足", "#94a3b8", "缺少 IC 统计数据，无法判断稳定性。"
+        else:
+            if abs(icir_nw) >= 1.0:
+                stab_signals.append("ICIR-NW 达标")
+            elif abs(icir_nw) >= 0.5:
+                stab_signals.append("ICIR-NW 偏弱")
+            else:
+                stab_signals.append("ICIR-NW 不足")
+            stab_signals.append(f"IC 胜率 {win_rate:.0%}")
+            stab_signals.append(f"分层秩相关 {rank_mono:.2f}")
+            if not np.isnan(rs_std):
+                stab_signals.append(f"滚动 ICIR 波动 {rs_std:.2f}")
+            strong = abs(icir_nw) >= 1.0 and win_rate >= 0.55 and abs(rank_mono) >= 0.3
+            weak = abs(icir_nw) < 0.5 or win_rate < 0.5 or abs(rank_mono) < 0.2
+            if strong:
+                stab_tag, stab_color = "较稳定", "#059669"
+            elif weak:
+                stab_tag, stab_color = "稳定性偏弱", "#dc2626"
+            else:
+                stab_tag, stab_color = "稳定性一般", "#d97706"
+            stab_note = "；".join(stab_signals) + "。"
+
+        # 4) 代价：净/毛收益差（交易成本侵蚀）+ 换手 + 回撤
+        cost_drag = gross_ret - net_ret
+        turnover_txt = "N/A" if np.isnan(turnover) else f"{turnover:.1%}"
+        has_ls = bool(ls_stats) and ls_stats.get("annual_return") is not None
+        if not has_ls:
+            cost_tag, cost_color, cost_note = "数据不足", "#94a3b8", "缺少多空收益数据，无法评估成本与回撤。"
+        else:
+            cost_parts = [
+                f"毛年化 {gross_ret:.2f}% → 净年化 {net_ret:.2f}%（成本侵蚀 {cost_drag:.2f}pct）",
+                f"净夏普 {net_sharpe:.2f}", f"最大回撤 {mdd:.2f}%", f"平均换手 {turnover_txt}",
+            ]
+            if net_ret <= 0:
+                cost_tag, cost_color = "扣费后无超额", "#dc2626"
+            elif gross_ret > 0 and cost_drag > gross_ret * 0.3:
+                cost_tag, cost_color = "成本侵蚀偏高", "#d97706"
+            else:
+                cost_tag, cost_color = "成本可接受", "#059669"
+            cost_note = "；".join(cost_parts) + "。"
+
+        # 5) 有效期：IC 半衰期 + 衰减保留率 + 最佳调仓周期
+        hl = ic_half_life or {}
+        hl_days = hl.get("half_life_days")
+        life_parts = []
+        if hl_days is not None:
+            life_parts.append(f"IC 半衰期约 {hl_days} 个交易日")
+        if hpr_df is not None and not hpr_df.empty and hpr_df["ls_return"].notna().any():
+            best_h = int(hpr_df.loc[hpr_df["ls_return"].abs().idxmax(), "horizon"])
+            life_parts.append(f"最佳调仓周期约 {best_h} 日")
+        if decay_df is not None and not decay_df.empty and len(decay_df) > 1:
+            keep = abs(decay_df["ic_mean"].iloc[-1]) / max(abs(decay_df["ic_mean"].iloc[0]), 1e-8)
+            life_parts.append(f"远期 IC 保留率 {keep:.0%}")
+        if hl_days is None and not life_parts:
+            life_tag, life_color, life_note = "数据不足", "#94a3b8", "缺少衰减/半衰期数据。"
+        else:
+            if hl_days is not None and hl_days <= 10:
+                life_tag, life_color = "短周期信号", "#d97706"
+            elif hl_days is not None and hl_days >= 30:
+                life_tag, life_color = "信号较持久", "#059669"
+            else:
+                life_tag, life_color = "中短周期", "#d97706"
+            life_note = "；".join(life_parts) + "。"
+
+        rows = [
+            ("纯 Alpha 属性", alpha_tag, alpha_color, alpha_note),
+            ("有效环境", env_tag, env_color, env_note),
+            ("稳定性", stab_tag, stab_color, stab_note),
+            ("成本与回撤", cost_tag, cost_color, cost_note),
+            ("信号有效期", life_tag, life_color, life_note),
+        ]
+        return rows
+
+    def _verdict_section(self, rows) -> str:
+        if not rows:
+            return ""
+        html = """<div class="section">
+  <h2>结论速览（纯 Alpha / 有效环境 / 稳定性 / 成本 / 有效期）</h2>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;">"""
+        for label, tag, color, note in rows:
+            html += f"""<div style="background:#f8fafc;border-left:4px solid {color};border-radius:8px;padding:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:13px;color:#64748b;">{label}</span>
+        <span style="font-weight:700;color:{color};">{tag}</span>
+      </div>
+      <div style="font-size:12.5px;color:#475569;line-height:1.6;">{note}</div>
+    </div>"""
+        html += """</div>
+  <p style="margin-top:10px;font-size:12px;color:#94a3b8;">判定阈值：纯 Alpha 残差 |IC|≥0.02 强 / ≥0.01 部分；环境有效分段 |IC|≥0.02；稳定性 ICIR-NW≥1.0、胜率≥55%、秩相关≥0.3；成本以扣费后净超额与成本侵蚀占比为准。所有结论仅基于本报告样本区间与当前股票池。</p>
+</div>"""
+        return html
 
     def _residual_summary_section(self, result: dict) -> str:
         """残差因子评测摘要。"""
@@ -539,6 +923,7 @@ class FactorReportGenerator:
     <tr><td>多空夏普</td><td>{ls_s.get("sharpe", 0):.4f}</td></tr>
     <tr><td>单调性</td><td>{ls_s.get("monotonicity", 0):.4f}</td></tr>
   </table>
+  <div class="bench"><b>怎么看：</b>剔除市值/行业后，|残差 IC|≥0.02 为独立 Alpha 较强、≥0.01 部分独立、&lt;0.01 说明分层收益多由风格暴露解释。残差多空仍为正，才代表收益来自因子本身而非市值/行业 Beta。<span class="ref">（经验参考）</span></div>
 </div>'''
         return html
 
@@ -611,17 +996,25 @@ class FactorReportGenerator:
         recommendation_detail = (qual_result or {}).get("recommendation_detail", "")
         dim_scores = (qual_result or {}).get("scores", {})
 
-        # 构建核心指标
+        # 构建核心指标（主口径：中性化残差标签；原始收益 IC 作参考并列）
+        _basis = ic_stats.get("label_basis", "raw")
+        _ic_title = "IC 均值(中性化)" if _basis == "neutralized" else "IC 均值"
         summary_rows = [
-            ("IC 均值", f"{ic_stats.get('ic_mean', 0):.6f}"),
+            (_ic_title, f"{ic_stats.get('ic_mean', 0):.6f}"),
             ("IC 标准差", f"{ic_stats.get('ic_std', 0):.6f}"),
             ("ICIR（年化）", f"{ic_stats.get('icir', 0):.4f}"),
             ("ICIR_NW（自相关修正）", f"{ic_stats.get('icir_nw', 0):.4f}"),
             ("IC 胜率", f"{ic_stats.get('win_rate', 0):.2%}"),
             ("IC > 0 占比", f"{ic_stats.get('ic_positive_ratio', 0):.2%}"),
             ("t 统计量", f"{ic_stats.get('t_stat', 0):.4f}"),
-            ("单调性得分", f"{ic_stats.get('monotonicity', 0):.4f}"),
+            ("单调性得分(符号)", f"{ic_stats.get('monotonicity', 0):.4f}"),
+            ("单调性秩相关", f"{ic_stats.get('monotonicity_rank', 0):.4f}"),
         ]
+
+        # 原始收益口径参考列（衡量因子对未剥离风格 beta 的原始收益预测力）
+        if ic_stats.get("raw_ic_mean") is not None:
+            summary_rows.append(("IC 均值(原始收益·参考)", f"{ic_stats['raw_ic_mean']:.6f}"))
+            summary_rows.append(("ICIR_NW(原始·参考)", f"{ic_stats.get('raw_icir_nw', 0):.4f}"))
 
         # 行业中性 IC
         ind_ic = ic_stats.get("industry_ic_mean")
@@ -638,10 +1031,14 @@ class FactorReportGenerator:
         _ls_mdd = ls_stats.get("max_drawdown", 0)
         _dir_mark = " *" if _dir_sign < 0 else ""
 
+        _ls_ann_gross = ls_stats.get("annual_return_gross", _ls_ann)
+        _ls_sharpe_gross = ls_stats.get("sharpe_gross", _ls_sharpe_disp)
         summary_rows += [
-            ("多空年化收益" + _dir_mark, f"{_ls_ann:.2f}%"),
+            ("多空净年化收益" + _dir_mark, f"{_ls_ann:.2f}%"),
+            ("多空毛年化收益" + _dir_mark, f"{_ls_ann_gross:.2f}%"),
             ("多空年化波动", f"{_ls_ann_vol:.2f}%"),
-            ("多空夏普比率", f"{_ls_sharpe_disp:.4f}"),
+            ("多空夏普(净)", f"{_ls_sharpe_disp:.4f}"),
+            ("多空夏普(毛)", f"{_ls_sharpe_gross:.4f}"),
             ("多空最大回撤", f"{_ls_mdd:.2f}%"),
         ]
 
@@ -652,6 +1049,13 @@ class FactorReportGenerator:
         summary_rows.append(("综合评分", f"{composite_score:.1f}"))
         summary_rows.append(("等级", tier))
         summary_rows.append(("推荐结论", recommendation))
+
+        # 结论速览：纯 Alpha / 有效环境 / 稳定性 / 成本 / 有效期
+        verdict_rows = self._build_verdict(
+            ic_stats, ls_stats, scenario_results, control_results,
+            ic_half_life, rolling_ic_stability, hpr_df, decay_df,
+            turnover_stats=turnover_stats,
+        )
 
         # 开始组装 HTML
         html = f"""<!DOCTYPE html>
@@ -694,6 +1098,17 @@ td {{ font-size: 14px; }}
 .recommend-tag.reject {{ background: #fee2e2; color: #991b1b; }}
 .footer {{ text-align: center; color: #94a3b8; font-size: 12px; padding: 20px; }}
 .score-bar {{ height: 8px; border-radius: 4px; margin-top: 4px; }}
+.bench {{ margin-top:12px; padding:10px 14px; background:#f0f9ff; border-left:3px solid #38bdf8; border-radius:6px; font-size:12.5px; color:#475569; line-height:1.7; }}
+.bench b {{ color:#1e293b; }}
+.bench .ref {{ color:#94a3b8; }}
+details.guide {{ background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:14px 18px; margin-bottom:20px; }}
+details.guide summary {{ cursor:pointer; font-weight:600; color:#1a365d; font-size:15px; }}
+.guide-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(330px,1fr)); gap:10px 24px; margin-top:10px; }}
+.guide-item {{ font-size:12.5px; line-height:1.6; }}
+.guide-item .g-name {{ font-weight:600; color:#334155; }}
+.guide-item .g-formula {{ color:#64748b; }}
+.grade-pill {{ display:inline-block; padding:1px 9px; border-radius:10px; font-size:11px; font-weight:600; }}
+table.bench-table td, table.bench-table th {{ font-size:12.5px; }}
 </style>
 </head>
 <body>
@@ -714,6 +1129,9 @@ td {{ font-size: 14px; }}
   </div>
 </div>"""
 
+        # 指标口径与计算方式（可折叠，公式与源码一致）
+        html += self._metric_guide_section(label_expr, eval_period, preprocess_info)
+
         # 核心指标卡片
         html += """<div class="section">
   <h2>核心指标概览</h2>
@@ -726,40 +1144,53 @@ td {{ font-size: 14px; }}
                 css = "pass" if "推荐" in val and "不" not in val else "fail" if "不推荐" in val else ""
             html += f"""    <div class="summary-item"><div class="label">{label}</div><div class="value {css}">{val}</div></div>"""
         html += """  </div>
-  <p style="margin-top:8px;font-size:12px;color:#888;">* 负 IC 因子（反转信号）的多空收益/夏普按反转方向展示（即按信号正确方向使用的收益），其余指标为原始口径。</p>
+"""
+        # 关键指标基准对照（本因子值 / 经验档位 / 系统判定线）
+        html += self._benchmark_table(ic_stats, ls_stats, turnover_stats, thresholds_info)
+        html += """
+  <p style="margin-top:8px;font-size:12px;color:#888;">* 负 IC 因子（反转信号）的多空收益/夏普按反转方向展示（即按信号正确方向使用的收益），其余指标为原始口径。净口径已扣除双边交易成本（入场+出场+冲击），毛口径为未扣费理论价差。</p>
 </div>
 """
 
-        # 8 维评分详情
+        # 结论速览板块（紧随核心指标卡）
+        html += self._verdict_section(verdict_rows)
+
+        # 13 维评分详情（全段稳健性 90 + 近期有效性 10）
         if dim_scores:
             html += """<div class="section">
-  <h2>10 维评分详情（满分 100）</h2>
+  <h2>13 维评分详情（满分 100）</h2>
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;">"""
             dim_names = {
-                "ic": ("IC 均值", 16), "icir": ("ICIR 稳定性", 12),
-                "win_rate": ("胜率", 12), "ls_return": ("多空收益", 12),
-                "ls_sharpe": ("多空夏普", 8), "decay": ("IC 衰减", 8),
-                "turnover": ("换手率", 4), "coverage": ("覆盖率", 8),
-                "scenario_robustness": ("场景稳健性*", 12),
+                "ic": ("IC 均值", 12), "icir": ("ICIR 稳定性(NW)", 10),
+                "win_rate": ("胜率", 10), "ls_return": ("多空净收益", 10),
+                "ls_sharpe": ("多空夏普", 6), "monotonicity": ("分层单调性", 10),
+                "decay": ("IC 衰减", 5), "turnover": ("换手率", 6), "coverage": ("覆盖率", 5),
+                "scenario_robustness": ("场景稳健性*", 8),
                 "residual_independence": ("残差独立性*", 8),
+                "recent_validity": ("近1年有效性#", 6),
+                "trend": ("IC 边际趋势#", 4),
             }
             bar_colors = {"ic": "#2563eb", "icir": "#7c3aed", "win_rate": "#059669",
                           "ls_return": "#d97706", "ls_sharpe": "#dc2626",
+                          "monotonicity": "#0891b2",
                           "decay": "#8b5cf6", "turnover": "#f59e0b", "coverage": "#0ea5e9",
-                          "scenario_robustness": "#06b6d4", "residual_independence": "#14b8a6"}
+                          "scenario_robustness": "#06b6d4", "residual_independence": "#14b8a6",
+                          "recent_validity": "#2563eb", "trend": "#7c3aed"}
             for k, (label, weight) in dim_names.items():
                 sc = dim_scores.get(k, 0)
                 score_pct = sc * 100
                 color = bar_colors.get(k, "#94a3b8")
                 star = "*" if k in ("scenario_robustness", "residual_independence") else ""
+                hash_tag = "#" if k in ("recent_validity", "trend") else ""
                 # 检测是否因数据缺失导致的默认中性分
-                is_default = (k in ("scenario_robustness", "residual_independence") and abs(sc - 0.5) < 0.01)
+                is_default = (k in ("scenario_robustness", "residual_independence",
+                                    "recent_validity", "trend") and abs(sc - 0.5) < 0.01)
                 badge = '<span style="font-size:11px;color:#f59e0b;margin-left:4px;">⚠️ 无数据</span>' if is_default else ""
                 bar_color = "#d1d5db" if is_default else color
                 weighted = sc * weight
                 html += f"""<div style="background:#f8fafc;border-radius:8px;padding:12px;">
       <div style="display:flex;justify-content:space-between;font-size:13px;">
-        <span>{label}{star}{badge}</span>
+        <span>{label}{star}{hash_tag}{badge}</span>
         <span><strong>{weighted:.2f}</strong> / {weight} 分 <span style="color:#94a3b8;font-size:11px;">(归一分 {sc:.2f} × {weight}%)</span></span>
       </div>
       <div style="background:#e2e8f0;border-radius:4px;height:6px;margin-top:6px;">
@@ -768,7 +1199,8 @@ td {{ font-size: 14px; }}
     </div>"""
             html += f"""</div>
     <div style="margin-top:12px;font-size:13px;color:#64748b;padding:8px 12px;background:#f0f9ff;border-radius:8px;">
-      <strong>* 新增维度</strong>：场景稳健性 = 跨市值/牛熊/行业的表现一致性打分；残差独立性 = 剔除市值/行业干扰后纯因子预测力。<br>
+      <strong>* 风格维度</strong>：场景稳健性 = 跨市值/牛熊/行业的表现一致性打分；残差独立性 = 剔除市值/行业干扰后纯因子预测力。<br>
+      <strong># 近期维度</strong>：近1年有效性 = 当前市况下 IC/ICIR 强弱；IC 边际趋势 = 近1年 |IC| 相对全段的拐点（走强/平稳/走弱）。<br>
       ⚠️ <strong>无数据</strong> = 因输入数据不完整（缺少市值/行业/板块等信息），该维度使用 0.5 中性分替代实际评分。<br>
       <strong>判定标准</strong>：core = 0 项不达标；satellite = 综合分 ≥ {thresholds_info.get("satellite_min", 40) if thresholds_info else 40}；archive = 其余。
     </div>
@@ -855,6 +1287,7 @@ td {{ font-size: 14px; }}
       <td>滚动窗口内 IC 标准差的均值</td>
     </tr>
   </table>
+  <div class="bench"><b>怎么看：</b>半衰期 ≤5 日为短周期信号（需高频调仓）、5~20 日中短、20~60 日中长、&gt;60 日信号持久。滚动 ICIR 均值越高越好；其标准差 &lt;2 较稳、2~4 一般、&gt;4 时序波动偏大。<span class="ref">（经验参考）</span></div>
 </div>"""
 
         # ── VaR/CVaR 尾部风险 ──
@@ -880,6 +1313,7 @@ td {{ font-size: 14px; }}
     <tr><td>最长回撤持续期</td><td>{mdd_dur} 个交易日</td></tr>
     <tr><td colspan="2" style="text-align:center;font-size:12px;color:#94a3b8;">参考: VaR/CVaR 为负值代表损失；正值代表收益（多空组合整体为正时）</td></tr>
   </table>
+  <div class="bench"><b>怎么看：</b>VaR 是正常/极端情景下的单日最大损失分位数，CVaR 是越过 VaR 后的尾部平均损失——CVaR 比 VaR 更负，说明尾部更厚、极端日亏损更重。多空组合日 VaR95 一般在 -2% 以内较可控；回撤持续期越长，修复等待越久。<span class="ref">（经验参考）</span></div>
 </div>"""
 
         # ── Q1 vs Q10 差异显著性 ──
@@ -918,6 +1352,7 @@ td {{ font-size: 14px; }}
       </td>
     </tr>
   </table>
+  <div class="bench"><b>怎么看：</b>p&lt;0.05 视为组间收益差异统计显著；t 检验（参数）与 Mann-Whitney U（非参数）都显著，分层能力才较可靠；仅一种显著或都不显著，可能是随机噪声，需结合 IC 与单调性综合判断。<span class="ref">（经验参考）</span></div>
 </div>"""
 
         # IC 分析
@@ -926,6 +1361,7 @@ td {{ font-size: 14px; }}
   <h2>IC 分析</h2>
   <div class="chart-container">{self._ic_plot(ic_series)}</div>
   <div class="chart-container" style="display:inline-block;width:48%">{self._ic_dist_plot(ic_series)}</div>
+  <div class="bench"><b>怎么看：</b>经验上 |IC| &lt;0.02 很弱、0.02~0.03 偏弱、0.03~0.05 可用、0.05~0.08 较好、≥0.08 强。正因子看累计 IC 是否稳步上行、日 IC 是否多数在 0 轴上方；IC 日间波动越小、胜率越高，信号越稳。<span class="ref">（经验参考，非硬阈值）</span></div>
 """
 
         # 分层收益率
@@ -937,12 +1373,14 @@ td {{ font-size: 14px; }}
     <h3 style="font-size:14px;color:#475569;margin-bottom:8px">多空组合统计</h3>
     <table>
       <tr><th>指标</th><th>数值</th></tr>
-      <tr><td>年化收益率</td><td>{self._fmt(ls_stats.get('annual_return', 'N/A'), '.2f')}%</td></tr>
+      <tr><td>净年化收益率</td><td>{self._fmt(ls_stats.get('annual_return', 'N/A'), '.2f')}%</td></tr>
+      <tr><td>毛年化收益率</td><td>{self._fmt(ls_stats.get('annual_return_gross', 'N/A'), '.2f')}%</td></tr>
       <tr><td>年化波动率</td><td>{self._fmt(ls_stats.get('annual_vol', 'N/A'), '.2f')}%</td></tr>
-      <tr><td>夏普比率</td><td>{self._fmt(ls_stats.get('sharpe', 'N/A'), '.4f')}</td></tr>
+      <tr><td>夏普比率(净)</td><td>{self._fmt(ls_stats.get('sharpe', 'N/A'), '.4f')}</td></tr>
       <tr><td>最大回撤</td><td>{self._fmt(ls_stats.get('max_drawdown', 'N/A'), '.2f')}%</td></tr>
-      <tr><td>单调性得分</td><td>{self._fmt(ls_stats.get('monotonicity', 'N/A'), '.4f')}</td></tr>
+      <tr><td>单调性(符号/秩相关)</td><td>{self._fmt(ls_stats.get('monotonicity', 'N/A'), '.4f')} / {self._fmt(ls_stats.get('monotonicity_rank', 'N/A'), '.4f')}</td></tr>
     </table>
+    <div class="bench" style="margin-top:10px;"><b>怎么看：</b>多空夏普(净) &lt;0.5 弱、0.5~1.0 可接受、1.0~1.5 良好、≥1.5 强；净年化 ≤0 说明扣费后无超额。单调性秩相关 |ρ|≥0.3 分层尚可、≥0.5 强单调，接近 0 表示各组收益排序混乱。<span class="ref">（经验参考）</span></div>
   </div>
 </div>"""
             html += group_str
@@ -978,6 +1416,7 @@ td {{ font-size: 14px; }}
     平均换手率: {turnover_stats.get('avg_turnover', 0):.2%} &nbsp;|&nbsp;
     最高分组换手率: {turnover_stats.get('max_turnover', 0):.2%}
   </div>
+  <div class="bench"><b>怎么看：</b>月均换手 &lt;20% 低、20%~40% 中等、&gt;40% 偏高。高换手会被双边滑点与冲击成本侵蚀，必须结合净年化/净夏普判断是否可行；毛收益很高但净收益被成本吃掉，属成本不可行。<span class="ref">（经验参考）</span></div>
 </div>"""
 
         # IC 衰减
@@ -990,6 +1429,8 @@ td {{ font-size: 14px; }}
                 html += f"""  <div style="margin-top:8px;font-size:13px;color:#64748b;">
     60日 IC 保留率: {decay_ratio:.1%} (1日 IC={abs(decay_df['ic_mean'].iloc[0]):.6f}, {decay_df['horizon'].iloc[-1]}日 IC={abs(decay_df['ic_mean'].iloc[-1]):.6f})
   </div>"""
+            html += """  <div class="bench"><b>怎么看：</b>远期 IC 保留率越高信号越持久：&gt;50% 偏持久、20%~50% 中等、&lt;20% 衰减较快。衰减曲线快速下行的因子只适合短周期调仓；各 horizon IC 同号，方向才稳定。<span class="ref">（经验参考）</span></div>
+"""
             html += "</div>"
 
         # 多期持有收益
@@ -1009,6 +1450,7 @@ td {{ font-size: 14px; }}
   <div style="margin-top:8px;font-size:13px;color:#64748b;">
     最佳调仓周期: <strong>{int(best_horizon)} 日</strong> &nbsp;|&nbsp;
   </div>
+  <div class="bench"><b>怎么看：</b>最佳调仓周期取多空收益绝对值最大的持有期。短周期（1~5 日）占优说明信号衰减快、需高频调仓，要重点盯换手与成本；长周期（20 日以上）占优更适合低频配置，容量通常更好。各持有期单调性为正且多空收益不转负为佳。<span class="ref">（经验参考）</span></div>
   <div style="margin-top:12px">
     <table><tr><th>持有期</th><th>Q1收益</th><th>{qN_label}</th><th>多空收益</th><th>单调性</th></tr>"""
             def _safe_pct(v):
@@ -1034,6 +1476,7 @@ td {{ font-size: 14px; }}
             html += f"""<div class="section">
   <h2>稳健性检验（子时段）</h2>
   <div class="chart-container">{self._sub_period_plot(robustness_df)}</div>
+  <div class="bench"><b>怎么看：</b>理想情况下各子时段 IC 同号、ICIR 不转负、多空年化不深度为负。多数时段 |IC|≥0.02 视为跨期稳健；若只在个别时段有效、其余失效，属环境依赖型因子，组合中需搭配其他风格因子对冲。<span class="ref">（经验参考）</span></div>
   <div style="margin-top:16px">
     <table><tr>"""
             for col in robustness_df.columns:
@@ -1055,6 +1498,7 @@ td {{ font-size: 14px; }}
                 html += f'''<div class="section">
   <h2>场景压力测试一：分市值分组检验</h2>
   <div style="padding:6px 0;"><p style="color:#64748b;font-size:13px;">检验因子在大盘/中盘/小盘股中是否都有效，避免因子仅在小盘生效、大盘完全失效。</p></div>
+  <div class="bench"><b>怎么看（场景通用）：</b>理想因子在大/中/小盘、牛/震荡/熊、各板块 IC 同号且不转负、多空不深度为负。若仅单一类环境有效、其余失效，属环境依赖型，组合中需搭配其他风格因子；分段 |IC|≥0.02 记为该环境有效。<span class="ref">（经验参考）</span></div>
   <div class="chart-container">{self._market_cap_ic_plot(mc_df)}</div>
   <div style="margin-top:12px">
     <table><tr><th>市值组</th><th>IC均值</th><th>ICIR</th><th>胜率</th><th>多空年化%</th><th>夏普</th><th>最大回撤%</th><th>单调性</th><th>天数</th></tr>'''
@@ -1090,14 +1534,17 @@ td {{ font-size: 14px; }}
         if control_results:
             bv_df = control_results.get('bivariate', pd.DataFrame())
             if isinstance(bv_df, pd.DataFrame) and not bv_df.empty:
+                layer_cols = self._bivariate_layer_cols(bv_df)
+                layer_head = ''.join(f'<th>因子Q{int(c[1:-5]) + 1}</th>' for c in layer_cols)
                 html += f'''<div class="section">
   <h2>控制变量对冲一：双变量分组（剔除市值干扰）</h2>
-  <div style="padding:6px 0;"><p style="color:#64748b;font-size:13px;">先按市值分5组，再在每个市值组内按因子分5组，检验因子在控制市值后是否仍有独立预测力。</p></div>
+  <div style="padding:6px 0;"><p style="color:#64748b;font-size:13px;">先按市值分5组，再在每个市值组内按因子分5组，检验因子在控制市值后是否仍有独立预测力。格内为该（市值组, 因子层）组合的标签平均收益（未年化、未扣费）；横向读同一市值组内因子 Q1→Q5 是否单调，即剔除市值后的分层力。</p></div>
   <div class="chart-container">{self._bivariate_plot(bv_df)}</div>
   <div style="margin-top:12px">
-    <table><tr><th>市值组</th><th>Q1收益</th><th>Q5收益</th><th>组内多空收益</th><th>天数</th></tr>'''
+    <table><tr><th>市值组</th>{layer_head}<th>组内多空收益</th><th>天数</th></tr>'''
                 for _, row in bv_df.iterrows():
-                    html += f'<tr><td>Q{int(row["primary_group"])+1}</td><td>{float(row["q0_mean"]):.6f}</td><td>{float(row.get("q4_mean", row["qN_mean"])):.6f}</td><td>{float(row["ls_return"]):.6f}</td><td>{int(row["n_days"])}</td></tr>'
+                    layer_cells = ''.join(f'<td>{float(row[c]):.6f}</td>' for c in layer_cols)
+                    html += f'<tr><td>Q{int(row["primary_group"]) + 1}</td>{layer_cells}<td>{float(row["ls_return"]):.6f}</td><td>{int(row["n_days"])}</td></tr>'
                 html += '</table></div></div>'
 
             residual_res = control_results.get('residual', {})
@@ -1156,17 +1603,28 @@ td {{ font-size: 14px; }}
         path.write_text(html_content, encoding="utf-8")
         return str(path)
 
-    def export_summary_csv(self, ic_stats: dict, ls_stats: dict, qual_status: bool, path: str):
+    def export_summary_csv(self, ic_stats: dict, ls_stats: dict, qual_status: bool, path: str,
+                           qual_result: Optional[dict] = None):
         """导出评测摘要 CSV。"""
         rows = []
         base = {
             "factor": self.factor_name,
             "ic_mean": ic_stats.get("ic_mean", 0),
             "icir": ic_stats.get("icir", 0),
+            "icir_nw": ic_stats.get("icir_nw", 0),
             "win_rate": ic_stats.get("win_rate", 0),
-            "ls_annual_return": ls_stats.get("annual_return", 0),
+            "label_basis": ic_stats.get("label_basis"),
+            "raw_ic_mean": ic_stats.get("raw_ic_mean"),
+            "raw_icir_nw": ic_stats.get("raw_icir_nw"),
+            "monotonicity": ic_stats.get("monotonicity", 0),
+            "monotonicity_rank": ic_stats.get("monotonicity_rank", 0),
+            "ls_annual_return_net": ls_stats.get("annual_return", 0),
+            "ls_annual_return_gross": ls_stats.get("annual_return_gross", 0),
             "ls_sharpe": ls_stats.get("sharpe", 0),
             "ls_max_drawdown": ls_stats.get("max_drawdown", 0),
+            "recent_1y_ic": (qual_result or {}).get("recent_1y_ic"),
+            "trend_score": (qual_result or {}).get("trend_score"),
+            "recent_validity_score": (qual_result or {}).get("recent_validity_score"),
             "qualified": qual_status,
         }
         rows.append(base)

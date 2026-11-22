@@ -115,17 +115,15 @@ DEPLOY_GUIDE.md
 # 下载进度缓存
 .download_progress.json
 
-# 前端
-frontend/node_modules/
-frontend/dist/
-
 # Node 依赖
 node_modules/
 
 # 因子仓库数据（可重新计算）
 factor_data/warehouse/
 factor_data/warehouse_backup_*/
+factor_data/warehouse_bak_*/
 factor_data/warehouse_rebuild_*/
+factor_data/composite/
 factor_data/cache/
 factor_data/reports/
 factor_data/qualified_factors/

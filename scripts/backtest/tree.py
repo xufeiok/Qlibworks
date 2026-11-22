@@ -16,7 +16,7 @@ from qlib.config import C
 from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy import EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
-from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file
+from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
 from qlworks.live.tree_strategy import get_live_strategy_config
 
 # ==============================================================================
@@ -37,7 +37,8 @@ ADMISSION_BUFFER = 5                      # 准入预过滤缓冲系数：每天
 
 # ==============================================================================
 
-OUTPUT_DIR = os.path.dirname(__file__)
+# 回测结果目录在 main() 内创建（outputs/backtest_results/tree/<生成时间>/），
+# 避免子进程导入本模块时重复生成时间戳目录
 _QLIB_INSTR_DIR = Path(QLIB_DATA_DIR) / "instruments"
 
 
@@ -226,8 +227,8 @@ def main():
     C.maxtasksperchild = 1
     LOG.write("[1] Qlib init OK\n")
 
-    # 预测得分统一收纳在 outputs/<产出脚本>/backtest/，由策略档案的 output_script 指定产出脚本
-    score_path = output_file(config["output_script"], "backtest", score_file)
+    # 预测得分统一收纳在 outputs/selection_results/<产出脚本>/<生成时间>/，由策略档案的 output_script 指定产出脚本
+    score_path = output_file(CATEGORY_SELECTION, config["output_script"], score_file)
     print(f"\n[2] 读取预测得分 ({score_file})...")
     if not os.path.exists(score_path):
         raise FileNotFoundError(f"找不到预测文件: {score_path}。请先运行对应的 train_*.py！")
@@ -537,7 +538,7 @@ def main():
         commission=COMMISSION,
         stamp_duty=STAMP_DUTY,
         set_slippage_perc=SLIPPAGE,
-        output_dir=OUTPUT_DIR,
+        output_dir=str(get_output_dir(CATEGORY_BACKTEST, "tree")),
         start_date=start_date,
         end_date=end_date,
     )

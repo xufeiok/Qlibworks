@@ -19,7 +19,9 @@ class LabelConsistencyStrategy(bt.Strategy):
 
     def __init__(self):
         # 记录上一批买单是在哪一天（datas[0] 的 index）发出的
-        self.last_buy_idx = -999 
+        self.last_buy_idx = -999
+        # 成交记录（供回测结果导出补 code/name 后对接双前端）
+        self.all_orders = []
 
     def log(self, txt, dt=None):
         if self.p.log_enabled:
@@ -30,6 +32,20 @@ class LabelConsistencyStrategy(bt.Strategy):
         if order.status in [order.Submitted, order.Accepted]:
             return
         if order.status == order.Completed:
+            d = order.data
+            self.all_orders.append({
+                'datetime': self.datetime.datetime().isoformat(),
+                'type': 'buy' if order.isbuy() else 'sell',
+                'price': order.executed.price,
+                'size': order.executed.size,
+                'comm': order.executed.comm,
+                'value': order.executed.value,
+                'pos_size': self.getposition(d).size,
+                'cash': self.broker.getcash(),
+                'total_value': self.broker.getvalue(),
+                'stock_code': d._name,
+                'stock_name': d._name,
+            })
             if order.isbuy():
                 self.log(f"买入成交 | {order.data._name} | 价格: {order.executed.price:.2f} | 数量: {order.executed.size}")
             else:

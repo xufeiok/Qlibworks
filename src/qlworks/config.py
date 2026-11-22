@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -41,43 +42,76 @@ FACTOR_CACHE_DIR = FS_CACHE_DIR / 'factors'
 WAREHOUSE_DIR = _resolve_path('WAREHOUSE_DIR', 'factor_data/warehouse')
 
 # ==================== 成果输出目录 ====================
-# 训练等脚本的成果文件（预测得分、因子清单等）统一收纳到 outputs/<脚本名>/<模式>/
+# 成果文件按“类别 → 脚本 → 运行时间”三级收纳：
+#   outputs/<category>/<脚本名>/<生成时间>/
+# 类别固定为：backtest_results（回测结果） / selection_results（选股结果）
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 
+CATEGORY_BACKTEST = "backtest_results"
+CATEGORY_SELECTION = "selection_results"
 
-def get_output_dir(script_name: str, mode: str) -> Path:
+# 同一进程内同一脚本只创建一个时间戳目录，保证一次运行的成果集中存放
+_RUN_DIR_CACHE: dict = {}
+
+
+def get_output_dir(category: str, script_name: str) -> Path:
     """
-    返回并自动创建成果输出目录 outputs/<脚本名>/<模式>/。
+    返回并自动创建本次运行的成果目录 outputs/<类别>/<脚本名>/<生成时间>/。
 
     入参:
-        script_name: 脚本标识，通常取脚本文件名主干（如 "train_tree-doubao"）
-        mode: 运行模式（如 "backtest" / "forecast"）
+        category: 成果类别，取 CATEGORY_BACKTEST（backtest_results）或 CATEGORY_SELECTION（selection_results）
+        script_name: 脚本标识，通常取脚本文件名主干（如 "bt_tree"、"train_linear"）
     返回:
-        Path: 成果目录，不存在时自动创建
+        Path: 带生成时间戳的成果目录，不存在时自动创建
     异常:
         目录创建失败抛出 OSError，由调用方处理
     注意:
-        仅用于收纳成果文件，不含模型缓存/中间产物
+        同一进程内同一 (类别, 脚本) 复用首次创建的时间戳目录，避免一次运行散落多个目录
     """
-    out_dir = OUTPUTS_DIR / script_name / mode
+    key = (category, script_name)
+    if key in _RUN_DIR_CACHE:
+        return _RUN_DIR_CACHE[key]
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = OUTPUTS_DIR / category / script_name / stamp
     out_dir.mkdir(parents=True, exist_ok=True)
+    _RUN_DIR_CACHE[key] = out_dir
     return out_dir
 
 
-def output_file(script_name: str, mode: str, filename: str) -> Path:
+def latest_run_dir(category: str, script_name: str) -> Path:
     """
-    返回成果文件路径 outputs/<脚本名>/<模式>/<文件名>（只拼接，不创建目录）。
+    返回某脚本最近一次运行的成果目录（按时间戳目录名倒序取最新）。
 
     入参:
+        category: 成果类别
+        script_name: 脚本标识
+    返回:
+        Path: 最近一次运行的成果目录；尚无运行记录时返回该脚本父目录（便于下游报错提示）
+    注意:
+        只读操作，不创建目录
+    """
+    base = OUTPUTS_DIR / category / script_name
+    if base.exists():
+        runs = sorted((p for p in base.iterdir() if p.is_dir()), reverse=True)
+        if runs:
+            return runs[0]
+    return base
+
+
+def output_file(category: str, script_name: str, filename: str) -> Path:
+    """
+    返回某脚本最近一次运行成果目录下的文件路径（只拼接，不创建目录）。
+
+    入参:
+        category: 成果类别
         script_name: 产出该成果的脚本名（如 "train_tree-doubao"）
-        mode: 运行模式（如 "backtest" / "forecast"）
         filename: 成果文件名（如 "score_tree.csv"）
     返回:
         Path: 成果文件的完整路径
     注意:
-        供回测/live 等下游读取使用；目录由产出脚本负责创建
+        供回测 / live 等下游读取最新一次运行的成果
     """
-    return OUTPUTS_DIR / script_name / mode / filename
+    return latest_run_dir(category, script_name) / filename
 
 # ==================== 鏁版嵁瑙勮寖閰嶇疆 ====================
 FORCE_ADJUSTED_PRICES = os.environ.get('FORCE_ADJUSTED_PRICES', 'true').lower() == 'true'

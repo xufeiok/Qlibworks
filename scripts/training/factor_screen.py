@@ -468,6 +468,8 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
         # [P3] ICIR 用 Newey-West 自相关修正（5 日重叠标签 → 原生 mean/std 虚高 √5 量级；
         #      与 run_eval.py --admit 的 icir_nw 口径一致，筛选端/准入端口径统一）
         from qlworks.evaluation.ic_analysis import calc_newey_west_tstat
+        # nw_std 字段本身是均值标准误 SE；这里乘 √n 还原为序列样本标准差，
+        # 供 ICIR（mean/样本std）与 BH t 检验（样本std/√n）统一使用。
         nw_std_map: dict = {}
         for _c in weekly.columns:
             _ic_clean = weekly[_c].dropna()
@@ -510,8 +512,10 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
                 rolling_window=cfg["icir_window"],
                 keep_ratio=cfg.get("icir_keep_ratio", 0.8), min_keep=1,
             )
-    except Exception:
+    except Exception as e:
+        # 降级：稳定性检验异常时保守放行并告警，不再静默保留
         stable_names = feat if 'feat' in dir() else []
+        print(f"  [ICIR稳定] 检验异常，保守放行（请核查）: {e}")
     card["icir_stable"] = [c in set(stable_names) for c in card.index]
     # 事件驱动家族（sentiment）：滚动 ICIR 稳定占比 <80% 是脉冲式 IC 的本质，改用 rolling 同号占比（P1-2a）
     if spec.get("skip_icir_stable"):
@@ -527,21 +531,29 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
                   for c in card.index},
         )
         card["redundant"] = ~card.index.isin(set(kept))
-    except Exception:
-        pass
+    except Exception as e:
+        # 降级：冗余计算异常时保守放行（不剔除）并告警，不再静默 pass
+        print(f"  [族内冗余] 计算异常，保守放行（请核查）: {e}")
 
     # ⑤ BH 多重检验（[P3] 真实 t 检验 p 值 + 全库试验数 m）
     # 旧实现用 |IC| 相对分位当 p 值（伪 p 值，循环论证）；现改为周频 IC 的
-    # t 检验 p 值（ic_mean/(ic_std/√n) → 正态近似 p），BH 按全库试验数 m 校正：
+    # t 检验 p 值（ic_mean/NW 标准误 → 正态近似 p），BH 按全库试验数 m 校正：
     # 未参与本家族检验的其他家族因子记为 p=1.0（最不显著），体现跨家族多重检验。
+    # [P0-核实] p 值标准误接入 Newey-West 自相关修正（与 icir 同口径），不再用
+    #   原生周频 std——5 日重叠标签下原生 std 低估方差，t 值虚高、p 值偏乐观。
     card["significant"] = False
     try:
         from statsmodels.stats.multitest import multipletests
         n_weeks = len(daily_ic) if daily_ic is not None and not daily_ic.empty else 0
         if n_weeks >= 20:
             ic_m = daily_ic.mean(axis=0)
-            ic_s = daily_ic.std(axis=0, ddof=1).replace(0, np.nan)
-            t_all = ic_m / (ic_s / np.sqrt(n_weeks))
+            # nw_std_map 存的是 NW 样本标准差（SE×√n）；BH 的 t 统计量直接用
+            # 标准误 SE = 样本 std/√n，与 icir 同口径但不再二次除 √n。
+            nw_std_series = pd.Series(nw_std_map).reindex(ic_m.index)
+            raw_std = daily_ic.std(axis=0, ddof=1).replace(0, np.nan)
+            ic_s = nw_std_series.fillna(raw_std)
+            se_all = ic_s / np.sqrt(n_weeks)
+            t_all = ic_m / se_all
             # 向量化双侧正态近似 p（标量 math.erf 对 Series 抛 TypeError，曾致 BH 走 except 假全过）
             from scipy.stats import norm
             p_all = pd.Series(2 * (1 - norm.cdf(t_all.abs().values)), index=t_all.index)
@@ -554,9 +566,11 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
                                        method=cfg["correction_method"])
         card["significant"] = qvals[: len(pvals)] < cfg["correction_alpha"]
         card["p_value"] = pvals
-        print(f"  [BH] 显著 {int(card['significant'].sum())}/{len(card)} (真实t检验p, m={m}全库)")
-    except Exception:
-        card["significant"] = True  # 降级：不做多重检验时全通过（日志告警）
+        print(f"  [BH] 显著 {int(card['significant'].sum())}/{len(card)} (NW-t p, m={m}全库)")
+    except Exception as e:
+        # 降级：多重检验不可用时保守放行并显式告警，不再静默全过
+        card["significant"] = True
+        print(f"  [BH] 多重检验异常，保守放行（请核查）: {e}")
 
     # + 家族特殊检验（spec 已在函数开头提取）
     card["special_ok"] = True
@@ -860,7 +874,9 @@ def _global_dedup(candidates_by_family: dict, cache, start_time, end_time, cfg) 
         kept = check_redundancy(df, all_names, threshold=eff_threshold,
                                 rank=rank)
         return [n for n in all_names if n in kept]
-    except Exception:
+    except Exception as e:
+        # 降级：全局去冗余异常时保守放行并告警，不再静默返回全量
+        print(f"  [全局去冗余] 计算异常，保守放行（请核查）: {e}")
         return all_names
 
 
@@ -1233,6 +1249,50 @@ def _read_registry_metrics(name: str):
     return ic_mean, icir_nw
 
 
+def _extract_eval_tags(deep_result: dict) -> dict:
+    """从深评结果提取环境/时效标签，写入候选池条目供训练按行情环境选用。
+
+    标签口径与深评报告一致：
+      - regime_valid: 牛熊/震荡分段 IC 达标占比
+      - cap_breadth: 大/中/小盘有效覆盖
+      - sector_breadth: 行业板块有效覆盖
+      - recent_validity / trend: 近1年有效性、边际趋势评分（0~1）
+      - meta_tags: 文字标签（拐点向上/近期走弱/高换手待降频等）
+    深评结果缺失时返回空 dict，不阻塞准入。
+    """
+    tags: dict = {}
+    if not deep_result:
+        return tags
+    qual = deep_result.get("qual_result") or {}
+    scenario = deep_result.get("scenario_results") or {}
+
+    def _valid_ratio(df):
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty or "ic_mean" not in df.columns:
+            return None
+        v = df["ic_mean"].dropna()
+        if len(v) == 0:
+            return None
+        return round(float((v.abs() >= 0.02).mean()), 2)
+
+    reg_df = scenario.get("market_regime")
+    if _valid_ratio(reg_df) is not None:
+        tags["regime_valid"] = _valid_ratio(reg_df)
+    cap_df = scenario.get("market_cap_ic")
+    if _valid_ratio(cap_df) is not None:
+        tags["cap_breadth"] = _valid_ratio(cap_df)
+    sec_df = scenario.get("industry_sector")
+    if _valid_ratio(sec_df) is not None:
+        tags["sector_breadth"] = _valid_ratio(sec_df)
+
+    if qual.get("recent_validity_score") is not None:
+        tags["recent_validity"] = round(float(qual["recent_validity_score"]), 2)
+    if qual.get("trend_score") is not None:
+        tags["trend"] = round(float(qual["trend_score"]), 2)
+    if qual.get("meta_tags"):
+        tags["meta_tags"] = list(qual["meta_tags"])
+    return tags
+
+
 def _run_deep_eval_mode(args, cfg):
     """模块 B（深评）+ 模块 C（三关准入）——唯一评测脚本模式。
 
@@ -1343,13 +1403,11 @@ def _run_deep_eval_mode(args, cfg):
         )
         print(f"[深评] 完成（{time.monotonic() - _tm:.1f}s）")
 
-    # ── 模块 C：三关准入 → 候选池 v2（机构：低相关 + 增量贡献 + 方向一致）──
+    # ── 模块 C：四关准入 → 候选池 v2（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）──
     if args.admit or args.admit_only:
         thresholds = {
             "max_correlation_existing": CONFIG["redundancy_threshold"],  # 0.70（WW self-corr 拒收红线）
-            "max_correlation_barra": 0.50,
-            "min_oos_icir": 0.5,
-            "min_recent_3y_ic_positive_ratio": 0.60,
+            "min_oos_icir": 0.5,  # 准入窗样本外 |ICIR_NW| 下限（强度闸，防弱因子入库）
             "direction_consistency_required": True,
             "icir_improve_min": 0.0,
             "admission_cutoff_date": ADMISSION_CUTOFF_DATE,
@@ -1417,10 +1475,12 @@ def _run_deep_eval_mode(args, cfg):
             else:
                 ic_mean = r.get("ic_mean")
                 icir_nw = r.get("icir_nw")
+            # [2026-11-20] 提取深评环境/时效标签，写入候选池条目供训练按环境选用
+            eval_tags = _extract_eval_tags(r.get("result"))
             ok = _run_admit_decision(
                 pool_path, thresholds, warehouse_root,
                 name, r.get("factor_info") or {}, tier, ic_mean, icir_nw,
-                label_frame=label_frame,
+                label_frame=label_frame, eval_tags=eval_tags,
             )
             if ok:
                 admitted += 1

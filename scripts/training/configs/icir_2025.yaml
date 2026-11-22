@@ -30,19 +30,10 @@ normalize_labels: true
 neutralize_labels: true
 symmetric_orthogonalization: false
 
-rolling_windows:
-  - name: Test_2023
-    train: ["2020-01-01", "2021-12-20"]
-    valid: ["2022-01-01", "2022-12-20"]
-    test: ["2023-01-01", "2023-12-31"]
-  - name: Test_2024
-    train: ["2021-01-01", "2022-12-20"]
-    valid: ["2023-01-01", "2023-12-20"]
-    test: ["2024-01-01", "2024-12-31"]
-  - name: Test_2025
-    train: ["2022-01-01", "2023-12-20"]
-    valid: ["2024-01-01", "2024-12-20"]
-    test: ["2025-01-01", "2025-12-31"]
+# 滚动窗口 (Walk-Forward)
+# 已抽离到 qlworks.training.rolling_windows，由训练脚本 --profile 频率档位动态生成
+# （high_freq / mid_low / low_freq，默认 mid_low），运行期覆盖本字段。
+rolling_windows: []
 
 top_k_factors: 50
 icir_window: 60

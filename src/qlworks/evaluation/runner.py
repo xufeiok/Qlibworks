@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 from .config import EvalConfig, DEFAULT_CONFIG
 from .preprocessor import preprocess_factor
+from .label_pipeline import build_dk_label
 from .factor_def import DataQualityReport
 from .ic_analysis import calc_daily_ic, calc_ic_stats, calc_decay_analysis, calc_rankic_series
 from .ic_analysis import calc_ic_half_life, calc_rolling_ic_stability
@@ -43,7 +44,7 @@ from .lifecycle import LifecycleManager
 from .factor_store import FactorStore
 from .ic_analysis import calc_fama_macbeth, calc_newey_west_tstat, calc_ic_bootstrap_ci, calc_lo_adjusted_sharpe
 from .group_analysis import filter_ashare_constraints, calc_capacity_analysis, calc_group_cumulative_returns
-from .group_analysis import calc_q1_q10_significance
+from .group_analysis import calc_q1_q10_significance, calc_monotonicity_rank
 from .statistical_tests import calc_factor_statistical_tests
 from .risk_analysis import calc_var_cvar
 from .config import EXTREME_EVENTS
@@ -339,13 +340,48 @@ ORDER BY p.ts_code, p.trade_date"""
                 filter_suspended=config.filter_suspended,
             )
 
-        # 2. IC 分析（含向量化 Spearman + 行业中性 IC）
-        logger.info(f"[{factor_name}] 开始计算 IC 序列...")
-        ic_series = calc_daily_ic(df_proc, factor_col, label_col, config.ic_method)
+        # 1c. 标签 DK_L 口径：行业+市值中性化残差标签（对齐训练端 neutralize_labels）。
+        #     中性化标签仅用于 IC/ICIR/方向类相关性指标；多空分层等金额口径仍用原始标签。
+        neu_label_col = config.label_name + "_NEU"
+        ic_label_col = label_col
+        if config.label_neutralize_ic:
+            try:
+                df_proc[neu_label_col] = build_dk_label(
+                    df_proc, label_col,
+                    ic_col if ic_col else "sw_l1",
+                    mc_col if mc_col else "circ_mv",
+                    quantile_norm=False,
+                )
+                if df_proc[neu_label_col].notna().sum() >= 30:
+                    ic_label_col = neu_label_col
+                else:
+                    logger.warning("[标签] 中性化标签有效样本不足，IC 回退原始收益标签")
+                    df_proc.drop(columns=[neu_label_col], inplace=True, errors="ignore")
+            except Exception as e:
+                logger.warning(f"[标签] 中性化失败，IC 回退原始收益标签: {e}")
+                ic_label_col = label_col
+
+        # 2. IC 分析：主口径（中性化残差标签，对齐训练端）+ raw 参考口径并列。
+        #    raw IC 衡量对原始收益的预测力，neu IC 衡量对纯 alpha 残差收益的预测力。
+        logger.info(f"[{factor_name}] 开始计算 IC 序列（标签口径: {ic_label_col}）...")
+        raw_ic_series = calc_daily_ic(df_proc, factor_col, label_col, config.ic_method)
+        raw_stats = calc_ic_stats(raw_ic_series, config.ic_annual_factor)
+
+        if ic_label_col == neu_label_col:
+            ic_series = calc_daily_ic(df_proc, factor_col, neu_label_col, config.ic_method)
+            ic_stats = calc_ic_stats(ic_series, config.ic_annual_factor)
+            ic_stats["raw_ic_mean"] = raw_stats["ic_mean"]
+            ic_stats["raw_icir"] = raw_stats["icir"]
+            ic_stats["raw_icir_nw"] = raw_stats["icir_nw"]
+            ic_stats["raw_win_rate"] = raw_stats["win_rate"]
+            ic_stats["label_basis"] = "neutralized"
+        else:
+            ic_series = raw_ic_series
+            ic_stats = raw_stats
+            ic_stats["label_basis"] = "raw"
         logger.info(f"[{factor_name}] IC 计算完成, 有效日期={len(ic_series.dropna())}")
-        ic_stats = calc_ic_stats(ic_series, config.ic_annual_factor)
         logger.info(f"[{factor_name}] IC 统计: mean={ic_stats['ic_mean']:.4f}, icir={ic_stats['icir']:.4f}, "
-                    f"icir_nw={ic_stats.get('icir_nw', 0):.4f}")
+                    f"icir_nw={ic_stats.get('icir_nw', 0):.4f} | raw_ic={raw_stats['ic_mean']:.4f}")
 
         # 2b. 行业中性 Rank IC（如果数据含 sw_l1 列）
         industry_ic_series = None
@@ -363,7 +399,9 @@ ORDER BY p.ts_code, p.trade_date"""
         q_df = quantile_returns(df_proc, factor_col, label_col, config.quantiles)
         group_means = calc_group_avg_returns(q_df) if not q_df.empty else pd.Series()
         mono = calc_monotonicity_score(q_df) if not q_df.empty else 0.0
+        mono_rank = calc_monotonicity_rank(q_df) if not q_df.empty else 0.0
         ic_stats["monotonicity"] = round(mono, 4)
+        ic_stats["monotonicity_rank"] = mono_rank
 
         # 3a. 分层净值曲线（10条分位组累计净值）
         decile_nav = calc_group_cumulative_returns(q_df, config.label_horizon) if not q_df.empty else pd.DataFrame()
@@ -371,20 +409,26 @@ ORDER BY p.ts_code, p.trade_date"""
 
         # 使用配置中的滑点参数（入场+出场+冲击成本），供多期持有收益分析使用
         total_bps = config.slippage_entry_bps + config.slippage_exit_bps + config.market_impact_bps
-        # [2026-10-15 修复] 主多空组合：
-        #   ① 不扣交易成本（纯 alpha 口径，机构标准）——交易成本属组合优化/实盘回测层处理，
-        #      计入单因子多空会把弱但真实的 alpha（日收益 < 双边成本）误判为负收益；
-        #   ② 按因子 IC 方向构建（负 IC 因子做多低值组=反转信号）——多空收益恒表示
-        #      “按信号正确方向使用”的收益，与评分/判定/展示口径统一，
-        #      负 IC 因子不再被误判“方向矛盾”。
+        # 主多空按因子 IC 方向构建（负 IC 因子做多低值组=反转信号），
+        # 收益恒表示“按信号正确方向使用”的收益；毛/净两套口径并存：
+        #   gross：未扣费纯 alpha 口径，用于观察因子理论价差；
+        #   net ：扣除双边成本（入场+出场+冲击）后的净超额，供评分与入库判定使用。
         _ic_dir = 1.0 if ic_stats.get("ic_mean", 0) >= 0 else -1.0
+        _cost_per_side = total_bps / 10000.0  # 单边成本（小数）
         if _ic_dir >= 0:
-            ls_df = long_short_returns(q_df, config.quantiles - 1, 0, cost=0.0)
+            ls_df_gross = long_short_returns(q_df, config.quantiles - 1, 0, cost=0.0)
+            ls_df_net = long_short_returns(q_df, config.quantiles - 1, 0, cost=_cost_per_side)
         else:
-            ls_df = long_short_returns(q_df, 0, config.quantiles - 1, cost=0.0)
-        ls_stats = calc_ls_stats(ls_df, config.ic_annual_factor, config.label_horizon)
+            ls_df_gross = long_short_returns(q_df, 0, config.quantiles - 1, cost=0.0)
+            ls_df_net = long_short_returns(q_df, 0, config.quantiles - 1, cost=_cost_per_side)
+        ls_stats = calc_ls_stats(ls_df_net, config.ic_annual_factor, config.label_horizon)
+        gross_stats = calc_ls_stats(ls_df_gross, config.ic_annual_factor, config.label_horizon)
+        ls_stats["annual_return_gross"] = gross_stats["annual_return"]
+        ls_stats["sharpe_gross"] = gross_stats["sharpe"]
         ls_stats["direction_sign"] = _ic_dir
         ls_stats["monotonicity"] = round(mono, 4)
+        ls_stats["monotonicity_rank"] = mono_rank
+        ls_stats["cost_per_side_bps"] = round(total_bps, 2)
         # [2026-10-15 修复] annual_return 已是百分数数值（calc_ls_stats 内 ×100），
         # 不能用 :.2% 再次 ×100（会显示 -1371% 类虚值）
         logger.info(f"[{factor_name}] 多空收益: {ls_stats.get('annual_return', 0):.2f}%, "
@@ -437,7 +481,7 @@ ORDER BY p.ts_code, p.trade_date"""
         # 3f. VaR / CVaR（基于多空组合收益）
         risk_metrics = {}
         try:
-            ls_returns = ls_df["ls_return"] if "ls_return" in ls_df.columns else pd.Series()
+            ls_returns = ls_df_net["ls_return"] if "ls_return" in ls_df_net.columns else pd.Series()
             risk_metrics = calc_var_cvar(ls_returns)
         except Exception as e:
             logger.warning(f"[风险分析] {factor_name} 跳过: {e}")
@@ -567,8 +611,19 @@ ORDER BY p.ts_code, p.trade_date"""
             recent_start_2y = (pd.Timestamp(config.end_time) - pd.DateOffset(years=2)).strftime("%Y-%m-%d")
             recent_df = df_proc[df_proc["datetime"] >= recent_start_2y]
             if len(recent_df["datetime"].unique()) > 20:
-                recent_ic_s = calc_daily_ic(recent_df, factor_col, label_col)
+                recent_ic_s = calc_daily_ic(recent_df, factor_col, ic_label_col)
                 recent_ic_stats = calc_ic_stats(recent_ic_s, config.ic_annual_factor)
+        except Exception:
+            pass
+
+        # [2026-11-20] 近1年 IC 统计：近期有效性 + IC 边际拐点判定（与近2年口径一致）
+        recent_1y_ic_stats = None
+        try:
+            recent_start_1y = (pd.Timestamp(config.end_time) - pd.DateOffset(years=1)).strftime("%Y-%m-%d")
+            recent_1y_df = df_proc[df_proc["datetime"] >= recent_start_1y]
+            if len(recent_1y_df["datetime"].unique()) > 20:
+                recent_1y_ic_s = calc_daily_ic(recent_1y_df, factor_col, ic_label_col)
+                recent_1y_ic_stats = calc_ic_stats(recent_1y_ic_s, config.ic_annual_factor)
         except Exception:
             pass
 
@@ -580,6 +635,7 @@ ORDER BY p.ts_code, p.trade_date"""
             scenario_results=scenario_results,
             control_results=control_results,
             recent_ic_stats=recent_ic_stats,  # 近2年 IC 统计（双门槛准入）
+            recent_1y_ic_stats=recent_1y_ic_stats,  # 近1年 IC（近期有效性 + 拐点趋势）
         )
         tier = qual_result["tier"]
 
@@ -655,7 +711,8 @@ ORDER BY p.ts_code, p.trade_date"""
         )
         report_path = gen.save(html)
         csv_path = str(report_dir / "_summary.csv")
-        gen.export_summary_csv(ic_stats, ls_stats, qual_result["qualified"], csv_path)
+        gen.export_summary_csv(ic_stats, ls_stats, qual_result["qualified"], csv_path,
+                               qual_result=qual_result)
 
         # 7. 注册表 + 生命周期
         reg_path = str(Path(config.registry_dir) / "registry.json")
@@ -678,6 +735,7 @@ ORDER BY p.ts_code, p.trade_date"""
             "factor_name": factor_name, "ic_stats": ic_stats,
             "group_means": group_means, "ls_stats": ls_stats,
             "robustness_df": robustness_df, "qual_result": qual_result,
+            "scenario_results": scenario_results,
             "report_path": str(report_path), "qualified_path": qualified_path,
             "lifecycle_stage": qual_result.get("lifecycle_stage", ""),
             "data_quality": dq_report,
@@ -695,6 +753,19 @@ ORDER BY p.ts_code, p.trade_date"""
         if not config.enable_walk_forward:
             return self.evaluate(factor_name, df)
         df = df.sort_values('datetime').reset_index(drop=True)
+        # 标签口径对齐：开关开启且含暴露列时，WF 外推 IC 同样使用中性化残差标签
+        wf_label_col = config.label_name
+        if getattr(config, "label_neutralize_ic", False) and (
+            "sw_l1" in df.columns or "circ_mv" in df.columns
+        ):
+            try:
+                _neu = build_dk_label(df, config.label_name,
+                                      "sw_l1", "circ_mv", quantile_norm=False)
+                if _neu.notna().sum() >= 30:
+                    df[config.label_name + "_NEU"] = _neu
+                    wf_label_col = config.label_name + "_NEU"
+            except Exception as e:
+                logger.warning(f"[标签] WF 中性化失败，回退原始标签: {e}")
         all_dates = sorted(df['datetime'].unique())
         if len(all_dates) < 200:
             return self.evaluate(factor_name, df)
@@ -731,8 +802,8 @@ ORDER BY p.ts_code, p.trade_date"""
             valid_df = df[(df['datetime'] >= str(vs)[:10]) & (df['datetime'] <= str(ve)[:10])]
             if train_df.empty or valid_df.empty:
                 continue
-            train_ic = calc_daily_ic(train_df, factor_name, config.label_name).dropna()
-            valid_ic = calc_daily_ic(valid_df, factor_name, config.label_name).dropna()
+            train_ic = calc_daily_ic(train_df, factor_name, wf_label_col).dropna()
+            valid_ic = calc_daily_ic(valid_df, factor_name, wf_label_col).dropna()
             if len(train_ic) < 10 or len(valid_ic) < 10:
                 continue
             # [估计-外推 2026-10-13] train 段估计方向签名 → valid 段按签名方向检验。

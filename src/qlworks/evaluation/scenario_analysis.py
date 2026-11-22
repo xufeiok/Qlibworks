@@ -290,7 +290,10 @@ def bivariate_sort(
     目的是检验因子在控制 primary_col（如市值）后是否仍有独立预测力。
 
     Returns:
-        DataFrame: [primary_group, q0_mean, qN_mean, ls_return, monotonicity, n_days]
+        DataFrame: [primary_group, q0_mean..q{N-1}_mean, qN_mean, ls_return,
+        monotonicity, n_days]。各因子层收益全部保留，供热力图与分层表使用；
+        ``monotonicity`` 为“每个市值组内因子层收益的单调方向系数”跨组平均，
+        衡量控制市值后因子自身的分层单调性（而非组内多空价差沿市值的单调性）。
     """
     if primary_col not in df.columns:
         logger.warning(f"[双变量] 缺少{primary_col}列，跳过")
@@ -330,32 +333,40 @@ def bivariate_sort(
                     q_means[sg] = float(l_pg[sg_mask].mean())
 
             if len(q_means) >= 2:
+                rec = {"primary_group": pg, "datetime": dt}
+                for sg in range(secondary_n):
+                    rec[f"q{sg}_mean"] = q_means.get(sg, np.nan)
                 q0 = q_means.get(0, 0)
                 qN = q_means.get(secondary_n - 1, 0)
-                results.append({
-                    "primary_group": pg,
-                    "datetime": dt,
-                    "q0_mean": q0,
-                    "qN_mean": qN,
-                    "ls_return": qN - q0,
-                })
+                rec["qN_mean"] = qN
+                rec["ls_return"] = qN - q0
+                results.append(rec)
 
     if not results:
         return pd.DataFrame()
 
     rdf = pd.DataFrame(results)
-    summary = rdf.groupby("primary_group").agg(
-        q0_mean=("q0_mean", "mean"),
-        qN_mean=("qN_mean", "mean"),
-        ls_return=("ls_return", "mean"),
-        n_days=("datetime", "nunique"),
-    ).reset_index()
+    layer_cols = [f"q{sg}_mean" for sg in range(secondary_n)]
+    agg_dict = {c: (c, "mean") for c in layer_cols}
+    agg_dict["ls_return"] = ("ls_return", "mean")
+    agg_dict["n_days"] = ("datetime", "nunique")
+    summary = rdf.groupby("primary_group").agg(**agg_dict).reset_index()
+    summary["qN_mean"] = summary[f"q{secondary_n - 1}_mean"]
 
-    ls_vals = summary.sort_values("primary_group")["ls_return"].values
-    diffs = np.diff(ls_vals)
-    n_pos = (diffs > 0).sum()
-    n_neg = (diffs < 0).sum()
-    summary["monotonicity"] = (n_pos - n_neg) / max(n_pos + n_neg, 1)
+    # 单调性：在每个市值组内，按因子层 0→N-1 的平均收益序列算方向系数，
+    # 再跨市值组平均。系数 ∈ [-1, 1]：+1 严格递增，-1 严格递减，0 无排序规律。
+    mono_by_group = []
+    for _, row in summary.iterrows():
+        means = np.array([row[c] for c in layer_cols], dtype=float)
+        means = means[~np.isnan(means)]
+        if len(means) >= 2:
+            diffs = np.diff(means)
+            n_pos = int((diffs > 0).sum())
+            n_neg = int((diffs < 0).sum())
+            total = n_pos + n_neg
+            if total > 0:
+                mono_by_group.append((n_pos - n_neg) / total)
+    summary["monotonicity"] = float(np.mean(mono_by_group)) if mono_by_group else 0.0
 
     return summary
 

@@ -135,7 +135,11 @@ def quantile_returns(
 
 
 def calc_monotonicity_score(q_df: pd.DataFrame) -> float:
-    """计算分层单调性得分 [-1, 1]。
+    """分层单调性得分 [-1, 1]（符号方向口径）。
+
+    逐日统计分组收益 diff 的正负占比：正序/逆序天数差 ÷ 总天数。
+    仅反映方向一致性，不区分收益差值大小，故另由
+    ``calc_monotonicity_rank`` 提供 Spearman 秩相关口径。
 
     q_df 包含 datetime / quantile / mean / count 四列（扁平格式）。
     """
@@ -152,6 +156,30 @@ def calc_monotonicity_score(q_df: pd.DataFrame) -> float:
         if total > 0:
             scores.append((n_pos - n_neg) / total)
     return float(np.mean(scores)) if scores else 0.0
+
+
+def calc_monotonicity_rank(q_df: pd.DataFrame) -> float:
+    """分层单调性 Spearman 秩相关 [-1, 1]（收益量级口径）。
+
+    先按 quantile 聚合全样本平均收益，再计算分组序号与组均收益的
+    Spearman 秩相关系数：±1 表示严格单调，0 表示无排序规律。
+    相比符号占比口径，该指标对组间收益差值大小敏感，能识别
+    "符号大体顺、但中段差值混乱" 的弱分层。
+
+    Returns:
+        [-1, 1] 的秩相关系数；样本不足返回 0.0。
+    """
+    if q_df is None or q_df.empty or "quantile" not in q_df.columns:
+        return 0.0
+    group_means = q_df.groupby("quantile")["mean"].mean().sort_index()
+    if len(group_means) < 3:
+        return 0.0
+    try:
+        from scipy.stats import spearmanr
+        rho, _ = spearmanr(group_means.index.values, group_means.values)
+        return round(float(rho), 4) if rho is not None and not np.isnan(rho) else 0.0
+    except Exception:
+        return 0.0
 
 
 def long_short_returns(
@@ -200,7 +228,9 @@ def calc_ls_stats(ls_df: pd.DataFrame, annual_factor: float = 252.0, label_horiz
     # 如 5日标签: 日频等效 = 标签值 / 5
     daily_equiv = returns / label_horizon if label_horizon > 1 else returns
     ann_ret = float(daily_equiv.mean()) * annual_factor
-    ann_vol = float(returns.std()) / np.sqrt(label_horizon) * np.sqrt(annual_factor) if label_horizon > 1 else float(returns.std()) * np.sqrt(annual_factor)
+    # 波动年化：直接对日频等效收益序列取标准差，不再对原始标签方差除以 horizon。
+    # 重叠标签的方差含自相关结构，简单除以 horizon 会系统性低估波动、抬高夏普。
+    ann_vol = float(daily_equiv.std()) * np.sqrt(annual_factor)
     sharpe = ann_ret / ann_vol if ann_vol > 1e-12 else 0.0
 
     # 累积用日频等效收益，避免多期标签的复利爆炸

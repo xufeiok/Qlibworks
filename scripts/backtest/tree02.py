@@ -9,7 +9,7 @@ from qlib.data import D
 from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy import EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
-from qlworks.config import QLIB_DATA_DIR, output_file
+from qlworks.config import QLIB_DATA_DIR, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
 
 # ==============================================================================
 # [参数区] — 所有可调参数一目了然
@@ -47,8 +47,9 @@ MAX_PER_INDUSTRY = 4                      # 单行业最大持仓数
 
 # ==============================================================================
 
-SCORE_PATH = output_file("train_tree-doubao", "backtest", SCORE_FILE)
-OUTPUT_DIR = os.path.dirname(__file__)
+SCORE_PATH = output_file(CATEGORY_SELECTION, "train_tree-doubao", SCORE_FILE)
+# 回测结果目录在 main() 内创建（outputs/backtest_results/tree02/<生成时间>/），
+# 避免子进程导入本模块时重复生成时间戳目录
 
 
 def main():
@@ -138,7 +139,7 @@ def main():
         initial_cash=INITIAL_CASH,
         commission=COMMISSION,
         set_slippage_perc=SLIPPAGE,
-        output_dir=OUTPUT_DIR,
+        output_dir=str(get_output_dir(CATEGORY_BACKTEST, "tree02")),
         start_date=start_date,
         end_date=end_date,
     )

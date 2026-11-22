@@ -214,8 +214,14 @@ def _classify_reasons(reasons: list, turnover_stats: dict = None,
         (core_failures, characteristic_notes)
     """
     # 被认定为「特征提示」的 reason 前缀列表
+    # 注：换手相关条目已在评分处区分——高换手+净超额为负归核心缺陷，
+    #     仅高换手但净超额为正归特征提示，前缀匹配不再单独豁免换手。
+    # [2026-11-20] 成本不可行（毛有效、扣费后为负、需平滑/降频）归特征提示，进观察队列而非否决；
+    #     近期偏弱/边际走弱属时效属性，亦归特征提示，不做核心否决。
     characteristic_patterns = [
-        "衰减", "换手", "数据不可用", "数据缺失",
+        "衰减", "数据不可用", "数据缺失",
+        "需信号平滑", "需观察衰减", "近期 IC", "边际走弱", "边际走强",
+        "换手率",  # 换手属交易成本属性；仅"高换手+净超额为负且毛收益不达标"才在评分处归核心缺陷
     ]
     core_failures = []
     characteristic_notes = []
@@ -243,23 +249,29 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
                            coverage_pct=1.0,
                            scenario_results=None,
                            control_results=None,
-                           recent_ic_stats=None):  # 近2年 IC 统计（双门槛准入）
+                           recent_ic_stats=None,
+                           recent_1y_ic_stats=None):  # 近1年 IC（近期有效性 + 拐点趋势）
     """综合评估因子等级，输出三级推荐（强烈推荐/推荐/观察/不推荐）。
 
-    评分公式（满分100分，10 维评分）：
-      IC 均值        × 16  （基础预测力）
-      ICIR           × 12  （预测稳定性）
-      胜率           × 12  （方向正确率）
-      多空年化收益   × 12  （实际选股收益）
-      多空夏普       × 8   （收益风险比）
-      IC 衰减速度    × 8   （信号持久性，特征提示不否决）
-      换手率         × 4   （交易成本，特征提示不否决）
-      数据覆盖率     × 8   （样本代表性）
-      场景稳健性     × 12  （跨市值/牛熊/行业的表现一致性）
-      残差独立性     × 8   （剔除市值/行业后的纯因子预测力）
+    评分公式（满分100分，13 维，分「全段稳健性」与「近期有效性」两组）：
+      全段稳健性（90 分）
+        IC 均值        × 12  （基础预测力）
+        ICIR           × 10  （预测稳定性，优先 NW 自相关修正口径）
+        胜率           × 10  （方向正确率）
+        多空年化净收益 × 10  （扣费后实际选股收益）
+        多空夏普       × 6   （收益风险比）
+        分层单调性     × 10  （分组排序区分度，秩相关口径，弱分层否决）
+        IC 衰减速度    × 5   （信号持久性，特征提示不否决）
+        换手率         × 6   （交易成本，高换手+净超额为负时否决）
+        数据覆盖率     × 5   （样本代表性）
+        场景稳健性     × 8   （跨市值/牛熊/行业的表现一致性）
+        残差独立性     × 8   （剔除市值/行业后的纯因子预测力）
+      近期有效性（10 分）
+        近1年有效性    × 6   （当前市况下是否仍有效，避免长样本稀释近期起势因子）
+        IC 边际趋势    × 4   （近1年 vs 全段 IC 强弱拐点：走强/走弱/平稳）
     满分 = 100
 
-    双门槛准入（近2年 + 全样本）：
+    双门槛准入（近2年 + 全样本 ICIR）：
       - 近2年 ICIR ≥ 0.3 **且** 全样本 ICIR ≥ 0.15 → 核心因子，高权重
       - 全样本 ICIR < 0.15 **但** 近2年 ICIR ≥ 0.3 → 辅助因子，低权重（satellite）
       - 仅近半年突然走强，长期为负 → 直接淘汰（reject）
@@ -277,7 +289,7 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
     reasons = []
     scores = {}
 
-    # 1. IC 均值（权重 16）— 核心否决项
+    # 1. IC 均值（权重 14）— 核心否决项
     # [2026-10-15 修复] 保留 IC 实际符号用于方向判定；评分/门槛用绝对值衡量强度
     ic_signed = float(ic_stats.get("ic_mean", 0))
     ic_abs = abs(ic_signed)
@@ -287,41 +299,50 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
         reasons.append(f"IC {ic_abs:.4f} < {config.ic_threshold}")
 
     # 跨维度校验（多空收益已在 runner 层按 IC 方向构建：负 IC 因子做多低值组=反转信号）：
-    #   此处直接评价“按信号正确方向使用”的多空收益；仍显著为负 → 信号经济价值失效（真·方向矛盾）。
+    #   此处直接评价“按信号正确方向使用”的多空净收益；仍显著为负 → 信号经济价值失效（真·方向矛盾）。
     ls_ret_raw = ls_stats.get("annual_return", 0)
     ls_aligned = ls_ret_raw
     if ic_abs > config.ic_threshold * 0.5 and ls_aligned < -2.0:
         ic_penalty = max(1.0 - abs(ls_aligned) / 30.0, 0.3)
         scores["ic"] = min(scores["ic"], ic_penalty)
-        reasons.append(f"多空年化 {ls_aligned:.1f}%（按因子方向）显著为负，信号经济价值失效")
+        reasons.append(f"多空净年化 {ls_aligned:.1f}%（按因子方向）显著为负，信号经济价值失效")
 
-    # 2. ICIR（权重 12）— 核心否决项
-    icir = abs(ic_stats.get("icir", 0))
+    # 2. ICIR（权重 10）— 核心否决项；优先采用 NW 自相关修正后的 ICIR，口径更保守
+    icir_raw = ic_stats.get("icir_nw", ic_stats.get("icir", 0))
+    icir = abs(icir_raw)
     scores["icir"] = min(icir / config.icir_threshold, 1.0) if config.icir_threshold > 0 else 0
     if icir < config.icir_threshold:
-        reasons.append(f"ICIR {icir:.4f} < {config.icir_threshold}")
+        reasons.append(f"ICIR(NW) {icir:.4f} < {config.icir_threshold}")
 
-    # 3. 胜率（权重 12）— 核心否决项
+    # 3. 胜率（权重 10）— 核心否决项
     wr = ic_stats.get("win_rate", 0)
     scores["win_rate"] = min(wr / config.win_rate_threshold, 1.0) if config.win_rate_threshold > 0 else 0
     if wr < config.win_rate_threshold:
         reasons.append(f"胜率 {wr:.2%} < {config.win_rate_threshold:.0%}")
 
-    # 4. 多空年化收益（权重 12）— 核心否决项（按 IC 方向对齐：负 IC 因子取反转收益）
+    # 4. 多空年化净收益（权重 12）— 核心否决项（按 IC 方向对齐，已扣双边成本）
     threshold_ret = config.ls_annual_return_threshold * 100
     scores["ls_return"] = min(max(ls_aligned / threshold_ret, 0), 1.0) if threshold_ret > 0 else 0
     if ls_aligned < threshold_ret:
-        reasons.append(f"多空年化 {ls_aligned:.2f}% < {threshold_ret:.0f}%")
+        reasons.append(f"多空净年化 {ls_aligned:.2f}% < {threshold_ret:.0f}%")
 
-    # 5. 多空夏普（权重 8）— 核心否决项
-    # [2026-10-15 修复] ls_stats 已在 runner 层按因子方向构建（负 IC 因子为反转后），直接使用
+    # 5. 多空夏普（权重 8）— 核心否决项（扣费后口径）
     ls_sharpe_raw = ls_stats.get("sharpe", 0)
     ls_sharpe = ls_sharpe_raw
     scores["ls_sharpe"] = min(max(ls_sharpe / config.ls_sharpe_threshold, 0), 1.0) if config.ls_sharpe_threshold > 0 else 0
     if ls_sharpe < config.ls_sharpe_threshold:
         reasons.append(f"多空夏普 {ls_sharpe:.4f} < {config.ls_sharpe_threshold}")
 
-    # 6. IC 衰减速度（权重 8）— 特征提示，不否决
+    # 6. 分层单调性（权重 10）— 核心否决项：优先用 Spearman 秩相关口径
+    mono_rank = float(ls_stats.get("monotonicity_rank", ic_stats.get("monotonicity_rank", 0.0)) or 0.0)
+    mono_sign = float(ls_stats.get("monotonicity", ic_stats.get("monotonicity", 0.0)) or 0.0)
+    # 负 IC 反转因子的单调方向与正序相反，秩相关取绝对值衡量排序规整度
+    mono_abs = abs(mono_rank) if mono_rank != 0 else abs(mono_sign)
+    scores["monotonicity"] = min(mono_abs, 1.0)
+    if mono_abs < 0.3:
+        reasons.append(f"分层单调性偏弱（秩相关 {mono_rank:.2f}），分组排序区分度不足，不满足核心因子要求")
+
+    # 7. IC 衰减速度（权重 6）— 特征提示，不否决
     decay_score = 1.0
     if decay_df is not None and not decay_df.empty and len(decay_df) > 1:
         first_ic = abs(decay_df["ic_mean"].iloc[0])
@@ -334,38 +355,87 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
     if decay_score < 0.3:
         reasons.append(f"IC衰减偏快({decay_score:.2f})，属于因子策略属性，不影响入库判断")
 
-    # 7. 换手率（权重 4）— 特征提示，不否决
+    # 8. 换手率（权重 6）— 高换手且净超额为负时升级为核心缺陷
     turnover_score = 1.0
+    avg_to = 0.0
     if turnover_stats:
         avg_to = turnover_stats.get("avg_turnover", 0)
         turnover_score = max(1.0 - avg_to * 2, 0.0)
     scores["turnover"] = turnover_score
-    if turnover_score < 0.5:
-        reasons.append(f"换手率偏高({turnover_stats.get('avg_turnover',0):.2%})，属于因子策略属性，不影响入库判断")
+    high_turnover = avg_to > 0.5
+    # [2026-11-20] 成本不可行降级而非否决：毛收益有效但扣费后为负 → 标注"需平滑/降频"，
+    # 归入特征提示进 watch 观察队列，不在核心缺陷里直接判死；仅高换手+毛净双无效才否决。
+    gross_ret = ls_stats.get("annual_return_gross", np.nan)
+    gross_valid = not (gross_ret is None or (isinstance(gross_ret, float) and np.isnan(gross_ret)))
+    turnover_core_failure = False  # 高换手+净超额为负且毛收益不达标 → 核心缺陷
+    if high_turnover and ls_aligned < 0:
+        if gross_valid and gross_ret >= config.ls_annual_return_threshold * 100:
+            reasons.append(f"高换手({avg_to:.2%})扣费后净超额为负({ls_aligned:.1f}%)，"
+                           f"毛年化{gross_ret:.1f}%仍有效，需信号平滑/降频后再评估（非因子失效）")
+        else:
+            turnover_core_failure = True
+            reasons.append(f"换手率偏高({avg_to:.2%})且扣费后净超额为负({ls_aligned:.1f}%)，交易成本侵蚀收益")
+    elif turnover_score < 0.5:
+        reasons.append(f"换手率偏高({avg_to:.2%})，属于因子策略属性，不影响入库判断")
 
-    # 8. 数据覆盖率（权重 8）
+    # 9. 数据覆盖率（权重 5）
     coverage_score = min(coverage_pct / 0.5, 1.0)
     scores["coverage"] = coverage_score
     if coverage_pct < 0.3:
         reasons.append(f"数据覆盖率仅{coverage_pct:.0%}, 样本不足")
 
-    # ── 9. 场景稳健性（权重 12）──
+    # ── 10. 场景稳健性（权重 8）──
     scenario_score, scenario_reasons = calc_scenario_robustness(scenario_results, direction_sign)
     scores["scenario_robustness"] = scenario_score
     reasons.extend(scenario_reasons)
 
-    # ── 10. 残差独立性（权重 8）──
+    # ── 11. 残差独立性（权重 4）──
     independence_score, ind_reasons = calc_residual_independence(control_results, ic_abs)
     scores["residual_independence"] = independence_score
     reasons.extend(ind_reasons)
 
-    # 加权总分（10 维，满分 100）
+    # ── 12. 近1年有效性（权重 8）：当前市况下是否仍有效，避免长样本稀释近期起势因子 ──
+    recent_1y_ic = recent_1y_ic_stats.get("ic_mean") if recent_1y_ic_stats else None
+    recent_1y_icir = recent_1y_ic_stats.get("icir_nw", recent_1y_ic_stats.get("icir")) if recent_1y_ic_stats else None
+    if recent_1y_ic is None:
+        scores["recent_validity"] = 0.5  # 无近期数据 → 中性，不惩罚也不鼓励
+        reasons.append("近1年 IC 数据不可用，近期有效性按中性 0.5 计")
+    else:
+        r1y_abs = abs(float(recent_1y_ic))
+        r1y_icir = abs(float(recent_1y_icir or 0))
+        # 近期 IC 强度 + 近期 ICIR 稳定性各占一半
+        s_ic = min(r1y_abs / config.ic_threshold, 1.0) if config.ic_threshold > 0 else 0
+        s_icir = min(r1y_icir / config.icir_threshold, 1.0) if config.icir_threshold > 0 else 0
+        scores["recent_validity"] = round(0.6 * s_ic + 0.4 * s_icir, 4)
+        if r1y_abs < config.ic_threshold * 0.5:
+            reasons.append(f"近1年 IC {r1y_abs:.4f} 偏弱，因子当前市况适配度不足")
+
+    # ── 13. IC 边际趋势（权重 6）：近1年 IC 相对全段走强/走弱/平稳 ──
+    if recent_1y_ic is not None and ic_abs > 1e-8:
+        ratio = abs(float(recent_1y_ic)) / ic_abs  # >1 近期走强，<1 走弱
+        if ratio >= 1.2:
+            scores["trend"] = 1.0
+            reasons.append(f"IC 边际走强（近1年 |IC| 为全段 {ratio:.1f} 倍），拐点向上")
+        elif ratio >= 0.8:
+            scores["trend"] = 0.7
+        elif ratio >= 0.4:
+            scores["trend"] = 0.4
+            reasons.append(f"IC 边际走弱（近1年 |IC| 为全段 {ratio:.1f} 倍），需观察衰减")
+        else:
+            scores["trend"] = 0.1
+            reasons.append(f"IC 显著走弱（近1年 |IC| 仅全段 {ratio:.1f} 倍），因子近期接近失效")
+    else:
+        scores["trend"] = 0.5  # 数据不足中性
+
+    # 加权总分（13 维，满分 100）
     weights = {
-        "ic": 16, "icir": 12, "win_rate": 12,
-        "ls_return": 12, "ls_sharpe": 8,
-        "decay": 8, "turnover": 4, "coverage": 8,
-        "scenario_robustness": 12,
+        "ic": 12, "icir": 10, "win_rate": 10,
+        "ls_return": 10, "ls_sharpe": 6,
+        "monotonicity": 10,
+        "decay": 5, "turnover": 6, "coverage": 5,
+        "scenario_robustness": 8,
         "residual_independence": 8,
+        "recent_validity": 6, "trend": 4,
     }
     composite_score = round(sum(
         scores.get(k, 0) * w for k, w in weights.items()
@@ -375,6 +445,12 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
     core_failures, characteristic_notes = _classify_reasons(
         reasons, turnover_stats, decay_df, scenario_results
     )
+    # 高换手+净超额为负且毛收益不达标：换手条目强制归核心缺陷（覆盖前缀豁免）
+    if turnover_core_failure:
+        for r in reasons:
+            if "换手率偏高" in r and r in characteristic_notes:
+                characteristic_notes.remove(r)
+                core_failures.append(r)
 
     # ── 双门槛准入（近2年 + 全样本 ICIR） ──
     # [Citadel Alpha Lab] 解决长短周期冲突，防止短命脉冲因子入库
@@ -401,21 +477,43 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
             characteristic_notes.append(f"双门槛达标：全样本 ICIR={full_icir:.2f} ≥ 0.15，近2年 ICIR={recent_icir:.2f} ≥ 0.3")
             composite_score = min(composite_score + 2, 100)
 
-    # 等级判定：三档推荐 + watchdog
+    # ── 等级判定：三档推荐 + watch 观察队列 ──
     n_core = len(core_failures)
+
+    # [2026-11-20] 近期弱、全段底子尚可 → 分流 watch 观察，不直接 reject：
+    # 全段 IC/ICIR 达标、无核心缺陷，仅近期有效性或边际趋势走弱，属时效观察对象，
+    # 留待下一轮滚动重估；只有全段本身无效才落 reject。
+    recent_weak_only = (
+        n_core == 0 and composite_score < config.watch_composite_min
+        and ic_abs >= config.ic_threshold
+        and icir >= config.icir_threshold * 0.5
+    )
 
     if n_core == 0 and composite_score >= 90:
         tier = "core"
     elif composite_score >= config.satellite_composite_min:
         tier = "satellite"
-    elif composite_score >= config.watch_composite_min:
+    elif composite_score >= config.watch_composite_min or recent_weak_only:
         tier = "watch"
+        if recent_weak_only:
+            characteristic_notes.append("全段底子尚可但近期偏弱，列入观察队列，待下一轮滚动重估")
     else:
         tier = "reject"
 
     # qualified=True 仅用于核心/卫星（推荐入库）
     qualified = tier in ("core", "satellite")
     rec_label, rec_detail = _RECOMMENDATIONS.get(tier, ("不推荐", ""))
+
+    # 近期/趋势元信息（供报告展示与候选池标签挂载）
+    meta_tags = []
+    if recent_1y_ic is not None:
+        meta_tags.append(f"近1年IC={recent_1y_ic:.4f}")
+    if scores.get("trend") == 1.0:
+        meta_tags.append("IC拐点向上")
+    elif scores.get("trend") == 0.1:
+        meta_tags.append("IC近期走弱")
+    if gross_valid and gross_ret >= config.ls_annual_return_threshold * 100 and ls_aligned < 0:
+        meta_tags.append("高换手待降频")
 
     return {
         "qualified": qualified,
@@ -430,6 +528,12 @@ def evaluate_qualification(ic_stats, ls_stats, config=None,
         # [2026-10-15 新增] 因子方向与按方向对齐的多空收益（供报告展示统一口径）
         "direction_sign": direction_sign,
         "ls_aligned_annual_return": ls_aligned,
+        # [2026-11-20] 近期有效性/趋势/成本标签
+        "meta_tags": meta_tags,
+        "recent_1y_ic": recent_1y_ic,
+        "recent_1y_icir": recent_1y_icir,
+        "trend_score": scores.get("trend"),
+        "recent_validity_score": scores.get("recent_validity"),
     }
 
 
@@ -491,6 +595,9 @@ def update_factor_registry(registry_path, factor_name, eval_result, ic_stats, ls
         "ic_mean": ic_stats.get("ic_mean"),
         "icir": ic_stats.get("icir"),
         "icir_nw": ic_stats.get("icir_nw"),
+        "raw_ic_mean": ic_stats.get("raw_ic_mean"),
+        "raw_icir_nw": ic_stats.get("raw_icir_nw"),
+        "label_basis": ic_stats.get("label_basis"),
     })
 
     entry = {
@@ -504,10 +611,18 @@ def update_factor_registry(registry_path, factor_name, eval_result, ic_stats, ls
         "icir": ic_stats.get("icir"),
         "icir_nw": ic_stats.get("icir_nw"),
         "win_rate": ic_stats.get("win_rate"),
+        "raw_ic_mean": ic_stats.get("raw_ic_mean"),
+        "raw_icir": ic_stats.get("raw_icir"),
+        "raw_icir_nw": ic_stats.get("raw_icir_nw"),
+        "label_basis": ic_stats.get("label_basis"),
         "ls_annual_return": ls_stats.get("annual_return"),
         "ls_sharpe": ls_stats.get("sharpe"),
         "ls_max_drawdown": ls_stats.get("max_drawdown"),
         "reasons": eval_result.get("reasons", []),
+        "meta_tags": eval_result.get("meta_tags", []),
+        "recent_1y_ic": eval_result.get("recent_1y_ic"),
+        "trend_score": eval_result.get("trend_score"),
+        "recent_validity_score": eval_result.get("recent_validity_score"),
     }
     idx = next((i for i, e in enumerate(factors) if e.get("name") == factor_name), None)
     if idx is not None:

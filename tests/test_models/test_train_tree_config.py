@@ -38,10 +38,9 @@ class TestTrainTreeConfig(unittest.TestCase):
         )
 
         self.assertEqual(result["end_time"], "2026-07-14")
-        self.assertEqual(result["rolling_windows"][-1]["name"], "Test_2026")
-        self.assertEqual(result["rolling_windows"][-1]["train"], ("2023-01-01", "2024-12-20"))
-        self.assertEqual(result["rolling_windows"][-1]["valid"], ("2025-01-01", "2025-12-20"))
-        self.assertEqual(result["rolling_windows"][-1]["test"], ("2026-01-01", "2026-07-14"))
+        # 滚动窗口改由 --profile 档位生成，该函数不再追加 Test_<年> 窗口
+        self.assertEqual(result["rolling_windows"], base_config["rolling_windows"])
+        self.assertEqual(result["rolling_windows"][-1]["name"], "Test_2025")
 
     def test_build_effective_local_config_keeps_existing_range_when_not_needed(self):
         base_config = copy.deepcopy(train_tree.LOCAL_CONFIG)
@@ -51,7 +50,7 @@ class TestTrainTreeConfig(unittest.TestCase):
         )
 
         self.assertEqual(result["end_time"], "2025-12-31")
-        self.assertEqual(result["rolling_windows"][-1]["name"], "Test_2025")
+        self.assertEqual(result["rolling_windows"], base_config["rolling_windows"])
 
 
 if __name__ == "__main__":

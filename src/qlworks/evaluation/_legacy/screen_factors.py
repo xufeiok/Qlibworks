@@ -57,8 +57,6 @@ from qlworks.evaluation.selector import (
     compute_factor_ics, compute_daily_ic_frame, select_top_by_abs, screening_pipeline,
 )
 from qlworks.features.dataset import build_custom_feature_cache
-from qlworks.processors.neutralize import CSNeutralize
-from qlworks.processors.quantile_norm import CSQuantileNorm
 from qlworks.config import QLIB_DATA_DIR
 from qlworks.pipeline_config import (
     LABEL_EXPR, LABEL_NAME, INSTRUMENTS, START_TIME, END_TIME,
@@ -161,14 +159,13 @@ def _load_label_series(feature_cache, label_expr: str, label_name: str,
 
 
 def _apply_dk_label(series: pd.Series, tradeable_mask: dict | None = None) -> pd.Series:
-    """标签 DK_L 管线：CSNeutralize(industry+mv) → CSQuantileNorm。
+    """标签 DK_L 管线：行业+市值中性化 → 截面分位化（复用 evaluation.label_pipeline）。
 
-    [口径修复] 与 select_factors.py / train_tree-doubao.py 的 neutralize_labels 逐位对齐：
-      ① CSNeutralize：Ridge 回归剥离行业/市值风格暴露（纯 alpha 口径）
-      ② CSQuantileNorm：截面分位化
+    [口径] 与 select_factors.py / train_tree-doubao.py 的 neutralize_labels 逐位对齐：
+      ① 中性化：Ridge(α=1e-5) 剥离申万一级行业 + 对数流通市值风格暴露（纯 alpha 口径）
+      ② 分位化：截面 rank(pct)
     否则风格 beta 因子（行业/市值代理）在粗筛端 IC 虚高，与训练端标签口径错位。
-    执行顺序对齐 select_factors：先剔除无标签样本 → 再按 tradeable_mask 剔除
-    ST/次新截面（与因子侧 IC 面板同口径）→ 最后中性化。
+    执行顺序：先剔除无标签样本 → 再按 tradeable_mask 剔除 ST/次新截面 → 最后中性化。
 
     Args:
         series: (instrument, datetime) MultiIndex 的原始标签 Series（涨跌停等不可交易
@@ -177,8 +174,10 @@ def _apply_dk_label(series: pd.Series, tradeable_mask: dict | None = None) -> pd
 
     Returns:
         DK_L 中性化后的标签 Series；无行业/市值暴露的样本为 NaN，交由下游 dropna
-        （Spearman IC 对 CSQuantileNorm 的 rank 单调变换不变，实际生效的是中性化部分）
+        （Spearman IC 对分位化 rank 单调变换不变，实际生效的是中性化部分）
     """
+    from qlworks.evaluation.label_pipeline import apply_dk_label_series
+
     # ① 剔除无标签样本（对齐 select_factors 先 dropna 后中性化）
     series = series.dropna()
     # ② 剔除 ST/次新截面（与因子侧掩码同口径）
@@ -186,13 +185,10 @@ def _apply_dk_label(series: pd.Series, tradeable_mask: dict | None = None) -> pd
         series = _apply_tradeable_mask(series.to_frame(), tradeable_mask).iloc[:, 0]
     if series.empty:
         return series
-    # ③ DK_L：中性化 + 分位化
-    frame = series.rename(LABEL_NAME).to_frame()
-    frame.columns = pd.MultiIndex.from_tuples([("label", LABEL_NAME)])
-    frame = CSNeutralize(fields_group="label",
-                         industry_field="sw_l1", market_cap_field="circ_mv").__call__(frame)
-    frame = CSQuantileNorm(fields_group="label").__call__(frame)
-    return frame[("label", LABEL_NAME)].rename(LABEL_NAME)
+    # ③ DK_L：中性化 + 分位化（暴露度由共用模块从 Qlib 拉取）
+    return apply_dk_label_series(
+        series, quantile_norm=True, fetch_exposures=True
+    ).rename(LABEL_NAME)
 
 
 def _normalize_batch_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -563,9 +559,9 @@ def main(argv=None):
     )
 
     # 4.6 [DK_L 对齐] 标签中性化：先按可交易掩码剔除截面，
-    #     再剥离行业/市值暴露（CSNeutralize）+ 分位化（CSQuantileNorm），
+    #     再剥离行业/市值暴露（Ridge 中性化）+ 截面分位化（label_pipeline 共用管线），
     #     与 select_factors / train_tree-doubao 的 neutralize_labels 口径一致。
-    print("\n[4.6] 标签 DK_L 中性化（CSNeutralize + CSQuantileNorm）...")
+    print("\n[4.6] 标签 DK_L 中性化（行业+市值中性化 + 分位化）...")
     label_series = _apply_dk_label(label_series, tradeable_mask)
     n_valid = int(label_series.notna().sum())
     print(f"      >>> DK_L 标签 {n_valid:,} 条有效 / {len(label_series):,} 条, "

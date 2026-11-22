@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from qlworks.evaluation import DEFAULT_CONFIG, FactorStore
 from qlworks.evaluation.warehouse_sync import load_factor_definitions, resolve_append_start_date
+from qlworks.pipeline_config import INSTRUMENTS, resolve_instrument_codes
 
 
 logging.basicConfig(
@@ -35,6 +36,8 @@ def parse_args():
     parser.add_argument("--start-date", type=str, default=None, help="显式起始日期；默认按各因子 meta 推断")
     parser.add_argument("--factor", nargs="*", default=None, help="只更新指定因子名，可多个")
     parser.add_argument("--skip-meta", action="store_true", help="跳过向 warehouse 注入 YAML 元数据")
+    parser.add_argument("--pool", type=str, default=INSTRUMENTS,
+                        help="股票池名称（默认 main_board）；传 all 使用全市场")
     parser.add_argument("--backend", type=str, default="auto", choices=["auto", "duckdb", "qlib"],
                         help="计算后端；纯本地更新建议 qlib（避免 DuckDB 文件锁与 ClickHouse 超时）")
     return parser.parse_args()
@@ -44,6 +47,10 @@ def main():
     args = parse_args()
     store = FactorStore(DEFAULT_CONFIG)
     factor_defs = load_factor_definitions(strategy_name=args.strategy, repo_path=args.repo_path)
+
+    # [口径统一 2026-11-18] 显式传入股票池，避免 DuckDB 路径因 stocks=None 退化为全市场口径，
+    # 与 Qlib 路径默认主板产生分裂（横截面 Rank 因子对股票池敏感）。
+    stocks = None if args.pool.lower() == "all" else resolve_instrument_codes(args.pool)
 
     if args.factor:
         requested = set(args.factor)
@@ -70,6 +77,7 @@ def main():
                 name=name,
                 expr=expr,
                 start_date=start_date,
+                stocks=stocks,
                 duckdb_expr=item["duckdb_expr"],
                 compute_backend=args.backend,
             )

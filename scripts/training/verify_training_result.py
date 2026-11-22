@@ -1,8 +1,12 @@
 """质量闸门效果验证"""
-import csv, json
+import csv, glob, json
 from collections import defaultdict
 
-score_path = "e:/Quant/Qlibworks/outputs/train_from_selected/backtest/score_tree_selected.csv"
+# 选股结果按“类别/脚本/生成时间”收纳，这里取最近一次运行
+_candidates = sorted(glob.glob("e:/Quant/Qlibworks/outputs/selection_results/train_from_selected/*/score_tree_selected.csv"))
+if not _candidates:
+    raise FileNotFoundError("未找到 score_tree_selected.csv，请先运行 train_from_selected.py")
+score_path = _candidates[-1]
 rows = list(csv.DictReader(open(score_path)))
 date_rows = defaultdict(list)
 for r in rows:

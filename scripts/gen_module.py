@@ -221,6 +221,7 @@ class QualificationThresholds:
     param_robustness_drop_max: float = 0.20
     t_stat_min: float = 2.0
     max_correlation_existing: float = 0.70
+    # 预留：与 Barra 风格因子相关上限；当前无风格暴露库，准入关未启用，待风险模型上线再接。
     max_correlation_barra: float = 0.50
     monitor_ic_warning: float = 0.03
     monitor_ic_danger: float = 0.0

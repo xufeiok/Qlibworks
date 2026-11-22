@@ -50,13 +50,12 @@ class CandidatePool:
                     "_meta": {
                         "version": "2.0",
                         "set_version": "v1",
-                        "description": "多因子准入候选池（Alpha Book）— 仅由 factor_screen.py --admit 三关检验写入，下游 train_tree-doubao.py 从此读取因子名单",
+                        "description": "多因子准入候选池（Alpha Book）— 仅由 factor_screen.py --admit 四关检验写入，下游 train_tree-doubao.py 从此读取因子名单",
                         "pipeline_note": "单一准入通道：evaluate() 只写 registry + qualified_factors 分档，不直接写候选池",
                         "updated_at": str(datetime.now()),
                         "admit_thresholds": {
                             "max_correlation_existing": 0.70,
                             "min_oos_icir": 0.5,
-                            "min_recent_3y_ic_positive_ratio": 0.60,
                             "direction_consistency_required": True,
                         },
                     },
@@ -107,16 +106,27 @@ class CandidatePool:
         return len(reasons) == 0, reasons
 
     def stage3_stability_check(self, ic_std: float, sharpe: float, monotonicity: float,
-                               th: QualificationThresholds = None) -> tuple:
-        """第三级：稳定性过滤。"""
+                               th: QualificationThresholds = None,
+                               monotonicity_rank: float = None) -> tuple:
+        """第三级：稳定性过滤。
+
+        单调性双口径：优先 Spearman 秩相关 ``monotonicity_rank``（衡量组序与收益
+        的排序规整度，对差值大小敏感）；缺失时回退符号占比 ``monotonicity``。
+        反转因子方向相反，秩相关取绝对值后再与门槛比较。
+        """
         th = th or RELAXED_THRESHOLDS
         reasons = []
         if ic_std > th.ic_std_max:
             reasons.append(f"IC 标准差 {ic_std:.4f} > {th.ic_std_max}")
         if sharpe < th.sharpe_min:
             reasons.append(f"夏普 {sharpe:.2f} < {th.sharpe_min}")
-        if monotonicity < th.monotonicity_min:
-            reasons.append(f"单调性 {monotonicity:.2f} < {th.monotonicity_min}")
+
+        if monotonicity_rank is not None:
+            rank_abs = abs(float(monotonicity_rank))
+            if rank_abs < th.monotonicity_rank_min:
+                reasons.append(f"单调性秩相关 {monotonicity_rank:.2f} (|ρ|={rank_abs:.2f}) < {th.monotonicity_rank_min}")
+        elif abs(monotonicity) < th.monotonicity_min:
+            reasons.append(f"单调性(符号) {monotonicity:.2f} < {th.monotonicity_min}")
         return len(reasons) == 0, reasons
 
     def _check_data_validity(self, metrics: dict) -> tuple:
@@ -187,6 +197,7 @@ class CandidatePool:
             metrics.get("ic_std", 0),
             metrics.get("sharpe", 0),
             metrics.get("monotonicity", 0),
+            monotonicity_rank=metrics.get("monotonicity_rank"),
         )
 
         passed = s1 and s2 and s3
@@ -257,7 +268,8 @@ class CandidatePool:
                     STRICT_THRESHOLDS)[0]
                 and self.stage3_stability_check(
                     metrics.get("ic_std", 0), metrics.get("sharpe", 0),
-                    metrics.get("monotonicity", 0), STRICT_THRESHOLDS)[0]
+                    metrics.get("monotonicity", 0), STRICT_THRESHOLDS,
+                    monotonicity_rank=metrics.get("monotonicity_rank"))[0]
             )
             tier = "core" if core_ok else "satellite"
 

@@ -9,7 +9,6 @@ A 股多因子量化研究工作区：以 Qlib 为数据/回测内核，DuckDB +
 - 数据内核：pyqlib（bin 格式）、ClickHouse（源库）、DuckDB + Parquet（因子仓库/缓存）
 - 模型：LightGBM / XGBoost / CatBoost（集成树模型）、线性（ICIR 加权）
 - 回测：Qlib Backtest + 自研 Backtrader 适配层
-- 前端演示：Vue 3 + Vite（`frontend/`，独立子系统）
 
 ## 目录结构
 
@@ -36,10 +35,9 @@ Qlibworks/
 ├── tests/                # 单元测试（镜像 src 分层）
 ├── tools/                # 一次性运维工具（数据恢复 / 因子管理）
 ├── docs/                 # 设计文档、方法论、核查报告
-├── outputs/              # 训练/回测成果输出（outputs/<脚本名>/<模式>/，已 gitignore，可重新生成）
+├── outputs/              # 成果输出（outputs/<backtest_results|selection_results>/<脚本名>/<生成时间>/，已 gitignore，可重新生成）
 ├── factor_data/          # 因子数据（factor_library / factor_sets / raw；仓库/缓存已 gitignore）
-├── demos/                # 组件用法示例
-└── frontend/             # Vue 前端子系统
+└── demos/                # 组件用法示例
 ```
 
 ## 环境准备

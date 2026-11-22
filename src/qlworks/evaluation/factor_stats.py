@@ -87,12 +87,18 @@ def build_admission_window(cutoff_date: str, years: int) -> dict:
 
 def load_label_frame(label_expr: str, label_name: str, instruments: str,
                      qlib_data_dir: Path, start: str, end: str) -> Optional[pd.Series]:
-    """准入窗口标签（DK 标签 + 可交易过滤）。qlib.init 幂等。"""
+    """准入窗口标签（DK_L 中性化 + 可交易过滤）。qlib.init 幂等。
+
+    口径对齐深评 B 与训练端：标签先做行业+市值截面中性化（纯 alpha 残差），
+    供边际贡献、方向一致性等相关性检验使用；暴露数据不足或中性化异常时
+    回退原始收益标签，不阻塞准入链路。
+    """
     try:
         import qlib
         from qlib.config import REG_CN
         from qlib.data import D
         from qlworks.factors.filter_utils import filter_untradeable_labels
+        from .label_pipeline import build_dk_label
 
         qlib.init(provider_uri=str(qlib_data_dir), region=REG_CN)
         ins_file = qlib_data_dir / "instruments" / f"{instruments}.txt"
@@ -106,18 +112,35 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
                     insts.append(parts[0])
         if not insts:
             return None
-        raw = D.features(insts, [label_expr], start, end)
+
+        # 标签列置首：filter_untradeable_labels 仅按 columns[0] 置不可交易样本为 NaN
+        raw = D.features(insts, [label_expr, "$sw_l1", "$circ_mv"], start, end)
         if raw is None or raw.empty:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.droplevel(1)
-        raw = raw.rename(columns={raw.columns[0]: label_name})
+        col_names = [label_name, "sw_l1", "circ_mv"][:len(raw.columns)]
+        raw.columns = col_names
         raw = filter_untradeable_labels(raw, insts, start, end)
         if raw is None or raw.empty:
             return None
+
         flat = raw.reset_index()
         flat["instrument"] = flat["instrument"].str.lower()
-        return flat.set_index(["instrument", "datetime"]).sort_index()[label_name]
+        flat["datetime"] = pd.to_datetime(flat["datetime"])
+
+        # 标签 DK_L 中性化（行业+市值）；样本不足/异常回退原始收益标签
+        try:
+            neu = build_dk_label(flat, label_name, "sw_l1", "circ_mv", quantile_norm=False)
+            if neu.notna().sum() >= 30:
+                flat[label_name] = neu
+            else:
+                logger.warning("[factor_stats] 准入标签中性化样本不足，回退原始收益标签")
+        except Exception as e:
+            logger.warning(f"[factor_stats] 准入标签中性化失败({e})，回退原始收益标签")
+
+        flat = flat.set_index(["instrument", "datetime"]).sort_index()
+        return flat[label_name]
     except Exception as e:
         logger.warning(f"[factor_stats] 标签加载失败（{e}），增量检验回退近似路径")
         return None
@@ -370,6 +393,37 @@ def check_direction_consistency(new_factor: str, label_frame: Optional[pd.Series
     return True, f"方向一致: {'; '.join(details)}"
 
 
+def check_oos_strength(new_factor: str, label_frame: Optional[pd.Series],
+                       start: str, end: str, min_icir: float,
+                       warehouse_root: Optional[Path] = None) -> tuple[bool, str]:
+    """准入窗样本外绝对强度：窗口内 |ICIR_NW| ≥ min_icir。
+
+    与边际贡献关互补：边际关检验"加入后组合 ICIR 不降"（防冗余），
+    本关检验因子自身在样本外窗口的绝对强度（防弱因子入库）。
+    负向反转因子按 |ICIR| 判定强度。
+
+    数据不足（无 warehouse / 标签 / 样本过少）时保守放行并标注，不阻塞链路，
+    与现有三关降级风格一致。
+    """
+    if warehouse_root is None:
+        return True, "无 warehouse 根路径，强度检验默认通过"
+    series = load_warehouse_series(warehouse_root, new_factor, start, end)
+    if series is None:
+        return True, "因子无 warehouse 数据，强度检验默认通过"
+    if len(series) < 1000:
+        return True, "数据量不足，强度检验默认通过"
+    if label_frame is None:
+        return True, "标签缺失，强度检验回退默认通过"
+    ic_series = daily_ic_series(slice_period(series, start, end),
+                               slice_period(label_frame, start, end))
+    if len(ic_series) < 10:
+        return True, "IC 样本不足，强度检验默认通过"
+    icir = abs(nw_icir(ic_series))
+    if icir < min_icir:
+        return False, f"样本外 ICIR_NW={icir:.3f} < {min_icir}"
+    return True, f"样本外 ICIR_NW={icir:.3f} ≥ {min_icir}"
+
+
 def admit_factor(new_factor_name: str, new_factor_info: dict,
                  existing_factors: list[dict], corr_matrix: pd.DataFrame,
                  label_frame: Optional[pd.Series],
@@ -377,7 +431,7 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
                  sub_periods: list[tuple[str, str, str]],
                  corr_start: str, corr_end: str,
                  warehouse_root: Optional[Path] = None) -> dict:
-    """三关准入检验（机构：WW self-corr<0.7 + 增量贡献 + 方向一致）。"""
+    """四关准入检验（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）。"""
     result = {
         "name": new_factor_name,
         "tier": new_factor_info.get("_tier", "satellite"),
@@ -390,6 +444,7 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
         "corr_check": {"passed": False, "high_corr_factors": []},
         "marginal_check": {"passed": False, "detail": ""},
         "direction_check": {"passed": False, "detail": ""},
+        "strength_check": {"passed": False, "detail": ""},
     }
     corr_passed, high_corr = check_correlation(
         new_factor_name, existing_factors, corr_matrix,
@@ -417,7 +472,16 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
     if not dir_passed:
         result["reasons"].append(f"方向一致性未通过: {dir_detail}")
 
-    result["admitted"] = corr_passed and marginal_passed and dir_passed
+    strength_passed, strength_detail = check_oos_strength(
+        new_factor_name, label_frame, start=corr_start, end=corr_end,
+        min_icir=thresholds.get("min_oos_icir", 0.5),
+        warehouse_root=warehouse_root)
+    result["strength_check"]["passed"] = strength_passed
+    result["strength_check"]["detail"] = strength_detail
+    if not strength_passed:
+        result["reasons"].append(f"样本外强度未通过: {strength_detail}")
+
+    result["admitted"] = corr_passed and marginal_passed and dir_passed and strength_passed
     return result
 
 
@@ -476,14 +540,19 @@ def bump_set_version(pool: dict) -> str:
 
 
 def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
-                ic_mean: float, icir_nw: float) -> Optional[dict]:
-    """构造候选池 Alpha Book 标准条目（direction 由真实 IC 符号推导）。"""
+                ic_mean: float, icir_nw: float, eval_tags: Optional[dict] = None) -> Optional[dict]:
+    """构造候选池 Alpha Book 标准条目（direction 由真实 IC 符号推导）。
+
+    eval_tags: [2026-11-20] 深评环境标签（普适性/近期有效性/趋势/成本特征），
+              供下游训练按行情环境选用因子；缺省为空 dict。
+    """
     if ic_mean is None:
         print(f"[admit] {factor_name}: 评测无 IC 指标，判 pending_data，不入池")
         return None
     direction = "positive" if float(ic_mean) > 0 else "negative"
     now = datetime.now().isoformat(timespec="seconds")
     result["latest_icir"] = icir_nw
+    eval_tags = eval_tags or {}
     return {
         "name": factor_name,
         "tier": tier,
@@ -498,6 +567,8 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "rolling_ic": {},
         "tier_history": [{"tier": tier, "at": now}],
         "status": "admitted",
+        # [2026-11-20] 环境/时效标签：普适性分段、近期有效性、边际趋势、成本特征
+        "eval_tags": eval_tags,
         "_metrics": {"ic_mean": ic_mean, "icir_nw": icir_nw},
         "_screening": result,
     }
@@ -507,7 +578,8 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        warehouse_root: Path,
                        factor_name: str, factor_info: dict, tier: str,
                        ic_mean: float, icir_nw: float,
-                       label_frame: Optional[pd.Series] = None) -> bool:
+                       label_frame: Optional[pd.Series] = None,
+                       eval_tags: Optional[dict] = None) -> bool:
     """单因子评测完成后立即执行准入决策并写候选池。返回是否 admitted。"""
     cutoff = thresholds.get("admission_cutoff_date")
     years = thresholds.get("admission_window_years", 3)
@@ -533,7 +605,8 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
           f"边际:{'✓' if result['marginal_check']['passed'] else '✗'} "
           f"方向:{'✓' if result['direction_check']['passed'] else '✗'}")
     if result["admitted"]:
-        entry = admit_entry(factor_name, factor_info, result, tier, ic_mean, icir_nw)
+        entry = admit_entry(factor_name, factor_info, result, tier, ic_mean, icir_nw,
+                            eval_tags=eval_tags)
         if entry is None:
             return False
         pool["factors"].append(entry)

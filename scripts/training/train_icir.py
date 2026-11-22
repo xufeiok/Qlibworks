@@ -27,10 +27,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 from qlworks.features.builder import build_factor_library_bundle
 from qlworks.factors.registry import resolve_factor_set, validate_factor_set
 from qlworks.features.dataset import create_custom_dataset, build_custom_feature_cache
-from qlworks.config import QLIB_DATA_DIR, get_output_dir
+from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 from qlworks.pipeline_config import INSTRUMENTS
 import qlib
 from qlworks.training.config import resolve_runtime_config
+from qlworks.training.rolling_windows import PROFILES, apply_profile_to_config
 
 
 # ==============================================================================
@@ -56,12 +57,12 @@ LOCAL_CONFIG = {
     "label_names": ["LABEL_5D"], 
     # [五大类归档 2026-10-08] 原 reversal_momentum_factors 已并入 momentum_price_factors；
     # factor_categories 限定只取「动量与反转」子类（13 个），保持原实验口径不变
-    "factor_files": ["momentum_price_factors"],
+    "factor_files": ["momentum_price_factors", "value_factors", "quality_factors", "risk_factors"],
     "factor_categories": ["动量与反转"],
     "factor_cache_names": [],
     # [统一入口] 因子集合：与树/线性模型共用同一份名单解析（候选池 JSON / 精选 CSV），
     # factor_files 仅作表达式源；设为 None 则回退 factor_files + factor_categories。
-    "factor_set": "factor_data/registry/candidate_pool.json",
+    "factor_set": "factor_data/factor_sets/custom_combo_v1.json",
     "normalize_features": True,
     "neutralize_features": False, 
     "renormalize_features_after_neutralize": False,
@@ -69,26 +70,10 @@ LOCAL_CONFIG = {
     "neutralize_labels": True, 
     "symmetric_orthogonalization": False,
 
-    "rolling_windows": [
-        {
-            "name": "Test_2023",
-            "train": ("2020-01-01", "2021-12-20"), 
-            "valid": ("2022-01-01", "2022-12-20"), 
-            "test":  ("2023-01-01", "2023-12-31"), 
-        },
-        {
-            "name": "Test_2024",
-            "train": ("2021-01-01", "2022-12-20"),
-            "valid": ("2023-01-01", "2023-12-20"),
-            "test":  ("2024-01-01", "2024-12-31"),
-        },
-        {
-            "name": "Test_2025",
-            "train": ("2022-01-01", "2023-12-20"),
-            "valid": ("2024-01-01", "2024-12-20"),
-            "test":  ("2025-01-01", "2025-12-31"),
-        }
-    ],
+    # [滚动窗口] 已抽离到 qlworks.training.rolling_windows，由 --profile 频率档位
+    # （high_freq / mid_low / low_freq，默认 mid_low）按交易日历动态生成，
+    # 不再在此硬编码；运行期会用生成的窗口覆盖本字段。
+    "rolling_windows": [],
     "top_k_factors": 50,       # 选出 ICIR 最高的 K 个因子进行加权
     "icir_window": 60,          # 滚动 ICIR 计算窗口（交易日），约一个季度
     "feature_selection_date_stride": 2,  # ICIR 计算按日期抽样步长；2=隔天
@@ -105,6 +90,9 @@ def run_icir_baseline_pipeline(
     as_of_date: str | None = None,
     train_years: int = 3,
     valid_months: int = 6,
+    profile: str = "mid_low",
+    max_folds: int | None = None,
+    profile_start: str = "2010-01-01",
 ):
     if mode == "forecast":
         from qlworks.training.window import build_forecast_config
@@ -138,6 +126,24 @@ def run_icir_baseline_pipeline(
         print("="*60)
         print("=== [基石引入] 传统多因子 ICIR 静态加权基准模型 ===")
         print("="*60)
+
+    # [滚动窗口] 按策略频率档位生成 walk-forward 窗口，覆盖配置中的 rolling_windows。
+    # data_start 前移到 profile_start（默认 2010-01-01），使最早几折也有足够预热+训练样本；
+    # 窗口生成后同步 CONFIG["start_time"]，保证特征缓存覆盖到最早训练段。
+    # forecast 模式为单窗口生产预测，不使用多折方案。
+    if mode != "forecast":
+        CONFIG, _profile_spec = apply_profile_to_config(
+            CONFIG,
+            profile,
+            data_start=profile_start,
+            label_days=5,  # 本脚本标签固定为 LABEL_5D
+            calendar_path=Path(QLIB_DATA_DIR) / "calendars" / "day.txt",
+            max_folds=max_folds,
+        )
+        print(f"  [滚动窗口] {profile} 档位: {_profile_spec['n_folds']} 折, "
+              f"OOS {_profile_spec['oos_start']} ~ {_profile_spec['oos_end']}, "
+              f"embargo={_profile_spec['embargo_days']}d purge={_profile_spec['purge_days']}d, "
+              f"特征起点 {CONFIG['start_time']}")
 
     print("\n[1] 初始化 Qlib 环境...")
     qlib.init(provider_uri=str(QLIB_DATA_DIR), region="cn", joblib_backend="loky", maxtasksperchild=None)
@@ -441,8 +447,8 @@ def run_icir_baseline_pipeline(
     print(f">>> 合并完成！总测试集跨度: {final_predictions.index.get_level_values('datetime').min().date()} 至 {final_predictions.index.get_level_values('datetime').max().date()}")
     
     # 5. 保存预测结果（forecast 生产模式输出独立文件，保留历史信号可追溯）
-    # 成果统一收纳到 outputs/<脚本名>/<模式>/
-    _out_dir = get_output_dir(Path(__file__).stem, mode)
+    # 成果统一收纳到 outputs/selection_results/<脚本名>/<生成时间>/
+    _out_dir = get_output_dir(CATEGORY_SELECTION, Path(__file__).stem)
     if mode == "forecast":
         _fc_asof = CONFIG["rolling_windows"][0]["test"][1].replace("-", "")
         output_path = _out_dir / f"score_icir_forecast_{_fc_asof}.csv"
@@ -494,6 +500,26 @@ def _parse_args():
         default=6,
         help="生产预测模式验证窗口长度（自然月），默认 6 个月",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=sorted(PROFILES),
+        default="mid_low",
+        help="滚动窗口频率档位: high_freq=短线(T+1~3)、mid_low=中低频(T+5)、low_freq=低频(T+20)，"
+             "默认 mid_low；窗口由 qlworks.training.rolling_windows 按交易日历生成",
+    )
+    parser.add_argument(
+        "--max-folds",
+        type=int,
+        default=None,
+        help="只保留最近 N 折滚动窗口（默认全部）；折数越多训练成本越高，建议 high 16~24 / mid 10~12 / low 6~9",
+    )
+    parser.add_argument(
+        "--profile-start",
+        type=str,
+        default="2010-01-01",
+        help="滚动窗口可用数据起点（含因子预热），默认 2010-01-01",
+    )
     return parser.parse_args()
 
 
@@ -506,4 +532,7 @@ if __name__ == "__main__":
         as_of_date=args.as_of_date,
         train_years=args.train_years,
         valid_months=args.valid_months,
+        profile=args.profile,
+        max_folds=args.max_folds,
+        profile_start=args.profile_start,
     )

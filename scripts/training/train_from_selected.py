@@ -46,11 +46,14 @@
 用法：
   修改文件顶部 LOCAL_CONFIG 字典中的参数，然后直接运行：
     python train_from_selected.py
+  滚动窗口按策略频率档位生成（默认 mid_low），可用命令行切换：
+    python train_from_selected.py --profile high_freq --max-folds 12
 """
 
 import os
 import sys
 import warnings
+import argparse
 os.environ['MLFLOW_ALLOW_FILE_STORE'] = 'true'
 
 sp = list(sys.path)
@@ -82,9 +85,10 @@ from qlworks.models.training import (
     predict_ensemble_models, compute_ic, compute_ic_ewma,
 )
 from qlworks.factors.filter_utils import filter_codes_post, apply_label_filter
-from qlworks.config import QLIB_DATA_DIR, get_output_dir
+from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 from qlworks.pipeline_config import INSTRUMENTS
 import qlib
+from qlworks.training.rolling_windows import PROFILES, apply_profile_to_config
 
 
 def get_latest_qlib_calendar_date(calendar_path: str | Path | None = None) -> str | None:
@@ -241,28 +245,10 @@ LOCAL_CONFIG = {
     # [Renaissance 标准] 多空非对称配置（long_pct>=1.0 则跳过，保留完整分布）
     "long_short_ratio": {"long_pct": 1.0, "short_pct": 0.0},  # 禁用 score 塌缩，保留全分布
 
-    # [Renaissance] 各窗口间 train→valid→test 均保留 ≥12 天 embargo 防止标签泄露
-    # 窗口定义保持不变（已有天然 12d 间隔）
-    "rolling_windows": [
-        {
-            "name": "Test_2023",
-            "train": ("2020-01-01", "2021-12-20"),
-            "valid": ("2022-01-01", "2022-12-20"),
-            "test":  ("2023-01-01", "2023-12-31"),
-        },
-        {
-            "name": "Test_2024",
-            "train": ("2021-01-01", "2022-12-20"),
-            "valid": ("2023-01-01", "2023-12-20"),
-            "test":  ("2024-01-01", "2024-12-31"),
-        },
-        {
-            "name": "Test_2025",
-            "train": ("2022-01-01", "2023-12-20"),
-            "valid": ("2024-01-01", "2024-12-20"),
-            "test":  ("2025-01-01", "2025-12-31"),
-        }
-    ],
+    # [滚动窗口] 已抽离到 qlworks.training.rolling_windows，由 --profile 频率档位
+    # （high_freq / mid_low / low_freq，默认 mid_low）按交易日历动态生成，
+    # 不再在此硬编码；运行期会用生成的窗口覆盖本字段。
+    "rolling_windows": [],
     "train_models": ["lgb", "xgb", "cat"],
     "model_params": {
         "lgb": {"num_boost_round": 600, "early_stopping_rounds": 50},
@@ -460,21 +446,8 @@ def build_effective_local_config(
         return effective
 
     effective["end_time"] = latest_ts.strftime("%Y-%m-%d")
-
-    rolling_windows = list(effective.get("rolling_windows", []))
-    existing_names = {window.get("name") for window in rolling_windows}
-    test_window_name = f"Test_{latest_ts.year}"
-    if test_window_name not in existing_names:
-        rolling_windows.append(
-            {
-                "name": test_window_name,
-                "train": (f"{latest_ts.year - 3}-01-01", f"{latest_ts.year - 2}-12-20"),
-                "valid": (f"{latest_ts.year - 1}-01-01", f"{latest_ts.year - 1}-12-20"),
-                "test": (f"{latest_ts.year}-01-01", latest_ts.strftime("%Y-%m-%d")),
-            }
-        )
-
-    effective["rolling_windows"] = rolling_windows
+    # 滚动窗口统一由 --profile 档位（qlworks.training.rolling_windows）按日历生成，
+    # 此处不再追加 Test_<年> 窗口，避免与档位方案冲突。
     effective["neutralize_labels"] = False
     return effective
 
@@ -2946,8 +2919,24 @@ def compute_shap_analysis(model, X: pd.DataFrame, model_type: str,
         return {"enabled": False, "reason": str(e)}
 
 
-def main():
+def main(profile: str = "mid_low", max_folds: int | None = None, profile_start: str = "2010-01-01"):
     CONFIG = build_effective_local_config(LOCAL_CONFIG)
+
+    # [滚动窗口] 按策略频率档位生成 walk-forward 窗口，覆盖配置中的 rolling_windows。
+    # data_start 前移到 profile_start（默认 2010-01-01），使最早几折也有足够预热+训练样本；
+    # 窗口生成后同步 CONFIG["start_time"]，保证全周期特征缓存覆盖到最早训练段。
+    CONFIG, _profile_spec = apply_profile_to_config(
+        CONFIG,
+        profile,
+        data_start=profile_start,
+        label_days=5,  # 本脚本标签固定为 LABEL_5D
+        calendar_path=Path(QLIB_DATA_DIR) / "calendars" / "day.txt",
+        max_folds=max_folds,
+    )
+    print(f"  [滚动窗口] {profile} 档位: {_profile_spec['n_folds']} 折, "
+          f"OOS {_profile_spec['oos_start']} ~ {_profile_spec['oos_end']}, "
+          f"embargo={_profile_spec['embargo_days']}d purge={_profile_spec['purge_days']}d, "
+          f"特征起点 {CONFIG['start_time']}")
 
     print("=" * 60)
     print("  基于精选因子的模型训练与选股")
@@ -3320,8 +3309,8 @@ def main():
           f"至 {final_predictions.index.get_level_values('datetime').max().date()}")
     print(final_predictions.head(10))
 
-    # 6. 保存预测结果（默认输出到 outputs/<脚本名>/backtest/）
-    _out_dir = get_output_dir(Path(__file__).stem, "backtest")
+    # 6. 保存预测结果（默认输出到 outputs/selection_results/<脚本名>/<生成时间>/）
+    _out_dir = get_output_dir(CATEGORY_SELECTION, Path(__file__).stem)
     output_path = CONFIG["output"] or str(_out_dir / "score_tree_selected.csv")
     final_predictions.to_csv(output_path)
     print(f"\n  >>> 预测得分已保存至: {output_path}")
@@ -3419,5 +3408,32 @@ def main():
                 print(f"  分组 IC 分析失败: {e}")
 
 
+def _parse_args():
+    """命令行参数：仅暴露滚动窗口档位相关开关，其余仍由文件顶部 LOCAL_CONFIG 控制。"""
+    parser = argparse.ArgumentParser(description="基于精选因子的模型训练与选股")
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=sorted(PROFILES),
+        default="mid_low",
+        help="滚动窗口频率档位: high_freq=短线(T+1~3)、mid_low=中低频(T+5)、low_freq=低频(T+20)，"
+             "默认 mid_low；窗口由 qlworks.training.rolling_windows 按交易日历生成",
+    )
+    parser.add_argument(
+        "--max-folds",
+        type=int,
+        default=None,
+        help="只保留最近 N 折滚动窗口（默认全部）；折数越多训练成本越高，建议 high 16~24 / mid 10~12 / low 6~9",
+    )
+    parser.add_argument(
+        "--profile-start",
+        type=str,
+        default="2010-01-01",
+        help="滚动窗口可用数据起点（含因子预热），默认 2010-01-01",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    main()
+    args = _parse_args()
+    main(profile=args.profile, max_folds=args.max_folds, profile_start=args.profile_start)

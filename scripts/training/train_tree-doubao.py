@@ -52,7 +52,7 @@ from qlworks.models.training import (
     predict_ensemble_models, compute_ic, compute_ic_ewma
 )
 from qlworks.models import prepare_feature_selection_data, cached_select_features
-from qlworks.config import QLIB_DATA_DIR, get_output_dir
+from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 # [类别口径统一] 复用全链路唯一事实源，保证候选池类别名在训练端读取口径一致
 from qlworks.evaluation.factor_stats import normalize_factor_family
 from qlworks.processors.neutralize import _fetch_features_direct, CSNeutralize
@@ -65,6 +65,7 @@ from qlworks.pipeline_config import (
 )
 import qlib
 from qlworks.training.config import resolve_runtime_config
+from qlworks.training.rolling_windows import PROFILES, apply_profile_to_config
 
 # [Tushare] 重定向 token 缓存（tk.csv）到项目目录，避免写入用户主目录被沙箱拦截
 # 与 scripts/data/gen_instruments.py 的 TUSHARE_CACHE_DIR 约定保持一致
@@ -128,7 +129,7 @@ LOCAL_CONFIG = {
     # 支持候选池 Alpha Book（factor_data/registry/candidate_pool.json）或
     # select_factors.py 输出的 selected_factors_*.csv；factor_files 仅作表达式源。
     # 设为 None 则回退为 factor_files 全量因子（旧的实验口径）。
-    "factor_set": "factor_data/registry/candidate_pool.json",
+    "factor_set": "factor_data/factor_sets/custom_combo_v1.json",
     # [组合层配额] 候选池读入后的类别配额约束（筛查端口径迁移：只判单因子有效性，
     # 类别配额在"挑选多因子组成组合进模型"这一步施加）。量价家族半衰期短、拥挤度高，
     # 占比设硬红线防其主导组合；池子小于 min_pool_size 时配额无意义、不强制。
@@ -161,28 +162,10 @@ LOCAL_CONFIG = {
         "min_healthy_models": 2,
     },
     
-    # [Renaissance 标准] 滚动窗口 (Walk-Forward Optimization)
-    # 训练→验证→测试 间隔 10 天 Embargo，消除前视偏差
-    "rolling_windows": [
-        {
-            "name": "Test_2023",
-            "train": ("2020-01-01", "2021-12-20"),
-            "valid": ("2022-01-01", "2022-12-20"),
-            "test":  ("2023-01-01", "2023-12-31"),
-        },
-        {
-            "name": "Test_2024",
-            "train": ("2021-01-01", "2022-12-20"),
-            "valid": ("2023-01-01", "2023-12-20"),
-            "test":  ("2024-01-01", "2024-12-31"),
-        },
-        {
-            "name": "Test_2025",
-            "train": ("2022-01-01", "2023-12-20"),
-            "valid": ("2024-01-01", "2024-12-20"),
-            "test":  ("2025-01-01", "2025-12-31"),
-        }
-    ],
+    # [滚动窗口] 已抽离到 qlworks.training.rolling_windows，由 --profile 频率档位
+    # （high_freq / mid_low / low_freq，默认 mid_low）按交易日历动态生成，
+    # 不再在此硬编码；运行期会用生成的窗口覆盖本字段。
+    "rolling_windows": [],
     "top_k_factors": TOP_K,  # 每窗口保留的因子数量（嵌入法精选后；共享配置）
     "feature_selection_date_stride": 2,  # IC 采样跨步（2=隔日采样）
     "train_models": ["lgb", "xgb", "cat"],
@@ -345,11 +328,11 @@ def build_effective_local_config(base_config: dict | None = None, latest_date: s
     - latest_date: 覆盖的最新日期（默认从 Qlib 日历读取）
 
     返回:
-    - 更新了 end_time/rolling_windows 的配置字典
+    - 更新了 end_time 的配置字典
 
     策略:
     - 自动扩展到数据覆盖的最大日期
-    - 若数据覆盖到 2026 年，自动追加 Test_2026 窗口
+    - 滚动窗口不再在此追加（含 Test_<年>），统一由 --profile 档位按日历生成
     """
     config = copy.deepcopy(base_config or LOCAL_CONFIG)
     resolved_latest_date = latest_date or get_latest_qlib_calendar_date()
@@ -357,26 +340,6 @@ def build_effective_local_config(base_config: dict | None = None, latest_date: s
 
     if latest_ts > pd.Timestamp(config["end_time"]):
         config["end_time"] = resolved_latest_date
-
-    if latest_ts >= pd.Timestamp("2026-01-01"):
-        test_2026_window = {
-            "name": "Test_2026",
-            "train": ("2023-01-01", "2024-12-20"),
-            "valid": ("2025-01-01", "2025-12-20"),
-            "test": ("2026-01-01", resolved_latest_date),
-        }
-
-        windows = []
-        replaced = False
-        for window in config.get("rolling_windows", []):
-            if window.get("name") == "Test_2026":
-                windows.append(test_2026_window)
-                replaced = True
-            else:
-                windows.append(window)
-        if not replaced:
-            windows.append(test_2026_window)
-        config["rolling_windows"] = windows
 
     return config
 
@@ -1512,6 +1475,9 @@ def run_ml_pipeline(
     end_time: str | None = None,
     factor_set_spec: str | None = None,
     label_days: int | None = None,
+    profile: str = "mid_low",
+    max_folds: int | None = None,
+    profile_start: str = "2010-01-01",
 ):
     if mode == "forecast":
         # [标签跨度对齐] forecast 窗口锚点必须与标签周期一致：label_anchor 需回退 label_days 个
@@ -1549,12 +1515,11 @@ def run_ml_pipeline(
         )
         print("="*60)
         print("=== 多因子树模型集成训练流水线（Pro 版） ===")
-        print(f"=== 数据截止: {CONFIG.get('end_time')} | 滚动窗口: "
-              f"{[w['name'] for w in CONFIG.get('rolling_windows', [])]} ===")
+        print(f"=== 数据截止: {CONFIG.get('end_time')} ===")
         print("="*60)
 
-    # [成果输出] 所有成果文件统一收纳到 outputs/<脚本名>/<模式>/
-    _out_dir = get_output_dir(Path(__file__).stem, mode)
+    # [成果输出] 所有成果文件统一收纳到 outputs/selection_results/<脚本名>/<生成时间>/
+    _out_dir = get_output_dir(CATEGORY_SELECTION, Path(__file__).stem)
 
     # [统一入口] 命令行 --factor-set 覆盖配置文件中的因子集合
     if factor_set_spec:
@@ -1572,21 +1537,28 @@ def run_ml_pipeline(
         _pk = CONFIG.get("purged_kfold", {})
         if _pk:
             _pk["purge_days"] = max(int(_pk.get("purge_days", 0)), label_days)
-        # [窗口边界对齐] 标签跨度超过默认 5 日时，train/valid 末端各回撤 (N-5) 个交易日，
-        # 保证最后一条训练/验证样本的标签在下一子区间开始前已实现，避免跨期标签重叠泄漏。
-        # forecast 模式已由 build_forecast_config 的 label_anchor/embargo 保证边界，
-        # 且其 valid 窗仅数周，二次回撤会把 valid 压成空窗，故仅在 backtest 生效。
-        if label_days > 5 and mode != "forecast":
-            _cal = load_qlib_calendar_dates()
-            _pos = {d: i for i, d in enumerate(_cal)}
-            _trim = label_days - 5
-            for _w in CONFIG.get("rolling_windows", []):
-                for _seg in ("train", "valid"):
-                    _s, _e = _w[_seg]
-                    _i = _pos.get(_e)
-                    if _i is not None and _i - _trim >= 0:
-                        _w[_seg] = (_s, _cal[_i - _trim])
-            print(f"  [标签跨度] train/valid 末端回撤 {_trim} 个交易日，避免跨窗口标签重叠")
+        # [窗口边界对齐] train/valid 末端回撤已由滚动窗口模块统一处理：
+        # 模块按 max(min_embargo_days, 2×label_days) 设置段间 embargo，标签不会跨段泄漏，
+        # 因此这里不再对旧窗口做二次回撤（旧窗口也会被下面的档位方案整体覆盖）。
+
+    # [滚动窗口] 按策略频率档位生成 walk-forward 窗口，覆盖配置中的 rolling_windows。
+    # data_start 前移到 profile_start（默认 2010-01-01），使最早几折也有足够预热+训练样本；
+    # 窗口生成后同步 CONFIG["start_time"]，保证全周期特征缓存覆盖到最早训练段。
+    # forecast 模式为单窗口生产预测，不使用多折方案。
+    if mode != "forecast":
+        CONFIG, _profile_spec = apply_profile_to_config(
+            CONFIG,
+            profile,
+            data_start=profile_start,
+            label_days=int(label_days) if label_days else 5,
+            calendar_path=Path(QLIB_DATA_DIR) / "calendars" / "day.txt",
+            max_folds=max_folds,
+        )
+        print(f"  [滚动窗口] {profile} 档位: {_profile_spec['n_folds']} 折, "
+              f"OOS {_profile_spec['oos_start']} ~ {_profile_spec['oos_end']}, "
+              f"embargo={_profile_spec['embargo_days']}d purge={_profile_spec['purge_days']}d, "
+              f"特征起点 {CONFIG['start_time']}")
+
     print(f"  标签周期: {CONFIG['label_names'][0]}（T+1 开盘买入 / T+{label_days or 5} 收盘卖出）")
     print(f"  因子集合: {CONFIG.get('factor_set') or '未配置（回退 factor_files 全量）'}")
     print(f"  窗口再筛: {'开启' if CONFIG.get('window_refine', {}).get('enabled', False) else '关闭'}")
@@ -2986,6 +2958,26 @@ def _parse_args():
         action="store_true",
         help="列出 factor_data/registry 下可用的因子集合文件后退出",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=sorted(PROFILES),
+        default="mid_low",
+        help="滚动窗口频率档位: high_freq=短线(T+1~3)、mid_low=中低频(T+5)、low_freq=低频(T+20)，"
+             "默认 mid_low；窗口由 qlworks.training.rolling_windows 按交易日历生成",
+    )
+    parser.add_argument(
+        "--max-folds",
+        type=int,
+        default=None,
+        help="只保留最近 N 折滚动窗口（默认全部）；折数越多训练成本越高，建议 high 16~24 / mid 10~12 / low 6~9",
+    )
+    parser.add_argument(
+        "--profile-start",
+        type=str,
+        default="2010-01-01",
+        help="滚动窗口可用数据起点（含因子预热），默认 2010-01-01",
+    )
     return parser.parse_args()
 
 
@@ -3006,4 +2998,7 @@ if __name__ == "__main__":
         end_time=args.end_time,
         factor_set_spec=args.factor_set,
         label_days=args.label_days,
+        profile=args.profile,
+        max_folds=args.max_folds,
+        profile_start=args.profile_start,
     )

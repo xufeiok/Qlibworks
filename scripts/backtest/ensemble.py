@@ -6,7 +6,7 @@
       并输出 4 个模型（tree / linear / icir / ensemble）的绩效对比报表。
 
 用法：
-  1. 确保 outputs/ 下存在各模型的 score 文件（由训练脚本产出，统一收纳于 outputs/<脚本名>/<模式>/）
+  1. 确保 outputs/selection_results/ 下存在各模型的 score 文件（由训练脚本产出，按“类别/脚本名/生成时间”收纳）
   2. 按需修改下方 CONFIG 中的回测参数
   3. python backtest_ensemble.py
 """
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from qlworks.backtest.bt_runner import run_qlib_backtrader, EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
-from qlworks.config import output_file, get_output_dir
+from qlworks.config import output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
 import qlib
 from qlib.data import D
 
@@ -68,11 +68,11 @@ CONFIG = {
         "instrument_alias": "main_board",  # Qlib instrument 别名，与训练股票池保持一致
     },
 
-    # — 预测文件路径（统一收纳在 outputs/<脚本名>/<模式>/） —
+    # — 预测文件路径（读取各训练脚本最近一次选股结果） —
     "score_files": {
-        "tree":   str(output_file("train_tree-doubao", "backtest", "score_tree.csv")),
-        "linear": str(output_file("train_linear", "backtest", "score_linear.csv")),
-        "icir":   str(output_file("train_icir", "backtest", "score_icir.csv")),
+        "tree":   str(output_file(CATEGORY_SELECTION, "train_tree-doubao", "score_tree.csv")),
+        "linear": str(output_file(CATEGORY_SELECTION, "train_linear", "score_linear.csv")),
+        "icir":   str(output_file(CATEGORY_SELECTION, "train_icir", "score_icir.csv")),
     },
 
     # — 融合权重（权重和最好为 1） —
@@ -176,7 +176,8 @@ def run_backtest_for_score(pred_df, label, industry_maps=None, subsample_set=Non
     all_instruments = df.index.get_level_values('instrument').unique().tolist()
     price_dict = get_price_dict(all_instruments, CONFIG["start_date"], CONFIG["end_date"])
 
-    output_dir = os.path.join(os.path.dirname(__file__), f"../../bt_output/results_{label}")
+    # 回测结果统一落盘到 outputs/backtest_results/ensemble/<生成时间>/results_<模型>/
+    output_dir = str(get_output_dir(CATEGORY_BACKTEST, "ensemble") / f"results_{label}")
     os.makedirs(output_dir, exist_ok=True)
 
     cerebro, results = run_qlib_backtrader(
@@ -343,7 +344,7 @@ def build_ensemble_score():
     merged['score'] = sum(merged[f'{name}_score'] * weights[name] for name, _ in available)
     merged['score'] = merged.groupby(level='datetime')['score'].rank(pct=True, na_option='keep')
 
-    out = str(get_output_dir("ensemble", "backtest") / "score_ensemble.csv")
+    out = str(get_output_dir(CATEGORY_BACKTEST, "ensemble") / "score_ensemble.csv")
     merged[['score']].to_csv(out)
     print(f"    >>> 融合得分已保存至: {out}")
     return merged[['score']]

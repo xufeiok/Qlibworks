@@ -44,6 +44,11 @@ class EvalConfig:
     standardize_method: str = "zscore"
     neutralization: str = "industry_market"
 
+    # 标签口径开关：True 时 IC/ICIR/方向类指标基于"行业+市值中性化后的纯 alpha 残差标签"
+    # （对齐训练端 neutralize_labels=True）；原始收益标签 IC 作为参考列并列保留。
+    # 多空分层收益/夏普/回撤/换手等金额口径始终基于原始收益标签，不受此开关影响。
+    label_neutralize_ic: bool = True
+
     limit_up_pct: float = 0.095
     limit_down_pct: float = -0.095
     limit_up_exit_rule: str = "next_open"

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
+from qlworks.config import CATEGORY_SELECTION
 from qlworks.live.tree_strategy import get_live_strategy_config
 from scripts.live.generate_tree_targets import generate_targets
 
@@ -24,7 +25,7 @@ class TestGenerateTreeTargets(unittest.TestCase):
     def test_generate_targets_supports_selected_strategy(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             project_root = Path(tmpdir)
-            score_path = project_root / "outputs" / "train_from_selected" / "backtest" / "score_tree_selected.csv"
+            score_path = project_root / "outputs" / CATEGORY_SELECTION / "train_from_selected" / "20250108_000000" / "score_tree_selected.csv"
             score_path.parent.mkdir(parents=True, exist_ok=True)
             pd.DataFrame(
                 {

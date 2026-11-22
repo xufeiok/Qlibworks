@@ -23,7 +23,7 @@ factor_cache_names: []
 
 # 因子集合（训练与选股唯一因子名单来源：候选池 JSON 或精选 CSV），
 # factor_files 仅提供表达式；缺名会直接报错，不再静默回退全量。
-factor_set: factor_data/registry/candidate_pool.json
+factor_set: factor_data/factor_sets/custom_combo_v1.json
 
 # 预处理开关（树模型：截面分位数化 + 不中性化）
 # [AQR修正] 树模型不推荐特征中性化：可通过特征交互自动学习行业/市值效应
@@ -57,20 +57,10 @@ window_quality_gate:
   min_valid_samples: 100  # [修复] 30→100，至少覆盖约3个交易日
   min_healthy_models: 2
 
-# 滚动窗口 (Walk-Forward Optimization, 训练→验证→测试 间隔 10 天 Embargo)
-rolling_windows:
-  - name: Test_2023
-    train: ["2020-01-01", "2021-12-20"]
-    valid: ["2022-01-01", "2022-12-20"]
-    test: ["2023-01-01", "2023-12-31"]
-  - name: Test_2024
-    train: ["2021-01-01", "2022-12-20"]
-    valid: ["2023-01-01", "2023-12-20"]
-    test: ["2024-01-01", "2024-12-31"]
-  - name: Test_2025
-    train: ["2022-01-01", "2023-12-20"]
-    valid: ["2024-01-01", "2024-12-20"]
-    test: ["2025-01-01", "2025-12-31"]
+# 滚动窗口 (Walk-Forward Optimization)
+# 已抽离到 qlworks.training.rolling_windows，由训练脚本 --profile 频率档位动态生成
+# （high_freq / mid_low / low_freq，默认 mid_low），运行期覆盖本字段。
+rolling_windows: []
 
 # 特征选择（首窗口全局筛选 + 后续复用）
 top_k_factors: 20

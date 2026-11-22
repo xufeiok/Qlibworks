@@ -1072,10 +1072,10 @@ factors:
   - name: Alpha54
     category: 量价综合 (Price-Volume Synthetic)
     expression:
-      qlib: (-1*Rank((Std(Abs($close-$open))+($close-$open))+Corr($close,$open,10)))
+      qlib: (-1*Rank((Std(Abs($close-$open),10)+($close-$open))+Corr($close,$open,10)))
       duckdb: |-
         WITH s1 AS (SELECT *, CAST(ABS((close - open)) AS DOUBLE) AS f1 FROM _raw),
-        s2 AS (SELECT *, CAST(STDDEV_SAMP(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
+        s2 AS (SELECT *, CAST(STDDEV_SAMP(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
         s3 AS (SELECT *, CAST(CORR(close, open) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2),
         s4 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY ((f2 + (close - open)) + f3)) AS DOUBLE) AS f4 FROM s3)
         SELECT ts_code, trade_date, CAST(((-1) * f4) AS DOUBLE) AS value
@@ -2555,11 +2555,11 @@ factors:
   - name: Alpha127
     category: 量价综合 (Price-Volume Synthetic)
     expression:
-      qlib: (Mean((100*($close-Max($close,12))/(Max($close,12)))^2))^(1/2)
+      qlib: (Mean((100*($close-Max($close,12))/(Max($close,12)))^2,12))^(1/2)
       duckdb: |-
         WITH s1 AS (SELECT *, CAST(MAX(close) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
         s2 AS (SELECT *, CAST(POWER(((100 * (close - f1)) / NULLIF(f1, 0)), 2) AS DOUBLE) AS f2 FROM s1),
-        s3 AS (SELECT *, CAST(AVG(f2) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2)
+        s3 AS (SELECT *, CAST(AVG(f2) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2)
         SELECT ts_code, trade_date, CAST(POWER(f3, (1 / NULLIF(2, 0))) AS DOUBLE) AS value
         FROM s3
         WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL

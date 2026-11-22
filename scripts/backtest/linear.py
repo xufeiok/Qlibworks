@@ -9,7 +9,7 @@ from qlib.data import D
 from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy import EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
-from qlworks.config import QLIB_DATA_DIR, output_file
+from qlworks.config import QLIB_DATA_DIR, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
 
 # ==============================================================================
 # [参数区] — 所有可调参数一目了然
@@ -50,8 +50,9 @@ ADMISSION_BUFFER = 3                      # 每天保留 top_k × buffer 只候�
 
 # ==============================================================================
 
-SCORE_PATH = output_file("train_linear", "backtest", SCORE_FILE)
-OUTPUT_DIR = os.path.dirname(__file__)
+SCORE_PATH = output_file(CATEGORY_SELECTION, "train_linear", SCORE_FILE)
+# 回测结果目录在 main() 内创建（outputs/backtest_results/linear/<生成时间>/），
+# 避免子进程导入本模块时重复生成时间戳目录
 
 
 def main():
@@ -160,7 +161,7 @@ def main():
         initial_cash=INITIAL_CASH,
         commission=COMMISSION,
         set_slippage_perc=SLIPPAGE,
-        output_dir=OUTPUT_DIR,
+        output_dir=str(get_output_dir(CATEGORY_BACKTEST, "linear")),
         start_date=start_date,
         end_date=end_date,
     )

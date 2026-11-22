@@ -48,8 +48,9 @@ class TestTrainFromSelectedConfig(unittest.TestCase):
             effective = build_effective_local_config(config, calendar_path=calendar_path)
 
         self.assertEqual(effective["end_time"], "2026-07-14")
-        self.assertEqual(effective["rolling_windows"][-1]["name"], "Test_2026")
-        self.assertEqual(effective["rolling_windows"][-1]["test"], ("2026-01-01", "2026-07-14"))
+        # 滚动窗口改由 --profile 档位（qlworks.training.rolling_windows）生成，
+        # build_effective_local_config 只扩展 end_time，不再追加 Test_<年> 窗口
+        self.assertEqual(effective["rolling_windows"], config["rolling_windows"])
 
     def test_build_effective_local_config_disables_label_neutralize_by_default(self):
         config = dict(LOCAL_CONFIG)

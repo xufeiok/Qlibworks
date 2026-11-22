@@ -12,7 +12,7 @@ from qlib.data import D
 from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy_label import LabelConsistencyStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
-from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file
+from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
 
 # ==============================================================================
 # [参数区] — 标签一致性回测专用
@@ -48,9 +48,9 @@ REVERSE_TEST = False                       # True=反向测试（买入得分最
 
 # ==============================================================================
 
-SCORE_PATH = output_file("train_tree-doubao", "backtest", SCORE_FILE)
-OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output_label_test")
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+SCORE_PATH = output_file(CATEGORY_SELECTION, "train_tree-doubao", SCORE_FILE)
+# 回测结果目录在 main() 内创建（outputs/backtest_results/tree_label_test/<生成时间>/），
+# 避免子进程导入本模块时重复生成时间戳目录
 
 # Qlib 数据目录
 _QLIB_INSTR_DIR = Path(QLIB_DATA_DIR) / "instruments"
@@ -557,7 +557,7 @@ def main():
         commission=COMMISSION,
         stamp_duty=STAMP_DUTY,
         set_slippage_perc=SLIPPAGE,
-        output_dir=OUTPUT_DIR,
+        output_dir=str(get_output_dir(CATEGORY_BACKTEST, "tree_label_test")),
         start_date=start_date,
         end_date=end_date,
     )

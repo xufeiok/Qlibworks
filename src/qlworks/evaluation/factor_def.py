@@ -216,12 +216,15 @@ class QualificationThresholds:
     ir_min: float = 1.0
     sharpe_min: float = 1.25
     ls_annual_return_min: float = 15.0
-    monotonicity_min: float = 0.8
+    monotonicity_min: float = 0.8          # 符号占比口径（兜底）
+    monotonicity_rank_min: float = 0.5    # Spearman 秩相关口径（优先，|秩相关|）
     ic_std_max: float = 0.03
     rolling_24m_ic_vol_max: float = 0.30
     param_robustness_drop_max: float = 0.20
     t_stat_min: float = 2.0
     max_correlation_existing: float = 0.70
+    # 预留：与 Barra 风格因子（规模/动量/波动/换手等）相关上限。当前项目无 Barra
+    # 风格暴露库，准入关未启用；待风格因子库/风险模型上线后再接，避免空转或简陋代理误导判定。
     max_correlation_barra: float = 0.50
     monitor_ic_warning: float = 0.03
     monitor_ic_danger: float = 0.0
@@ -237,5 +240,6 @@ RELAXED_THRESHOLDS = QualificationThresholds(
     sharpe_min=0.8,
     ls_annual_return_min=8.0,
     monotonicity_min=0.6,
+    monotonicity_rank_min=0.3,
     ic_std_max=0.05,
 )

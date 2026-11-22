@@ -135,6 +135,217 @@ def _print_backtest_report(strat, initial_cash: float, final_value: float) -> No
     except Exception as e:
         print(f"解析基础分析器结果时出错: {e}")
 
+# ==================== 双前端通用回测结果导出 ====================
+# 同一份 JSON 需同时满足：
+#   1) A 股看板 plans/backtest_results：orders 必须带 code/name，position_data 用 value；
+#   2) SuperPlotView goodbacktest：orders 用 stock_code/stock_name，position_data 用 size。
+# 因此订单同时写 code/name 与 stock_code/stock_name，position_data 同时写 value/size。
+
+_BT_README = (
+    "1) orders 每笔必须带 code（6位+.SH/.SZ），K线买卖点按 code 过滤，否则多股票会串图；"
+    "2) 成交价为成交当日真实成交价；"
+    "3) ohlcv_data.data 为基准标的日线，用于展示回测区间；"
+    "4) metrics_data/analysis_data 为汇总指标，total_roi/annual_roi/volatility 为小数，"
+    "max_drawdown/win_rate 为百分数；"
+    "5) position_data 同时提供 value（持仓市值，看板用）与 size（持仓规模，SuperPlotView 用）。"
+)
+
+
+def _to_ts_code(raw) -> str:
+    """
+    把各类股票代码统一成 ts_code 形式（600000.SH）。
+
+    入参:
+        raw: 原始代码，支持 600000.sh / SH600000 / 600000 / 000001
+    返回:
+        str: 标准化后的 ts_code；无法识别时原样返回（大写去空格）
+    边界:
+        指数代码（如 SH000905）会转成 000905.SH，供基准展示使用
+    """
+    s = str(raw or '').strip().upper()
+    if not s:
+        return ''
+    if '.' in s:
+        a, b = s.split('.', 1)
+        if a.isdigit() and b in ('SH', 'SZ', 'BJ'):
+            return f"{a}.{b}"
+        return s
+    if len(s) == 8 and s[:2] in ('SH', 'SZ', 'BJ') and s[2:].isdigit():
+        return f"{s[2:]}.{s[:2]}"
+    if len(s) == 6 and s.isdigit():
+        return s + ('.SH' if s[0] in ('6', '9') else '.SZ')
+    return s
+
+
+def _build_trades_from_orders(orders: list) -> list:
+    """
+    按 FIFO 从成交订单重建平仓明细。
+
+    入参:
+        orders: 已规范化的订单列表（需含 datetime/type/size/price/comm/code）
+    返回:
+        list: 每笔平仓记录 {code,name,direction,open_datetime,close_datetime,
+              size,price,close_price,return_pct,commission,pnl}
+    边界:
+        size<=0 或 price<=0 的异常订单直接跳过；卖单不足一整个买入批次时按部分平仓拆分
+    注意:
+        backtrader 自带 trades 分析器不记录 code 且 size 常为 0，故这里用订单重建
+    """
+    lots, out = {}, []
+    for o in orders or []:
+        code = o.get('code') or ''
+        size = abs(float(o.get('size') or 0))
+        price = float(o.get('price') or 0)
+        if size <= 0 or price <= 0:
+            continue
+        comm_per_share = float(o.get('comm') or 0) / size
+        if o.get('type') == 'buy':
+            lots.setdefault(code, []).append({
+                'size': size, 'price': price,
+                'datetime': o.get('datetime'), 'cps': comm_per_share,
+            })
+            continue
+        remain, queue = size, lots.get(code, [])
+        while remain > 1e-9 and queue:
+            lot = queue[0]
+            q = min(remain, lot['size'])
+            open_comm = lot['cps'] * q
+            close_comm = comm_per_share * q
+            pnl = (price - lot['price']) * q - open_comm - close_comm
+            cost = lot['price'] * q
+            out.append({
+                'code': code,
+                'name': code,
+                'direction': 'Long',
+                'open_datetime': lot['datetime'],
+                'close_datetime': o.get('datetime'),
+                'size': round(q, 4),
+                'price': lot['price'],
+                'close_price': price,
+                'return_pct': round(pnl / cost * 100, 4) if cost else 0.0,
+                'commission': round(open_comm + close_comm, 4),
+                'pnl': round(pnl, 4),
+            })
+            lot['size'] -= q
+            remain -= q
+            if lot['size'] <= 1e-9:
+                queue.pop(0)
+    return out
+
+
+def _build_position_series(portfolio: list, orders: list, initial_cash: float) -> list:
+    """
+    用「净值 - 现金」重建每日持仓市值。
+
+    入参:
+        portfolio: [{datetime, value}] 账户净值序列
+        orders: 已规范化订单（含成交后 cash）
+        initial_cash: 初始资金，首个成交前使用
+    返回:
+        list: [{datetime, value, size}]，value/size 均为持仓市值（现金只在成交时变化，可精确还原）
+    """
+    if not portfolio:
+        return []
+    cash_events = sorted(
+        [(o.get('datetime') or '', float(o.get('cash')))
+         for o in (orders or []) if o.get('cash') is not None],
+        key=lambda x: x[0],
+    )
+    out, idx, cash = [], 0, float(initial_cash)
+    for p in portfolio:
+        dt = p.get('datetime') or ''
+        while idx < len(cash_events) and cash_events[idx][0] <= dt:
+            cash = cash_events[idx][1]
+            idx += 1
+        value = round(float(p.get('value') or 0.0) - cash, 2)
+        out.append({'datetime': dt, 'value': value, 'size': value})
+    return out
+
+
+def _calc_sharpe(portfolio: list) -> float:
+    """
+    由净值日收益重算年化夏普。
+
+    入参:
+        portfolio: [{datetime, value}]
+    返回:
+        float: 年化夏普；样本不足或波动为 0 时返回 0.0
+    注意:
+        backtrader SharpeRatio(annualize=True) 在部分样本下返回 None，此处作为兜底
+    """
+    rets = []
+    for i in range(1, len(portfolio or [])):
+        prev = float(portfolio[i - 1].get('value') or 0)
+        cur = float(portfolio[i].get('value') or 0)
+        if prev > 0:
+            rets.append((cur - prev) / prev)
+    if len(rets) < 2:
+        return 0.0
+    std = float(np.std(rets))
+    if std <= 0:
+        return 0.0
+    return round(float(np.mean(rets)) / std * float(np.sqrt(252)), 4)
+
+
+def _export_universal_bt_json(payload: dict, orders: list, initial_cash: float,
+                              output_dir, filename: str) -> str:
+    """
+    把 SuperPlot 原始 payload 规范化为双前端通用回测 JSON 并落盘。
+
+    入参:
+        payload: SuperPlot 分析器 get_analysis() 的原始字典
+        orders: 策略记录的成交列表（含 stock_code/stock_name）
+        initial_cash: 初始资金
+        output_dir: 结果目录（outputs/backtest_results/<脚本名>/<生成时间>）
+        filename: 结果文件名
+    返回:
+        str: 落盘后的完整路径
+    异常:
+        写文件失败抛出 OSError，由调用方捕获
+    说明:
+        补齐 schema_version/kind；订单补 code/name；交易由订单重建；
+        持仓补 value；夏普为空时由净值重算；analysis_data 补 sqn。
+    """
+    data = dict(payload or {})
+
+    # 1. 订单规范化：同时保留 code/name 与 stock_code/stock_name
+    norm_orders = []
+    for o in (orders or []):
+        item = dict(o)
+        code = _to_ts_code(item.get('stock_code') or item.get('code') or item.get('ts_code'))
+        item['code'] = code
+        item['name'] = item.get('stock_name') or code
+        norm_orders.append(item)
+
+    portfolio = ((data.get('portfolio_data') or {}).get('data')) or []
+    trades = _build_trades_from_orders(norm_orders)
+    positions = _build_position_series(portfolio, norm_orders, initial_cash)
+
+    # 2. 指标兜底
+    metrics = dict(data.get('metrics_data') or {})
+    if not metrics.get('sharpe_ratio'):
+        metrics['sharpe_ratio'] = _calc_sharpe(portfolio)
+    analysis = dict(data.get('analysis_data') or {})
+    analysis['sqn'] = {'sqn': metrics.get('sqn')}
+    if not (analysis.get('sharpe') or {}).get('sharperatio'):
+        analysis['sharpe'] = {'sharperatio': metrics.get('sharpe_ratio')}
+
+    data['schema_version'] = '2.0'
+    data['kind'] = 'backtest_result'
+    data['_readme'] = _BT_README
+    data['orders_data'] = {'orders': norm_orders}
+    data['trades_data'] = {'trades': trades}
+    data['position_data'] = {'data': positions}
+    data['metrics_data'] = metrics
+    data['analysis_data'] = analysis
+
+    os.makedirs(str(output_dir), exist_ok=True)
+    out_path = os.path.join(str(output_dir), filename)
+    with open(out_path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return out_path
+
+
 def run_qlib_backtrader(
     pred_df: pd.DataFrame,
     price_df_dict: dict,
@@ -149,7 +360,8 @@ def run_qlib_backtrader(
     timeframe_label='1d',
     output_dir='./bt_output',
     start_date=None,
-    end_date=None
+    end_date=None,
+    result_file_name='backtest_result.json'
 ):
     """
     运行基于 Qlib 预测结果的 Backtrader 回测，并支持上传至 SuperPlotView 前端。
@@ -164,9 +376,10 @@ def run_qlib_backtrader(
         set_slippage_perc: 滑点百分比
         server_url: SuperPlot 前端上传接口地址
         timeframe_label: 时间框标签
-        output_dir: 结果及 SuperPlot JSON 本地保存目录
+        output_dir: 结果目录（建议 outputs/backtest_results/<脚本名>/<生成时间>）
         start_date: 回测起始日期，若不指定则从 pred_df 推断
         end_date: 回测结束日期，若不指定则从 pred_df 推断
+        result_file_name: 双前端通用回测 JSON 的文件名
     """
 
     # 确定回测日期范围（使用预测数据中的实际交易日，避免引入非交易日的 NaN）
@@ -361,7 +574,7 @@ def run_qlib_backtrader(
         cerebro.addanalyzer(SuperPlot, 
                             server_url=server_url,
                             autoconnect=True,
-                            save_file='debug_output.json',  # 保存到文件以便调试
+                            save_file=None,             # 只保留双前端通用结果文件，避免额外 debug JSON
                             timeframe=timeframe_label,
                             max_points=0)  # 0 表示不裁剪，保留全部历史数据，方便前端懒加载
         has_superplot = True
@@ -392,25 +605,21 @@ def run_qlib_backtrader(
     if results:
         _print_backtest_report(results[0], initial_cash, final_value)
 
-        # 保存 SuperPlot 结果
+        # 保存双前端通用回测结果（A 股看板 + SuperPlotView）
         if has_superplot:
             try:
                 sp_data = results[0].analyzers.superplot.get_analysis()
-
-                # 用我们自定义的带 stock_code 的订单列表覆盖原来的 orders_data
-                if hasattr(results[0], 'all_orders') and len(results[0].all_orders) > 0:
-                    if 'orders_data' not in sp_data:
-                        sp_data['orders_data'] = {}
-                    sp_data['orders_data']['orders'] = results[0].all_orders
-
-                os.makedirs(output_dir, exist_ok=True)
-                out_path = os.path.join(output_dir, f'qlib_bt_superplot.json')
-                with open(out_path, 'w', encoding='utf-8') as f:
-                    json.dump(sp_data, f, ensure_ascii=False, indent=2)
-                print(f"SuperPlot 渲染数据已本地保存至: {out_path}")
-                print(rf"请使用 e:\Quant\backtrader_superplot\SuperPlotView 将其可视化。")
+                out_path = _export_universal_bt_json(
+                    sp_data,
+                    getattr(results[0], 'all_orders', []),
+                    initial_cash,
+                    output_dir,
+                    result_file_name,
+                )
+                print(f"回测结果已保存至: {out_path}")
+                print("该 JSON 可直接对接 A股看板 plans/backtest_results 与 SuperPlotView goodbacktest。")
             except Exception as e:
-                print(f"保存 SuperPlot 数据失败: {e}")
+                print(f"保存回测结果失败: {e}")
             
     return cerebro, results
 
@@ -427,7 +636,8 @@ def run_duckdb_backtrader(
     set_slippage_perc=0.0,
     server_url='http://localhost:5888/api/backtest/upload',
     timeframe_label='1d',
-    output_dir='./bt_output'
+    output_dir='./bt_output',
+    result_file_name='backtest_result.json'
 ):
     """
     专为 A 股设计的常规 Backtrader 回测引擎。
@@ -534,7 +744,7 @@ def run_duckdb_backtrader(
         cerebro.addanalyzer(SuperPlot, 
                             server_url=server_url,
                             autoconnect=True,
-                            save_file='debug_output.json',
+                            save_file=None,
                             timeframe=timeframe_label,
                             max_points=0)
         has_superplot = True
@@ -565,23 +775,20 @@ def run_duckdb_backtrader(
     if results:
         _print_backtest_report(results[0], initial_cash, final_value)
 
-        # 保存 SuperPlot 结果
+        # 保存双前端通用回测结果（A 股看板 + SuperPlotView）
         if has_superplot:
             try:
                 sp_data = results[0].analyzers.superplot.get_analysis()
-
-                # 用自定义带 stock_code 的订单列表覆盖 (如果有)
-                if hasattr(results[0], 'all_orders') and len(results[0].all_orders) > 0:
-                    if 'orders_data' not in sp_data:
-                        sp_data['orders_data'] = {}
-                    sp_data['orders_data']['orders'] = results[0].all_orders
-
-                os.makedirs(output_dir, exist_ok=True)
-                out_path = os.path.join(output_dir, f'duckdb_bt_superplot.json')
-                with open(out_path, 'w', encoding='utf-8') as f:
-                    json.dump(sp_data, f, ensure_ascii=False, indent=2)
-                print(f"SuperPlot 渲染数据已本地保存至: {out_path}")
+                out_path = _export_universal_bt_json(
+                    sp_data,
+                    getattr(results[0], 'all_orders', []),
+                    initial_cash,
+                    output_dir,
+                    result_file_name,
+                )
+                print(f"回测结果已保存至: {out_path}")
+                print("该 JSON 可直接对接 A股看板 plans/backtest_results 与 SuperPlotView goodbacktest。")
             except Exception as e:
-                print(f"保存 SuperPlot 数据失败: {e}")
+                print(f"保存回测结果失败: {e}")
 
     return cerebro, results

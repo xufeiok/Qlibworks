@@ -83,7 +83,7 @@ def standardize(
 def neutralize(
     factor_series: pd.Series,
     industry_series: Optional[pd.Series],
-    log_market_cap: Optional[pd.Series],
+    mkt_cap: Optional[pd.Series],
     method: str = "industry_market",
 ) -> pd.Series:
     """行业 / 市值中性化（截面回归取残差）。
@@ -99,12 +99,16 @@ def neutralize(
     df = pd.DataFrame({"factor": factor_series})
     dummies = []
 
-    if method in ("industry", "both") and industry_series is not None:
+    use_industry = method in ("industry", "both", "industry_market")
+    use_market = method in ("market", "both", "industry_market")
+
+    if use_industry and industry_series is not None:
         ind_dummies = pd.get_dummies(industry_series.astype(str), prefix="ind", drop_first=False)
         dummies.append(ind_dummies)
 
-    if method in ("market", "both") and log_market_cap is not None:
-        df["log_mkt"] = log_market_cap
+    if use_market and mkt_cap is not None:
+        mc = pd.to_numeric(mkt_cap, errors="coerce")
+        df["log_mkt"] = np.log(mc.where(mc > 0))  # 市值取对数，非正值置 NaN
         dummies.append(df[["log_mkt"]])
 
     if not dummies:

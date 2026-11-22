@@ -41,11 +41,12 @@ from qlworks.evaluation.selector import (
     select_top_by_abs,
 )
 from qlworks.models import prepare_feature_selection_data, cached_select_features
-from qlworks.config import QLIB_DATA_DIR, get_output_dir
+from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 from qlworks.factors.filter_utils import filter_codes_post, filter_untradeable_labels, apply_label_filter
 from qlworks.pipeline_config import FILTER_ST, FILTER_NEW_STOCKS, INSTRUMENTS
 import qlib
 from qlworks.training.config import resolve_runtime_config
+from qlworks.training.rolling_windows import PROFILES, apply_profile_to_config
 
 # ==============================================================================
 # [全局配置]
@@ -106,28 +107,10 @@ LOCAL_CONFIG = {
         "min_healthy_models": 2,
     },
     
-    # [Renaissance 标准] 滚动窗口 (Walk-Forward Optimization)
-    # 训练→验证→测试 间隔 10 天 Embargo，消除前视偏差
-    "rolling_windows": [
-        {
-            "name": "Test_2023",
-            "train": ("2020-01-01", "2021-12-20"),
-            "valid": ("2022-01-01", "2022-12-20"),
-            "test":  ("2023-01-01", "2023-12-31"),
-        },
-        {
-            "name": "Test_2024",
-            "train": ("2021-01-01", "2022-12-20"),
-            "valid": ("2023-01-01", "2023-12-20"),
-            "test":  ("2024-01-01", "2024-12-31"),
-        },
-        {
-            "name": "Test_2025",
-            "train": ("2022-01-01", "2023-12-20"),
-            "valid": ("2024-01-01", "2024-12-20"),
-            "test":  ("2025-01-01", "2025-12-31"),
-        }
-    ],
+    # [滚动窗口] 已抽离到 qlworks.training.rolling_windows，由 --profile 频率档位
+    # （high_freq / mid_low / low_freq，默认 mid_low）按交易日历动态生成，
+    # 不再在此硬编码；运行期会用生成的窗口覆盖本字段。
+    "rolling_windows": [],
     "top_k_factors": 20,  # 每窗口保留的因子数量
     "feature_selection_date_stride": 2,  # IC 采样跨步（2=隔日采样）
     "train_models": ["lgb", "xgb", "cat"],
@@ -231,11 +214,11 @@ def build_effective_local_config(base_config: dict | None = None, latest_date: s
     - latest_date: 覆盖的最新日期（默认从 Qlib 日历读取）
 
     返回:
-    - 更新了 end_time/rolling_windows 的配置字典
+    - 更新了 end_time 的配置字典
 
     策略:
     - 自动扩展到数据覆盖的最大日期
-    - 若数据覆盖到 2026 年，自动追加 Test_2026 窗口
+    - 滚动窗口不再在此追加（含 Test_<年>），统一由 --profile 档位按日历生成
     """
     config = copy.deepcopy(base_config or LOCAL_CONFIG)
     resolved_latest_date = latest_date or get_latest_qlib_calendar_date()
@@ -243,26 +226,6 @@ def build_effective_local_config(base_config: dict | None = None, latest_date: s
 
     if latest_ts > pd.Timestamp(config["end_time"]):
         config["end_time"] = resolved_latest_date
-
-    if latest_ts >= pd.Timestamp("2026-01-01"):
-        test_2026_window = {
-            "name": "Test_2026",
-            "train": ("2023-01-01", "2024-12-20"),
-            "valid": ("2025-01-01", "2025-12-20"),
-            "test": ("2026-01-01", resolved_latest_date),
-        }
-
-        windows = []
-        replaced = False
-        for window in config.get("rolling_windows", []):
-            if window.get("name") == "Test_2026":
-                windows.append(test_2026_window)
-                replaced = True
-            else:
-                windows.append(window)
-        if not replaced:
-            windows.append(test_2026_window)
-        config["rolling_windows"] = windows
 
     return config
 
@@ -845,6 +808,9 @@ def run_ml_pipeline(
     as_of_date: str | None = None,
     train_years: int = 3,
     valid_months: int = 6,
+    profile: str = "mid_low",
+    max_folds: int | None = None,
+    profile_start: str = "2010-01-01",
 ):
     if mode == "forecast":
         from qlworks.training.window import build_forecast_config
@@ -879,8 +845,26 @@ def run_ml_pipeline(
         print("=== 多因子树模型集成训练流水线（Pro 版） ===")
         print("="*60)
 
-    # [成果输出] 所有成果文件统一收纳到 outputs/<脚本名>/<模式>/
-    _out_dir = get_output_dir(Path(__file__).stem, mode)
+    # [滚动窗口] 按策略频率档位生成 walk-forward 窗口，覆盖配置中的 rolling_windows。
+    # data_start 前移到 profile_start（默认 2010-01-01），使最早几折也有足够预热+训练样本；
+    # 窗口生成后同步 CONFIG["start_time"]，保证全周期特征缓存覆盖到最早训练段。
+    # forecast 模式为单窗口生产预测，不使用多折方案。
+    if mode != "forecast":
+        CONFIG, _profile_spec = apply_profile_to_config(
+            CONFIG,
+            profile,
+            data_start=profile_start,
+            label_days=5,  # 本脚本标签固定为 LABEL_5D
+            calendar_path=Path(QLIB_DATA_DIR) / "calendars" / "day.txt",
+            max_folds=max_folds,
+        )
+        print(f"  [滚动窗口] {profile} 档位: {_profile_spec['n_folds']} 折, "
+              f"OOS {_profile_spec['oos_start']} ~ {_profile_spec['oos_end']}, "
+              f"embargo={_profile_spec['embargo_days']}d purge={_profile_spec['purge_days']}d, "
+              f"特征起点 {CONFIG['start_time']}")
+
+    # [成果输出] 所有成果文件统一收纳到 outputs/selection_results/<脚本名>/<生成时间>/
+    _out_dir = get_output_dir(CATEGORY_SELECTION, Path(__file__).stem)
 
     # 1. 初始化 Qlib
     print("\n[1] 初始化 Qlib 引擎...")
@@ -1775,6 +1759,26 @@ def _parse_args():
         default=6,
         help="生产预测模式验证窗口长度（自然月），默认 6 个月",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        choices=sorted(PROFILES),
+        default="mid_low",
+        help="滚动窗口频率档位: high_freq=短线(T+1~3)、mid_low=中低频(T+5)、low_freq=低频(T+20)，"
+             "默认 mid_low；窗口由 qlworks.training.rolling_windows 按交易日历生成",
+    )
+    parser.add_argument(
+        "--max-folds",
+        type=int,
+        default=None,
+        help="只保留最近 N 折滚动窗口（默认全部）；折数越多训练成本越高，建议 high 16~24 / mid 10~12 / low 6~9",
+    )
+    parser.add_argument(
+        "--profile-start",
+        type=str,
+        default="2010-01-01",
+        help="滚动窗口可用数据起点（含因子预热），默认 2010-01-01",
+    )
     return parser.parse_args()
 
 
@@ -1787,4 +1791,7 @@ if __name__ == "__main__":
         as_of_date=args.as_of_date,
         train_years=args.train_years,
         valid_months=args.valid_months,
+        profile=args.profile,
+        max_folds=args.max_folds,
+        profile_start=args.profile_start,
     )
