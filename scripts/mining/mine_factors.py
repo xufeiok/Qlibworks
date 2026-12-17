@@ -1,0 +1,1331 @@
+"""mine_factors.py — 因子自动挖掘主脚本。
+
+[链路]
+    生成（模板/随机） → 指纹去重 → 抽样快筛（周频 IC） → 配额截断
+    → 写 mining_pending.yaml + factor-list.json → 交回既有 A/B/C 管线
+
+[纪律]
+    - 本脚本不写 warehouse、不写 registry、不写候选池。
+      它只产出"待评估清单"，是否入库由 factor_screen 的 A/B/C 三关决定。
+    - 每条试次（含被拒的）都写入账本，保证多重检验的校正基数真实。
+    - 通过者按 |ICIR| 排序后按 --quota 截断，避免下游全量计算被冲垮。
+
+[用法]
+    # 冒烟（300 条，约 2 分钟）
+    python scripts/mining/mine_factors.py --budget 300 --n-instruments 120
+
+    # 正式一批（5000 条）
+    python scripts/mining/mine_factors.py --budget 5000 --n-instruments 500 --quota 50
+
+[产出]
+    factor_data/mining/trials.db                          试次账本
+    factor_data/mining/mine_summary_<ts>.json             本批统计
+    factor_data/factor_library/mining_pending.yaml        待评估因子定义
+    factor_data/mining/pending_factors.json               待评估名单（--factor-list 可直接用）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from qlworks.mining import grammar as G            # noqa: E402
+from qlworks.mining import bridge                   # noqa: E402
+from qlworks.mining.generator import Generator      # noqa: E402
+from qlworks.mining.ledger import Ledger, TrialRecord  # noqa: E402
+from qlworks.mining.lite_eval import LiteEval       # noqa: E402
+
+import numpy as np                                  # noqa: E402
+import pandas as pd                                 # noqa: E402
+
+
+# 子进程内复用的评测器（Windows spawn 下每个进程各建一份，面板走 parquet 缓存）
+_WORKER: Optional[LiteEval] = None
+
+# 慢变量家族用 20 日标签：财报类特征的传导周期不是 5 天，
+# 5 日窗口里 IC 被噪声稀释，跨家族混排时会被量价家族整体压制。
+SLOW_LABEL_FAMILIES = ("quality", "value")
+SLOW_LABEL_HORIZON = 20
+FAST_LABEL_HORIZON = 5
+# 家族内做排序的最低样本数：低于此数走"家族绝对门逐条判"（见 _FAMILY_FLOOR）。
+# 注意: 绝对门不是免检——家族门槛本身就比全局地板高一档（quality 0.015/0.30 对 0.005/0.14）。
+# [2026-12-16 3→20] 原值 3 的实测后果：sentiment 批 12 条候选只放 1 条，其中
+#   Ref($turnover_rate,10) |IC|=0.044 |ICIR|=0.55、Log(Max($turnover_rate,250)) |IC|=0.043 |ICIR|=0.67，
+#   两条与库内 359 个量价因子的最大相关性都是 0.000（全新信号），ICIR 都是绝对门的 1.4~1.7 倍，
+#   却因"族内只有 12 条、前 5% 只能取 1 名"被判分位不足。
+#   分位是产能分配，不是质量底线；样本量不该决定谁能过。20 以下一律用绝对门逐条判。
+_MIN_FAMILY_QUANTILE_N = 20
+
+# [A1] 家族绝对门槛（与 scripts/training/factor_screen.py 的 FAMILY_DEFS 对齐）。
+# 为什么需要：族内分位在小族上失效后会退到"全局地板"（--min-ic 0.005 / --min-icir 0.10），
+#   而 quality 族常年只有 1~2 条合格候选，等于该家族从未被自己的 0.015/0.30 量过。
+#   quality 2,525 次试次仅 12 条进深评（0.5%），却有相当部分走了这条免检路径。
+# 漂移提醒：改 FAMILY_DEFS 的 ic_min/icir_min 必须同步此表，
+#          selftest 会断言两者一致（见 selftest_p0.py::check_family_floor_sync）。
+_FAMILY_FLOOR = {
+    "quality": (0.015, 0.30),
+    "value": (0.025, 0.50),
+    "momentum_price": (0.020, 0.40),
+    "sentiment": (0.012, 0.40),
+}
+
+
+def _horizon_for_family(family: str) -> int:
+    """家族 → 评估标签周期。"""
+    return SLOW_LABEL_HORIZON if family in SLOW_LABEL_FAMILIES else FAST_LABEL_HORIZON
+
+
+_OP_RE = re.compile(r"([A-Za-z]+)\(")
+
+
+def _balanced_pick(nodes: Sequence[G.Node], budget: int) -> List[G.Node]:
+    """按家族均衡挑选候选，使五大家族样本量相当。
+
+    [为什么需要]
+        随机语法树里叶子的抽样概率与字段数量成正比：财务字段 12 个、量价字段 8 个，
+        实测 100 条批次里 quality 占 75%、momentum_price 仅 10%。
+        家族内分位对小族等于失效（1~5 条无法排序），量价/情绪家族长期挖不动。
+    [算法]
+        先每族取 floor(budget/族数)，再把各族溢出的候选按原顺序补满剩余额度。
+        不改变总预算，也不改变单条候选的质量（族内仍是随机样本）。
+    """
+    buckets: Dict[str, List[G.Node]] = {}
+    order: List[str] = []
+    for n in nodes:
+        fam = bridge.infer_family(n)
+        if fam not in buckets:
+            buckets[fam] = []
+            order.append(fam)
+        buckets[fam].append(n)
+    if len(order) <= 1:
+        return list(nodes[:budget])
+    target = max(1, budget // len(order))
+    picked: List[G.Node] = []
+    rest: List[G.Node] = []
+    for fam in order:
+        picked.extend(buckets[fam][:target])
+        rest.extend(buckets[fam][target:])
+    if len(picked) < budget:
+        picked.extend(rest[:budget - len(picked)])
+    return picked[:budget]
+
+
+def _expr_stats(exprs: Sequence[str]) -> Tuple[Dict[str, int], Dict[int, int]]:
+    """统计一批表达式的算子出现次数与节点数分布。
+
+    [目的] 语法空间扩张后，必须能验证"新算子真的被采样到了"——
+    历史上 Rank 进过白名单但生成器漏采，600 条批次里出现 0 次，属静默失效。
+    """
+    op_cnt: Dict[str, int] = {}
+    node_cnt: Dict[int, int] = {}
+    for e in exprs:
+        for op in _OP_RE.findall(e):
+            op_cnt[op] = op_cnt.get(op, 0) + 1
+        # 节点数 ≈ 字段数 + 常量数 + 算子数，足以反映结构复杂度分布
+        n = len(re.findall(r"\$[a-z_]+", e)) + len(re.findall(r"\b\d+\b", e)) + len(_OP_RE.findall(e))
+        node_cnt[n] = node_cnt.get(n, 0) + 1
+    return op_cnt, node_cnt
+
+
+def _worker_init(n_instruments: int, start: str, end: str, seed: int) -> None:
+    """子进程初始化：只建一次面板，之后所有分片复用。"""
+    global _WORKER
+    _WORKER = LiteEval(n_instruments=n_instruments, start=start, end=end, seed=seed)
+    _WORKER.prepare()
+
+
+def _eval_payload(payload):
+    """在单个进程内对一段候选求值 + 快筛指标。
+
+    入参:
+        payload = (items, batch_size, horizon)
+        items: [(fingerprint, expr_qlib_str), ...]
+        horizon: 标签周期（5 或 20）；worker 内按需切换，切换只重建标签宽表
+    出参:
+        (records, weekly_index)
+        records: [{fp, error, ic, icir, ic_std, win_rate, n_weeks, coverage,
+                   nunique, weekly, seconds, size_r2, ls_net_*, turnover,
+                   price_r2, px_corr, resid_*, indmv_*}, ...]
+        注意: 这里必须是显式白名单——漏掉任何一个指标键，下游对应的门就会
+            静默失效（P0-4 的价格门曾因此空转数轮而不自知）。
+    """
+    items, batch_size, horizon = payload[:3]
+    # 第 4 位（可选）= 需要行业+市值正交 IC 的家族集合；缺省 None 表示全部计算（兼容旧调用）
+    neut_fams = set(payload[3]) if len(payload) > 3 and payload[3] is not None else None
+    ev = _WORKER
+    if ev is None:
+        raise RuntimeError("评测器未初始化：请先调用 _worker_init 或注入全局 _WORKER")
+    if int(horizon) != int(getattr(ev, "_active_horizon", 5)):
+        ev.use_horizon(int(horizon))
+    records = []
+    widx = None
+    for i in range(0, len(items), max(batch_size, 1)):
+        chunk = items[i:i + max(batch_size, 1)]
+        nodes: List[Tuple[str, G.Node]] = []
+        for fp, expr in chunk:
+            try:
+                nodes.append((fp, G.parse(expr)))
+            except Exception:
+                records.append({"fp": fp, "error": True})
+        if not nodes:
+            continue
+        t0 = time.time()
+        # 只有质检口径需要正交 IC 的家族才算 indmv_*；其余家族传空列表跳过，
+        # 省掉 orthogonalize + 残差 Spearman IC（实测约占单条求值耗时的 34%）
+        _indmv = None if neut_fams is None else [
+            fp for fp, nd in nodes if bridge.infer_family(nd) in neut_fams]
+        metrics, weekly = ev.evaluate_batch(nodes, indmv_names=_indmv)
+        dt = time.time() - t0
+        if widx is None and not weekly.empty:
+            widx = weekly.index
+        for fp, _node in nodes:
+            if fp not in metrics.index:
+                records.append({"fp": fp, "error": True})
+                continue
+            m = metrics.loc[fp]
+
+            def _f(key: str):
+                """从指标行取浮点：键缺失或 NaN 一律返回 None。
+
+                用 None 而不是 NaN，是为了让下游 .get() 能区分
+                "没有这项指标"和"有指标但值为空"，两条路径的处理不同。
+                """
+                if key not in m.index:
+                    return None
+                v = m[key]
+                return float(v) if v == v else None
+
+            records.append({
+                "fp": fp, "error": False,
+                "ic": _f("ic"), "icir": _f("icir"),
+                "ic_std": _f("ic_std"), "win_rate": _f("win_rate"),
+                "n_weeks": int(m["n_weeks"]),
+                "coverage": float(m["coverage"]),
+                "nunique": int(m["nunique"]),
+                # L0/L2 代理指标：市值解释力 + 多空净收益 + 换手（仅记录与结构性淘汰，
+                # 实测它们不提升排序质量——与深评档位的秩相关反而下降——所以不进综合分）
+                "size_r2": _f("size_r2"),
+                "ls_net_annual": _f("ls_net_annual"),
+                "ls_net_oos": _f("ls_net_oos"),
+                "turnover": _f("turnover"),
+                # [2026-12-16 修复] 暴露类指标此前漏在白名单外，导致 P0-4 的价格门
+                # （price_r2 / resid_keep）从上线起就一直拿到 None、恒不触发，
+                # 批次里"价格伪装 0 条"是假象。indmv_* 是本轮 quality/value 的判定口径。
+                "price_r2": _f("price_r2"),
+                "px_corr": _f("px_corr"),
+                "resid_keep": _f("resid_keep"),
+                "resid_ic": _f("resid_ic"),
+                "resid_icir": _f("resid_icir"),
+                "indmv_ic": _f("indmv_ic"),
+                "indmv_icir": _f("indmv_icir"),
+                "weekly": weekly[fp].to_numpy() if fp in weekly.columns else None,
+                "seconds": dt / max(len(nodes), 1),
+            })
+    return records, widx
+
+
+def amp_ok(corr: float, threshold: float) -> bool:
+    """冗余判定：|corr| 是否已超过阈值（NaN 一律视为不冗余）。"""
+    return bool(np.isfinite(corr) and abs(corr) >= threshold)
+
+
+def _weekly_corr(a, b) -> float:
+    """两条周频 IC 序列的相关系数（成对剔除缺失，样本不足返回 NaN）。"""
+    if a is None or b is None:
+        return float("nan")
+    x = np.asarray(a, dtype="float64")
+    y = np.asarray(b, dtype="float64")
+    n = min(len(x), len(y))
+    if n < 30:
+        return float("nan")
+    x, y = x[:n], y[:n]
+    m = np.isfinite(x) & np.isfinite(y)
+    if m.sum() < 30:
+        return float("nan")
+    return float(np.corrcoef(x[m], y[m])[0, 1])
+
+
+def _panel_consistency(ev_aux, items, split_date, ic_keep, ic_main, neut_fps=None) -> dict:
+    """辅助抽样面板 + 分时段一致性复核（只对快筛候选，不做全量）。
+
+    设计取舍：对全量候选跑多面板会让求值成本直接翻倍，而快筛的主闸是
+    家族内分位配额（每批只放行个位数），真正需要证据的只有这些候选。
+    因此主面板全量判定后，对候选再跑一次辅助面板，成本是
+    "全量 1 倍 + 若干条"，而不是"N 倍"。
+
+    入参:
+        ev_aux:     辅助面板 LiteEval 实例（调用方负责 prepare 与 use_horizon）
+        items:      [(fp, node), ...] 待复核候选
+        split_date: 时段切分日，前段 <= split_date < 后段
+        ic_keep:    辅助面板 |IC| 相对主面板的最低保留比例
+        ic_main:    {fp: 主面板 IC}（与判定口径一致，quality/value 传的是正交 IC）
+        neut_fps:   需要行业+市值正交的因子集合（与主面板口径一致）。
+                    不传会导致"主面板比正交 IC、复核面板比裸 IC"的错位，
+                    强度保留判据随之失效。
+
+    出参:
+        {fp: {"aux_ic", "aux_icir", "front_ic", "back_ic", "ok", "why"}}
+
+    判据（三条同时满足才 ok）:
+        1) 辅助面板 IC 与主面板同号——方向翻转说明是单面板的抽样偶然；
+        2) |aux_ic| >= ic_keep*|main_ic|——强度不能崩塌；
+        3) 前段与后段 IC 同号——防"只在某一段历史里成立"的伪因子。
+    求值失败或有效日不足时 ok=False，由调用方降级而不是静默放行。
+    """
+    out: dict = {}
+    if not items:
+        return out
+    wides: dict = {}
+    for fp, node in items:
+        try:
+            wides[fp] = G.evaluate(node, ev_aux.panel)
+        except Exception as exc:                    # noqa: BLE001
+            out[fp] = {"ok": False, "why": f"求值失败:{type(exc).__name__}"}
+    if not wides:
+        return out
+    if neut_fps:
+        _sub = {fp: w for fp, w in wides.items() if fp in neut_fps}
+        _neu = ev_aux.orthogonalize(_sub) if _sub else {}
+        if _neu:
+            wides = dict(wides)
+            wides.update(_neu)      # 正交版替换裸版，与主面板判定口径对齐
+    try:
+        daily = ev_aux._daily_ic_wide(wides)
+    except Exception as exc:                        # noqa: BLE001
+        for fp in wides:
+            out[fp] = {"ok": False, "why": f"IC计算失败:{type(exc).__name__}"}
+        return out
+
+    split = pd.Timestamp(split_date)
+    for fp in wides:
+        if fp not in daily.columns:
+            out[fp] = {"ok": False, "why": "无可用IC序列"}
+            continue
+        s = daily[fp].dropna()
+        if s.size < 60:                             # 有效日太少，一致性无从判断
+            out[fp] = {"ok": False, "why": f"有效日不足({s.size})"}
+            continue
+        aux_ic = float(s.mean())
+        sd = float(s.std(ddof=1))
+        aux_icir = aux_ic / sd * np.sqrt(252.0) if sd > 1e-12 else float("nan")
+        front_seg = s[s.index <= split]
+        back_seg = s[s.index > split]
+        front = float(front_seg.mean()) if front_seg.size else float("nan")
+        back = float(back_seg.mean()) if back_seg.size else float("nan")
+
+        why = []
+        m = ic_main.get(fp)
+        if m is not None and np.isfinite(m) and m != 0:
+            if aux_ic * m <= 0:
+                why.append("方向反转")
+            elif abs(aux_ic) < ic_keep * abs(m):
+                why.append(f"强度衰减(保留{abs(aux_ic) / abs(m):.0%})")
+        if np.isfinite(front) and np.isfinite(back) and front * back <= 0:
+            why.append("跨时段反向")
+        out[fp] = {
+            "aux_ic": round(aux_ic, 5),
+            "aux_icir": round(aux_icir, 4) if np.isfinite(aux_icir) else None,
+            "front_ic": round(front, 5) if np.isfinite(front) else None,
+            "back_ic": round(back, 5) if np.isfinite(back) else None,
+            "ok": not why, "why": ";".join(why),
+        }
+    return out
+
+
+def load_ref_names() -> List[str]:
+    """冗余对照池：factor_data/warehouse 下全部已物化因子（每个目录一个 data.parquet）。
+
+    [2026-12-17 P1-1] 原先只读 registry.json（仅 36 条 factors），而 warehouse 已有
+    444 个物化因子，大量已入库因子不在冗余对照池内，重复因子可绕过快筛冗余门。
+    现改为直接枚举 warehouse 目录：registry 中存在的排前面（保持稳定顺序），
+    其余按名称排序追加；ref 周频 IC 结果按名单哈希缓存，名单变化自动重建。
+    """
+    wh = ROOT / "factor_data" / "warehouse"
+    wh_names = sorted(p.name for p in wh.iterdir() if (p / "data.parquet").exists()) \
+        if wh.exists() else []
+    reg_names: List[str] = []
+    try:
+        reg = json.loads((ROOT / "factor_data" / "registry" / "registry.json")
+                         .read_text(encoding="utf-8"))
+        items = reg.get("factors") or []
+        if isinstance(items, dict):
+            items = [dict(v, name=k) for k, v in items.items()]
+        reg_names = [str(it.get("name")) for it in items
+                     if isinstance(it, dict) and it.get("name")]
+    except Exception:
+        reg_names = []
+    seen = set()
+    out: List[str] = []
+    for n in reg_names + wh_names:
+        if n not in seen and (wh / n / "data.parquet").exists():
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="因子自动挖掘（生成 + 快筛 + 落地）")
+    ap.add_argument("--budget", type=int, default=300, help="本批试次预算")
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--panel-seed", type=int, default=7,
+                    help="股票抽样/面板缓存的种子（与生成种子分开：固定它才能跨批次复用同一面板）")
+    ap.add_argument("--family", default="auto",
+                    help="家族标签；auto=按表达式形态逐条推断（推荐），也可强制指定以覆盖推断")
+    ap.add_argument("--dedup-corr", type=float, default=0.80,
+                    help="批内去重阈值：与已保留者周频 IC 相关超过此值视为同一信号（0 关闭）")
+    ap.add_argument("--engine", default="random", choices=["template", "random"],
+                    help="template=按深度枚举（有家族配额，覆盖偏前段）；random=随机语法树采样（分布更均匀）")
+    ap.add_argument("--quota", type=int, default=50, help="放行至全量计算的条数上限（alpha 家族）")
+    ap.add_argument("--risk-quota", type=int, default=3,
+                    help="risk 家族单独的放行名额，不占用 --quota。"
+                         "risk 在准入阶段转投风控备选池，与 alpha 名额无关；0 表示不放行 risk")
+    ap.add_argument("--n-instruments", type=int, default=800,
+                    help="快筛抽样股票数：实测与深评档位的秩相关随样本量单调上升"
+                         "（120→0.45 / 400→0.56 / 800→0.67），故默认取 800")
+    ap.add_argument("--start", default="2010-01-01")
+    ap.add_argument("--end", default="2022-12-31")
+    ap.add_argument("--batch-size", type=int, default=10)
+    ap.add_argument("--min-ic", type=float, default=0.005,
+                    help="快筛 |IC| 硬地板（绝对下限，低于此值必淘汰）")
+    ap.add_argument("--min-icir", type=float, default=0.14,
+                    help="快筛 |ICIR| 硬地板（绝对下限）。[A2] 0.10→0.13：程序按账本算出的"
+                         "Bonferroni 等效门槛约 0.131（N_eff≈50、t_crit=3.29 折算），"
+                         "原 0.10 低于等效值，每次运行都会打印'低于等效值'提示，等于虚设地板。"
+                         "注意：配了家族门的族（quality/value/momentum_price/sentiment）"
+                         "用的是更严的家族门槛，本参数只兜无家族门的族（risk/other）")
+    ap.add_argument("--keep-pct", type=float, default=0.05,
+                    help="分位配额：|IC| 与 |ICIR| 需同时进入本批前 keep_pct 才算通过（0 关闭分位门槛）")
+    ap.add_argument("--min-coverage", type=float, default=0.85)
+    ap.add_argument("--max-size-r2", type=float, default=0.45,
+                    help="L0 结构门：因子与 log(市值) 横截面 R² 的中位数上限。"
+                         "超过说明因子主要是市值的伪装（实测 17 条真值里，被判 reject 的"
+                         "市值表达式 R²=0.51，其余最高 0.33），0 表示关闭")
+    ap.add_argument("--max-price-r2", type=float, default=0.30,
+                    help="L0 价格暴露门：因子与 log(收盘价) 横截面 R² 中位数上限，0 关闭。"
+                         "市值门抓不到的'低价股伪装'由这道门负责：实测 M_1F34B8C3"
+                         "（毛利率/股价）与价格相关 -0.515、剔价后 ICIR 从 8.41 塌到 0.74，"
+                         "而剔市值后 IC 反升至 0.0229——只查市值等于给它发通行证。"
+                         "标定（149 条真值实测）：price_r2 呈强双峰——p50=0.006、p75=0.023、"
+                         "p90=0.341、p95=0.515，中间 0.10~0.30 区间几乎为空。"
+                         "即因子要么与价格完全无关、要么就是价格换皮。"
+                         "把阈值放在 0.20/0.30/0.40 拦截率都是 10.7%/10.7%/10.1%（几乎等价），"
+                         "0.30 位于空隙中段，故维持不动（勿再'优化'此值）")
+    ap.add_argument("--min-resid-keep", type=float, default=0.5,
+                    help="剔除价格后 Pearson IC 的最低保留比例，0 关闭。低于该值说明信号"
+                         "主要来自价格水平而非表达式想表达的经济含义（标定：伪装组 0.437/0.484，"
+                         "干净组 0.94~6.06）；残差符号反转（keep<0）一律拒")
+    # ── [P1-3a] L2 可交易性兜底（默认只拦极端值，不做筛选门）──
+    # 专家建议的 turnover<=0.60 / ls_net_oos>0 经 17 条真值实测不可用，详见判定链注释。
+    ap.add_argument("--l2-turnover-max", type=float, default=0.0,
+                    help="[A4] L2 换手门，默认关闭（0）。原默认 0.95 实测三批 p90 仅 0.27~0.61，"
+                         "从未触发，是'安慰门'；且 turnover 与深评 deep_icir 秩相关 +0.650，"
+                         "方向与'高换手更差'相反——动量类因子天然高换手却更强。"
+                         "换手成本应在组合层用成本模型约束，快筛层面无区分度。"
+                         "需要时显式传入数值开启")
+    ap.add_argument("--l2-net-oos-min", type=float, default=-0.5,
+                    help="L2 极端负收益兜底：OOS 年化净收益 ≤ 该值判不可交易（0 关闭，"
+                         "负数才生效）。实测 17 条真值全为正（抽样面板净收益约放大 10 倍），"
+                         "故不设 >0 门槛")
+    # ── [P1-3b] 多子样本面板轮换 + 分时段一致性 ──
+    ap.add_argument("--verify-panels", default="13,29,43,71,97,131",
+                    help="[D1] 辅助抽样面板 seed 列表（逗号分隔），空字符串关闭。"
+                         "2→6 个：原 13/29 两个面板样本重叠度高，多样性不足；"
+                         "面板缓存按 seed 复用，首跑多建 4 个约多 4 分钟，之后零成本。"
+                         "只对快筛候选复算，不对全量做，避免求值成本翻倍")
+    ap.add_argument("--verify-ic-keep", type=float, default=0.5,
+                    help="辅助面板 |IC| 相对主面板的最低保留比例")
+    ap.add_argument("--verify-split", default="2016-12-31",
+                    help="分时段一致性切分日：前段 ≤ 该日 < 后段")
+    ap.add_argument("--neut-ic-families", default="quality,value",
+                    help="这些家族的 |IC| 判定与族内分位排序改用"
+                         "行业+市值双正交后的 indmv_ic（裸 IC 会系统性虚高）；"
+                         "空串表示所有家族都用裸 IC")
+    ap.add_argument("--max-corr", type=float, default=0.75,
+                    help="与库内已有因子周频 IC 序列相关上限，超过判为冗余（0 表示关闭）")
+    ap.add_argument("--family-balance", type=float, default=1.0,
+                    help="家族均衡强度：>0 时先生成 budget×3 候选再按家族等量挑选，"
+                         "避免财务字段多导致 quality 吃掉 75%% 样本、小族族内分位失效；"
+                         "0 表示关闭（纯随机，用于对照）")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="并行进程数（0=自动：CPU 核数一半且不超过 8）")
+    ap.add_argument("--revive-deferred", type=int, default=0,
+                    help="[P2-1] 从账本 verdict='deferred' 的旧条目里按家族均衡抽取 N 条，"
+                         "按现行门链重评并回写原行（不占 --budget 名额；现行 grammar 不合法的跳过）。"
+                         "旧口径 deferred 没有可复用的 gate_json，只能整条重过；0 关闭")
+    ap.add_argument("--no-bridge", action="store_true", help="只记账本，不写 YAML/名单")
+    ap.add_argument("--force-rebuild", action="store_true", help="忽略面板缓存")
+    args = ap.parse_args()
+
+    t_start = time.time()
+    ledger = Ledger()
+    # [B2] 定向模式：生成前锁死该家族的叶子字段池，而不是事后强标家族。
+    # 事后强标会把 Max(Rank($close,60),10) 写成 quality，家族语义与门槛全部错配。
+    _dir_fields = None
+    if args.family != "auto":
+        _ff = bridge.family_fields(args.family)
+        if _ff is not None:
+            _avail = set(G.numeric_fields())
+            _use = sorted(_ff & _avail)
+            if not _use:
+                print(f"  [定向] 家族 {args.family} 在注册表里没有可用字段"
+                      f"（需要先物化对应字段，见 field_registry.yaml），已中止")
+                return 1
+            _dir_fields = _use
+            print(f"  [定向] 家族 {args.family} 锁定字段池 {_dir_fields}"
+                  f"（{len(_dir_fields)} 个）")
+    # 定向 risk：要求表达式含 Std/Corr 之一，否则纯价格形态会被 infer_family
+    # 判回 momentum_price 并在定向过滤里丢弃（实测 200 条丢 102 条，约一半预算）
+    _req_ops = ("Std", "Corr") if args.family == "risk" else None
+    gen = Generator(fields=_dir_fields, require_ops=_req_ops)
+    lite = LiteEval(n_instruments=args.n_instruments, start=args.start, end=args.end,
+                    seed=args.panel_seed)
+    sample_cfg = (f"n={args.n_instruments},start={args.start},end={args.end},"
+                  f"panel_seed={args.panel_seed}")
+
+    print("=" * 70)
+    print(f"因子自动挖掘   预算={args.budget}  引擎={args.engine}  家族={args.family}")
+    print("=" * 70)
+
+    lite.prepare(force=args.force_rebuild)
+    print(f"  面板: {len(lite.instruments)} 只 × {len(lite._dates)} 日 × {len(lite.panel)} 字段"
+          f"（准备 {time.time() - t_start:.1f}s）")
+
+    # ── 1. 生成候选（跳过账本已有的指纹）──
+    existing = ledger.fingerprints()
+    print(f"  账本已有试次: {len(existing):,}")
+    if args.engine == "template":
+        universe = gen.enumerate_universe(max_exprs=args.budget + len(existing))
+        nodes = [n for n in universe if G.fingerprint(n) not in existing][:args.budget]
+    else:
+        # 家族均衡：随机树按字段数量隐式加权，财务字段多会吞掉大半样本，
+        # 故先生成 3 倍候选再按家族等量挑选（生成本身是毫秒级，不构成瓶颈）
+        gen_budget = args.budget * 3 if args.family_balance > 0 else args.budget
+        raw_nodes = gen.sample(gen_budget, seed=args.seed, existing=existing)
+        if args.family_balance > 0 and len(raw_nodes) > args.budget:
+            nodes = _balanced_pick(raw_nodes, args.budget)
+            print(f"  家族均衡: 从 {len(raw_nodes)} 条候选中按家族等量挑出 {len(nodes)} 条")
+        else:
+            nodes = raw_nodes[:args.budget]
+    # [P2-1] 复活 deferred：旧口径被压下的条目没有可复用的 gate_json，
+    # 只能解析后混入本批一起重过现行门链；按家族均衡抽样，不占 --budget 名额。
+    revive_fps: set = set()
+    revive_probe: Dict[str, int] = {}
+    _cur_fps = {G.fingerprint(n) for n in nodes}
+    if args.revive_deferred > 0:
+        _drows = [dict(r) for r in ledger.conn.execute(
+            "SELECT fingerprint, expr_qlib, family FROM trials WHERE verdict = 'deferred'")]
+        _rng = np.random.default_rng(args.seed + 7919)
+        _by_fam: Dict[str, List[dict]] = {}
+        for _r in _drows:
+            _by_fam.setdefault(_r["family"] or "other", []).append(_r)
+        _fams = sorted(_by_fam)
+        for _f in _fams:
+            _rng.shuffle(_by_fam[_f])
+        _picked: List[dict] = []
+        _idx = {f: 0 for f in _fams}
+        while len(_picked) < args.revive_deferred and _fams:
+            _progress = False
+            for _f in _fams:
+                if len(_picked) >= args.revive_deferred:
+                    break
+                i = _idx[_f]
+                if i < len(_by_fam[_f]):
+                    _picked.append(_by_fam[_f][i])
+                    _idx[_f] = i + 1
+                    _progress = True
+            if not _progress:
+                break
+        _rev_nodes, _rev_bad = [], 0
+        for _r in _picked:
+            try:
+                _n = G.parse(str(_r["expr_qlib"]))
+            except Exception:                        # noqa: BLE001
+                _rev_bad += 1
+                continue
+            if G.validate(_n):                       # 现行 grammar 已不合法的旧条目不再复活
+                _rev_bad += 1
+                continue
+            _fp = G.fingerprint(_n)
+            if _fp in _cur_fps or _fp in revive_fps:
+                continue
+            revive_fps.add(_fp)
+            _rev_nodes.append(_n)
+        nodes = list(nodes) + _rev_nodes
+        print(f"  [复活] 抽取 deferred {len(_picked)} 条（按家族均衡，seed={args.seed}）"
+              f"→ 合规可复评 {len(_rev_nodes)} 条，旧语法不合法/解析失败跳过 {_rev_bad} 条")
+    node_map: Dict[str, G.Node] = {G.fingerprint(n): n for n in nodes}
+    # [B2] 字段池锁定后仍可能被算子组合判到别的家族（如 size 字段 + Corr → risk），
+    # 这里按 infer_family 真实形态过滤，而不是把不匹配的表达式强标成目标家族。
+    # 复活条目走账本原名家族，不受定向过滤影响。
+    if args.family != "auto" and node_map:
+        _mis = [fp for fp, n in node_map.items()
+                if fp not in revive_fps and bridge.infer_family(n) != args.family]
+        if _mis:
+            for fp in _mis:
+                node_map.pop(fp, None)
+            print(f"  [定向] {len(_mis)} 条形态不属于 {args.family}，已丢弃（不强标家族）")
+        nodes = list(node_map.values())
+    print(f"  本批候选: {len(nodes):,}（去重后）")
+    if nodes:
+        op_cnt, node_cnt = _expr_stats([G.to_qlib(n) for n in nodes])
+        top_ops = " / ".join(f"{k}:{v}" for k, v in
+                             sorted(op_cnt.items(), key=lambda x: -x[1])[:10])
+        print(f"  算子覆盖: {top_ops}")
+        print(f"  节点数分布: " + " / ".join(f"{k}节点:{v}"
+                                            for k, v in sorted(node_cnt.items())))
+    if not nodes:
+        print("  [结束] 没有新候选，语法空间可能已见底，建议扩字段")
+        return
+
+    # ── 2. 快筛求值（多进程并行；指标走 lite_eval 的向量化逐日 IC）──
+    fps = list(node_map.keys())
+    t_gen = time.time() - t_start
+    # 家族决定标签周期：慢变量（quality/value）走 20 日，其余走 5 日。
+    # 分组求值保证同一分片内周期一致，避免 worker 反复重建标签宽表。
+    fam_of_fp: Dict[str, str] = {}
+    h_of_fp: Dict[str, int] = {}
+    for fp in fps:
+        # [B2] 一律按表达式形态推断家族。定向模式已在生成阶段锁死字段池，
+        # 这里若再按 args.family 强标，等于绕过校验（曾把纯价格因子写成 quality）。
+        fam = bridge.infer_family(node_map[fp])
+        fam_of_fp[fp] = fam
+        h_of_fp[fp] = _horizon_for_family(fam)
+    by_h: Dict[int, List[Tuple[str, str]]] = {}
+    for fp in fps:
+        by_h.setdefault(h_of_fp[fp], []).append((fp, G.to_qlib(node_map[fp])))
+    h_stat = {h: len(v) for h, v in by_h.items()}
+    print(f"  标签周期分组: " + " / ".join(f"{h}日 {n} 条" for h, n in sorted(h_stat.items())))
+
+    n_workers = args.workers if args.workers > 0 else min(8, max(1, (os.cpu_count() or 4) // 2))
+    n_workers = max(1, min(n_workers, len(fps)))
+    print(f"  并行进程: {n_workers}")
+    # 分片：每组按 2×进程数切片，组内按 batch_size 再切
+    # 需要行业+市值正交 IC 的家族（与后面判定口径的 _neut_fams 同一份配置）
+    _neut_fams = {s.strip() for s in str(args.neut_ic_families).split(",") if s.strip()}
+    payloads = []
+    widx_by_h: Dict[int, Optional[pd.Index]] = {h: None for h in by_h}
+    for h, items_h in sorted(by_h.items()):
+        n_chunk = min(len(items_h), n_workers * 2)
+        size = max(1, -(-len(items_h) // max(n_chunk, 1)))
+        for i in range(0, len(items_h), size):
+            payloads.append((items_h[i:i + size], args.batch_size, h, tuple(sorted(_neut_fams))))
+
+    rows: List[dict] = []
+    t_eval = 0.0
+    t0 = time.time()
+    if n_workers == 1:
+        global _WORKER
+        _WORKER = lite
+        done = 0
+        for payload in payloads:
+            recs, wi = _eval_payload(payload)
+            h = payload[2]
+            if widx_by_h[h] is None:
+                widx_by_h[h] = wi
+            for r in recs:
+                r["h"] = h
+                r["fam"] = fam_of_fp.get(r.get("fp"), "n/a")
+            rows.extend(recs)
+            done += len(payload[0])
+            print(f"  [{done:>5}/{len(fps)}] 求值完成，累计 {time.time() - t0:.0f}s")
+    else:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_worker_init,
+            initargs=(args.n_instruments, args.start, args.end, args.panel_seed),
+        ) as ex:
+            done = 0
+            for payload, (recs, wi) in zip(payloads, ex.map(_eval_payload, payloads)):
+                h = payload[2]
+                if widx_by_h[h] is None:
+                    widx_by_h[h] = wi
+                for r in recs:
+                    r["h"] = h
+                    r["fam"] = fam_of_fp.get(r.get("fp"), "n/a")
+                rows.extend(recs)
+                done += len(recs)
+                print(f"  [{done:>5}/{len(fps)}] 求值完成，累计 {time.time() - t0:.0f}s")
+    t_eval = time.time() - t0
+    n_ok = sum(1 for r in rows if not r["error"])
+    if n_ok:
+        t_eval_per = t_eval / n_ok
+        print(f"  求值耗时 {t_eval:.1f}s（{n_ok} 条，{t_eval_per * 1000:.0f} ms/条，"
+              f"{3600 / t_eval_per:.0f} 条/小时/批次口径）")
+
+    # ── 3. 判定：覆盖率/唯一值 → 硬地板 + 分位配额 → 冗余 ──
+    # [2026-12-16] 把"覆盖率不足"与"取值过少(nunique)"拆成两个计数。原先合并计入
+    # coverage，导致日志把"序列近乎恒定"误报成"数据缺失"，掩盖真实损耗来源。
+    rejected = {"coverage": 0, "constant": 0, "ic": 0, "icir": 0, "quantile": 0,
+                "redundant": 0, "error": 0, "size": 0, "price": 0, "l2": 0,
+                "panel": 0, "neut": 0}
+    passing: List[Tuple[str, float, float]] = []
+
+    ref_weekly_by_h: Dict[int, Optional[pd.DataFrame]] = {}
+    if args.max_corr > 0:
+        t_ref = time.time()
+        ref_names = load_ref_names()
+        for h in sorted(by_h.keys()):
+            lite.use_horizon(h)
+            ref_weekly_by_h[h] = lite.reference_weekly_ic(ref_names)
+        n_ref = len(ref_weekly_by_h[sorted(by_h.keys())[0]].columns) \
+            if ref_weekly_by_h.get(sorted(by_h.keys())[0]) is not None else 0
+        print(f"  冗余对照因子: {n_ref} 个（阈值 |corr| >= {args.max_corr}，"
+              f"按周期各备一套，准备 {time.time() - t_ref:.1f}s）")
+
+    # ── 家族判定口径：quality/value 用行业+市值双正交后的 IC ──
+    # [为什么] 实测 34 条已入库因子：quality 族做"行业内去均值 + 剔除 log(流通市值)"
+    #     后 IC 保留率中位数仅 0.448（9 条里 7 条低于 0.5，netprofit_margin
+    #     0.0164→0.0058），而 momentum_price 族中位数 0.973（正交后反而更强）。
+    #     财务因子天然带行业属性（银行 ROA 低、白酒毛利高），抽样面板行业分布
+    #     不均时就伪装成 alpha；而 quality 的家族门槛 ic_min=0.015 是按裸 IC 标定的，
+    #     等于用"含行业押注的尺子"去量"要求纯 alpha 的门槛"，系统性放行。
+    # [口径] IC 换成 indmv_ic（同为 Spearman，可直接比门槛）；
+    #     ICIR 仍用裸 icir——它衡量信号稳定性而非 alpha 强度，换口径会让
+    #     0.10 的硬地板失去意义（正交后 ICIR 因剥离行业轮动噪声普遍涨 5~10 倍）。
+    # _neut_fams 已在求值分片前定义（同时用于 payload 传入与下面的判定口径）
+    for r in rows:
+        fam_r = r.get("fam", "n/a")
+        if fam_r not in _neut_fams:
+            r["ic_gate"], r["neut_used"] = r.get("ic"), "raw"
+            continue
+        v = r.get("indmv_ic")
+        if v is None or not np.isfinite(v):
+            # 正交值缺失（面板无 $sw_l1 或因子全 NaN）：不能退回裸 IC 了事，
+            # 否则等于"数据缺了就免检"，正是本轮要堵的漏洞。
+            r["ic_gate"], r["neut_used"] = None, "missing"
+            continue
+        r["ic_gate"], r["neut_used"] = float(v), "indmv"
+    _n_neut = sum(1 for r in rows if r.get("neut_used") == "indmv")
+    _n_miss = sum(1 for r in rows if r.get("neut_used") == "missing")
+    if _neut_fams:
+        print(f"  [判定口径] {sorted(_neut_fams)} 用行业+市值正交 IC 判定"
+              f"（生效 {_n_neut} 条，正交值缺失 {_n_miss} 条将判拒）")
+
+    # 结构合格池：过覆盖率/唯一值/市值门/价格门/残差门，且 IC/ICIR 有限。
+    # 分位配额只在这个池里做族内比较，避免把已被结构性否决的候选取进来占额度。
+    eligible = [
+        r for r in rows
+        if not r["error"] and r["coverage"] >= args.min_coverage and r["nunique"] >= 50
+        and not (args.max_size_r2 > 0 and r.get("size_r2") is not None
+                 and r["size_r2"] > args.max_size_r2)
+        # [P0-4] 价格伪装不得占用分位配额，否则会把干净因子挤出放行名单
+        and not (args.max_price_r2 > 0 and r.get("price_r2") is not None
+                 and np.isfinite(r["price_r2"]) and r["price_r2"] > args.max_price_r2)
+        and not (args.min_resid_keep > 0 and r.get("resid_keep") is not None
+                 and np.isfinite(r["resid_keep"])
+                 and (0 < r["resid_keep"] < args.min_resid_keep or r["resid_keep"] <= 0))
+        # 判定口径：quality/value 这里放的是 indmv_ic，其余家族等于原始 ic
+        and r.get("ic_gate") is not None and r["icir"] is not None
+        and np.isfinite(r["ic_gate"]) and np.isfinite(r["icir"])
+    ]
+
+    # 家族内分位配额：|IC| 与 |ICIR| 的分位排名均值，只在同一家族内部比。
+    # 不分组会失真：20 日标签的 |IC| 量级整体高于 5 日标签，混排等于把
+    # quality/value 全送进深评、把量价家族全部剔掉，是通过率失控或全灭的根源。
+    # [2026-12-17 P1-2] 参照池从"仅本批"改为"账本同族历史 + 本批合格候选"：
+    #   批内每族常只有 3~15 条，达不到 _MIN_FAMILY_QUANTILE_N，分位配额形同虚设
+    #   只能退化为绝对门；账本里已有同族数千~上万条历史试次，并入参照池后
+    #   "族内前 keep_pct" 变成稳定分位门槛：候选的 |ic|、|icir| 分别相对累计池
+    #   求 ECDF 分位，均值 >= 1 - keep_pct 才算过线（不再有"每批至少 1 条"名额保底）。
+    #   历史不足 _MIN_FAMILY_QUANTILE_N 的家族仍走原逻辑：批内分位（本批>=20）
+    #   或家族绝对门逐条判（_FAMILY_FLOOR）。
+    comb: Dict[str, float] = {}
+    kept_fps = set()
+    fam_gate_log: Dict[str, Tuple[int, int, float]] = {}
+    fam_gate_mode: Dict[str, str] = {}
+    quantile_on = False
+    if args.keep_pct > 0:
+        by_fam: Dict[str, List[dict]] = {}
+        for r in eligible:
+            by_fam.setdefault(r.get("fam", "n/a"), []).append(r)
+        try:
+            _pool_hist = ledger.family_pool(neut_families=_neut_fams)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [警告] 读取账本家族参照池失败，回退批内分位: {exc}")
+            _pool_hist = {}
+        _thr_pct = 1.0 - float(args.keep_pct)
+        for fam, rs in by_fam.items():
+            hist = _pool_hist.get(fam)
+            if hist is not None and len(hist[0]) >= _MIN_FAMILY_QUANTILE_N:
+                cur_ic = np.abs([r["ic_gate"] for r in rs]).astype("float64")
+                cur_icir = np.abs([r["icir"] for r in rs]).astype("float64")
+                ref_ic = np.sort(np.concatenate([hist[0], cur_ic]))
+                ref_icir = np.sort(np.concatenate([hist[1], cur_icir]))
+                pct_ic = np.searchsorted(ref_ic, cur_ic, side="right") / float(len(ref_ic))
+                pct_icir = np.searchsorted(ref_icir, cur_icir, side="right") / float(len(ref_icir))
+                score = (pct_ic + pct_icir) / 2.0
+                n_ok = 0
+                for r, s in zip(rs, score):
+                    comb[r["fp"]] = float(s)
+                    if float(s) >= _thr_pct - 1e-12:
+                        kept_fps.add(r["fp"])
+                        n_ok += 1
+                fam_gate_log[fam] = (len(rs), n_ok, float(_thr_pct))
+                # 账本池规模另存日志（仅展示用，不进台账字段）
+                fam_gate_mode[fam] = f"账本池{len(hist[0])}"
+                quantile_on = True
+                continue
+            n = len(rs)
+            if n < _MIN_FAMILY_QUANTILE_N:
+                # [A1] 1~2 条：族内排序无意义，但门槛不能跟着消失。
+                # 改用家族绝对门槛而不是全局地板——小族若走全局 0.005/0.10，
+                # 等于 quality 这类"常年只有 1~2 条候选"的家族永久免检。
+                # 未配家族门槛（risk 的 ic_min=None）时回落全局地板，保持原行为。
+                f_ic, f_icir = _FAMILY_FLOOR.get(fam, (0.0, 0.0))
+                f_ic = max(float(f_ic), float(args.min_ic))
+                f_icir = max(float(f_icir), float(args.min_icir))
+                n_ok = 0
+                for r in rs:
+                    # 综合分给中性值 0.5，而不是 1.0——否则小族会恒排在大族 top 之前，
+                    # 把配额从"族内最强"挤成"样本最少的族"。
+                    comb[r["fp"]] = 0.5
+                    if abs(r["ic_gate"]) >= f_ic and abs(r["icir"]) >= f_icir:
+                        kept_fps.add(r["fp"])
+                        n_ok += 1
+                fam_gate_log[fam] = (n, n_ok, float("nan"))
+                fam_gate_mode[fam] = "绝对门"
+                quantile_on = True
+                continue
+            ic_pct = pd.Series(np.abs([r["ic_gate"] for r in rs])).rank(pct=True).to_numpy()
+            icir_pct = pd.Series(np.abs([r["icir"] for r in rs])).rank(pct=True).to_numpy()
+            score = (ic_pct + icir_pct) / 2.0
+            k = max(1, int(np.ceil(n * args.keep_pct)))
+            order = np.argsort(-score, kind="stable")[:k]
+            thr = float(score[order[-1]])
+            for r, s in zip(rs, score):
+                comb[r["fp"]] = float(s)
+            for i in order:
+                kept_fps.add(rs[i]["fp"])
+            fam_gate_log[fam] = (n, k, thr)
+            fam_gate_mode[fam] = "批内分位"
+            quantile_on = True
+        if fam_gate_log:
+            desc = " / ".join(
+                f"{fam} {n}→{k}({fam_gate_mode.get(fam, '')})"
+                for fam, (n, k, thr) in sorted(fam_gate_log.items()))
+            print(f"  家族内分位: {desc}（族内取前 {args.keep_pct:.1%}；账本池模式=账本同族累计+本批，"
+                  f"共 {len(kept_fps)}/{len(eligible)} 条过线；"
+                  f"无账本池且<{_MIN_FAMILY_QUANTILE_N} 条者按家族绝对门逐条判）")
+    if not quantile_on:
+        print(f"  分位门槛: 未启用（合格样本 {len(eligible)} 条），仅用全局地板 "
+              f"{args.min_ic:.3f}/{args.min_icir:.2f}")
+
+    expr_of = {fp: expr for items_h in by_h.values() for fp, expr in items_h}
+    for r in rows:
+        fp = r["fp"]
+        expr = expr_of[fp]
+        if r["error"]:
+            rejected["error"] += 1
+            ledger.record(TrialRecord(fingerprint=fp, expr_qlib=expr, engine=args.engine,
+                                      family=fam_of_fp.get(fp, args.family), seed=args.seed,
+                                      sample_cfg=sample_cfg, verdict="error",
+                                      cost_seconds=0.0), commit=False)
+            continue
+
+        cov, ic, icir = r["coverage"], r["ic"], r["icir"]
+        ic_g = r.get("ic_gate")
+        verdict = "deferred"
+        if cov < args.min_coverage:
+            verdict, rejected["coverage"] = "fast_reject", rejected["coverage"] + 1
+        elif r["nunique"] < 50:
+            # 横截面取值不足 → 因子在大多数交易日只有极少数档位（恒定/二值/三值），
+            # 无法分层回测，也无法承载配额排序。与"覆盖率低"是两回事。
+            verdict, rejected["constant"] = "fast_reject", rejected["constant"] + 1
+        elif G.is_size_only(node_map[fp]):
+            # L0 结构门（语法层）：整条表达式只有市值字段 → 规模暴露的变装，非新信息
+            verdict, rejected["size"] = "fast_reject", rejected["size"] + 1
+        elif (args.max_size_r2 > 0 and r.get("size_r2") is not None
+              and r["size_r2"] > args.max_size_r2):
+            # L0 结构门：因子几乎是市值的单调变换，不是新信息
+            verdict, rejected["size"] = "fast_reject", rejected["size"] + 1
+        elif args.max_price_r2 > 0 and r.get("price_r2") is not None and np.isfinite(r["price_r2"]) \
+                and r["price_r2"] > args.max_price_r2:
+            # [P0-4] L0 价格暴露门：与 log(收盘价) 高度相关 → 低价股效应伪装。
+            # 与市值门是两个独立的轴：A 股低价股里混着大量小盘与问题股，市值门抓不到。
+            verdict, rejected["price"] = "fast_reject", rejected["price"] + 1
+        elif args.min_resid_keep > 0 and r.get("resid_keep") is not None \
+                and np.isfinite(r["resid_keep"]) and (
+                    0 < r["resid_keep"] < args.min_resid_keep or r["resid_keep"] <= 0):
+            # [P0-4] 残差保留门：剔除价格后 IC 保留不足一半，或符号反转
+            # （符号反转说明原信号方向其实由价格决定，表达式自身没有独立方向）
+            verdict, rejected["price"] = "fast_reject", rejected["price"] + 1
+        elif args.l2_turnover_max > 0 and r.get("turnover") is not None \
+                and r["turnover"] >= args.l2_turnover_max:
+            # [P1-3a] L2 极端换手兜底：两端组每次调仓几乎全换血，实盘无法承载成本。
+            # 只兜极端值而非筛选门——依据 l2_validation.csv(17 条真值)：
+            # turnover 与深评 deep_icir 秩相关 +0.650(p=0.005)，换手高的深评反而更好，
+            # 按常见阈值 0.60 执行会误杀已 admitted 的 d9d1045c(0.652)、
+            # 却放行两条 reject（turnover 仅 0.046/0.056，均为市值伪装类）。
+            verdict, rejected["l2"] = "fast_reject", rejected["l2"] + 1
+        elif args.l2_net_oos_min < 0 and r.get("ls_net_oos") is not None \
+                and r["ls_net_oos"] <= args.l2_net_oos_min:
+            # [P1-3a] L2 极端负收益兜底：扣双边成本后年化净亏已确定。
+            # 同样不设 >0 门槛——实测 17 条真值 ls_net_oos 全部为正
+            # （抽样面板净收益被系统性放大，摘要口径约 10 倍），>0 门区分度为零。
+            verdict, rejected["l2"] = "fast_reject", rejected["l2"] + 1
+        elif r.get("neut_used") == "missing":
+            # 家族要求正交口径，但面板拿不到正交值（无 $sw_l1 或因子全 NaN）。
+            # 不退回裸 IC：宁可这一批不出该族因子，也不放行虚高 IC。
+            verdict, rejected["neut"] = "fast_reject", rejected["neut"] + 1
+        elif ic_g is None or abs(ic_g) < args.min_ic:
+            verdict, rejected["ic"] = "fast_reject", rejected["ic"] + 1
+        elif icir is None or abs(icir) < args.min_icir:
+            verdict, rejected["icir"] = "fast_reject", rejected["icir"] + 1
+        elif quantile_on and fp not in kept_fps:
+            # 家族内分位未过线：同族里有更好且同周期的候选
+            verdict, rejected["quantile"] = "fast_reject", rejected["quantile"] + 1
+
+        # 冗余判定：与库内已有因子的周频 IC 序列高度相关 → 没有新增信息。
+        # 对照池按标签周期取：20 日候选只能与 20 日口径的对照因子比，
+        # 5 日与 20 日的周频 IC 序列本身不同频，混比会制造虚假的低相关。
+        max_corr, max_corr_name = float("nan"), ""
+        ref_weekly = ref_weekly_by_h.get(r["h"])
+        widx_h = widx_by_h.get(r["h"])
+        if (verdict == "deferred" and ref_weekly is not None and not ref_weekly.empty
+                and widx_h is not None):
+            max_corr, max_corr_name = lite.max_corr_with_refs(r["weekly"], widx_h, ref_weekly)
+            if amp_ok(max_corr, args.max_corr):
+                verdict, rejected["redundant"] = "redundant", rejected["redundant"] + 1
+
+        fam_i = args.family if args.family != "auto" else bridge.infer_family(node_map[fp])
+        # 把 L0/L2 代理指标落到 gate_json，便于后续校准阈值（不进排序分）
+        extra = {}
+        for k in ("size_r2", "ls_net_annual", "ls_net_oos", "turnover",
+                  "price_r2", "px_corr", "resid_keep", "resid_ic", "resid_icir",
+                  "indmv_ic", "indmv_icir"):
+            v = r.get(k)
+            if v is not None:
+                extra[k] = round(float(v), 6)
+        # 判定口径必须落账：quality/value 的 |IC| 门用的是 indmv_ic 而不是 ic，
+        # 后续校准门槛时要能分清"这条是拿哪把尺子量过的"
+        extra["ic_gate"] = round(float(ic_g), 6) if ic_g is not None and np.isfinite(ic_g) else None
+        extra["neut_used"] = r.get("neut_used")
+        # 标签周期必须落账：深评/FactorStore 要按同样的周期复算，
+        # 否则 20 日标签选出的因子会在 5 日标签上被误判。
+        extra["horizon"] = int(r["h"])
+        _rec = TrialRecord(
+            fingerprint=fp, expr_qlib=expr, engine=args.engine, family=fam_i,
+            seed=args.seed, sample_cfg=sample_cfg, coverage=cov,
+            ic_mean=ic, ic_std=r["ic_std"],
+            icir=icir, icir_nw=icir, win_rate=r["win_rate"],
+            n_weeks=r["n_weeks"], ic_weekly=r["weekly"],
+            max_corr_inlib=max_corr if np.isfinite(max_corr) else None,
+            max_corr_name=max_corr_name,
+            verdict=verdict,
+            gen_params=f"engine={args.engine},seed={args.seed}",
+            cost_seconds=r["seconds"],
+            extra=extra,
+        )
+        if fp in revive_fps:
+            ledger.refresh(_rec, commit=False)   # [P2-1] 复活：覆盖旧行指标与状态
+            revive_probe[verdict] = revive_probe.get(verdict, 0) + 1
+        else:
+            ledger.record(_rec, commit=False)
+        if verdict == "deferred":
+            # 记录与判定口径一致的 IC（quality/value 为 indmv_ic），
+            # 供 3.5 步多面板复核比较，避免"正交 vs 裸"错配
+            passing.append((fp, ic_g or 0.0, icir or 0.0))
+
+    # ── 3.5 多子样本面板轮换 + 分时段一致性（仅对快筛候选）──
+    if revive_fps:
+        print(f"  [复活] 重评完成 {sum(revive_probe.values())} 条，门链初判分布: "
+              + " / ".join(f"{k}:{v}" for k, v in sorted(revive_probe.items()))
+              + "（仍为 deferred 说明按现行门链未过线；后续面板复核/去重/配额仍会改写）")
+    # 单一 panel_seed=7 的 800 股面板跑上万次试次，会积累"抽样过拟合"：
+    # 因子可能只是在这 800 只股票上碰巧有效。这里用额外的分层抽样面板复算，
+    # 并要求"方向一致 + 强度不崩塌 + 前后段同号"才放行。
+    # 只做候选不做全量：主闸是家族内分位配额，每批候选仅个位数，成本可忽略。
+    panel_log: dict = {}
+    _vseeds = [int(s) for s in str(args.verify_panels).split(",") if s.strip()]
+    if _vseeds and passing:
+        print(f"  [面板轮换] 候选 {len(passing)} 条做辅助面板复核"
+              f"（seed={_vseeds}，切分 {args.verify_split}，保留线 {args.verify_ic_keep:.0%}）...")
+        ic_main_map = {p[0]: p[1] for p in passing}
+        # 与主面板判定口径对齐：需要正交的因子在辅助面板上也要先正交再算 IC
+        _neut_fp = {r["fp"] for r in rows if r.get("neut_used") == "indmv"}
+        for _s in _vseeds:
+            try:
+                ev_aux = LiteEval(n_instruments=args.n_instruments, start=args.start,
+                                  end=args.end, seed=_s)
+                ev_aux.prepare()
+            except Exception as exc:                # noqa: BLE001
+                print(f"    [警告] 辅助面板 seed={_s} 准备失败，跳过该面板: {exc}")
+                continue
+            for _h in sorted({h_of_fp.get(p[0], 5) for p in passing}):
+                grp = [(p[0], node_map[p[0]]) for p in passing
+                       if h_of_fp.get(p[0], 5) == _h and p[0] in node_map]
+                if not grp:
+                    continue
+                ev_aux.use_horizon(_h)
+                res = _panel_consistency(ev_aux, grp, args.verify_split,
+                                         args.verify_ic_keep, ic_main_map,
+                                         neut_fps=_neut_fp)
+                for fp, info in res.items():
+                    panel_log.setdefault(fp, {})[f"seed{_s}"] = info
+        if panel_log:
+            _bad = {fp for fp, infos in panel_log.items()
+                    if any(not v.get("ok") for v in infos.values())}
+            for fp in _bad:
+                why = "; ".join(f"{k}:{v['why']}" for k, v in panel_log[fp].items()
+                                if not v.get("ok"))
+                ledger.mark_verdict(fp, "fast_reject", commit=False, panel_verify=why)
+                rejected["panel"] = rejected["panel"] + 1
+                print(f"    [复核淘汰] {fp}  {why}")
+            if _bad:
+                passing = [p for p in passing if p[0] not in _bad]
+            _ok_n = sum(1 for fp, infos in panel_log.items()
+                        if all(v.get("ok") for v in infos.values()))
+            print(f"    复核结果: {_ok_n} 通过 / {len(_bad)} 淘汰（辅助面板全过才放行）")
+
+    # ── 4. 批内去重：同一批里的近似表达式只留 |ICIR| 最强的一条 ──
+    # 库内冗余闸只管仓库已有因子，管不到"本批自己生成的 18 个变体"，
+    # 若不在这里收口，配额会把同族近似一起送进 8 分钟/条的深评。
+    wk_of = {r["fp"]: r["weekly"] for r in rows if not r["error"]}
+    passing.sort(key=lambda x: abs(x[2]), reverse=True)
+    kept: List[Tuple[str, float, float]] = []
+    dups: List[Tuple[str, str]] = []
+    for item in passing:
+        fp = item[0]
+        hit = ""
+        for k in kept:
+            c = _weekly_corr(wk_of.get(fp), wk_of.get(k[0]))
+            if np.isfinite(c) and abs(c) >= args.dedup_corr:
+                hit = f"{k[0]}({c:+.3f})"
+                break
+        if hit:
+            dups.append((fp, hit))
+        else:
+            kept.append(item)
+    for fp, hit in dups:
+        ledger.mark_verdict(fp, "redundant", commit=False, batch_dup_with=hit)
+    if dups:
+        print(f"  批内去重: 剔除 {len(dups)} 条近似表达式（|corr| >= {args.dedup_corr}）")
+    passing = kept
+
+    # ── 5. 配额截断：按族内分位综合分降序放行 ──
+    # 不能按原始 |ICIR| 排：20 日标签的 |ICIR| 天然高于 5 日（分母是 20 日收益的波动），
+    # 混排会让慢变量家族吃光配额。族内分位已经是同族同周期的相对强弱，可直接比较。
+    ledger.flush()   # 批量写入统一提交（逐行 commit 的 fsync 是主要耗时）
+    t_judge = time.time() - t0 - t_eval
+    print(f"  判定+记账耗时 {t_judge:.1f}s")
+    admitted = sorted(passing, key=lambda x: (comb.get(x[0], 0.0), abs(x[2])),
+                       reverse=True)
+    # risk 走独立配额：它在深评准入阶段会被转投风控备选池（P0-2），不占 alpha 名额。
+    # 此前混在一个 quota 里，risk 因子白吃 alpha 配额——实测 100 条批次里
+    # 放行 3 条有 2 条是 risk，等于 2/3 的有效配额被浪费。
+    alpha_pool = [x for x in admitted if fam_of_fp.get(x[0]) != "risk"]
+    risk_pool = [x for x in admitted if fam_of_fp.get(x[0]) == "risk"]
+    admitted = alpha_pool[:args.quota] + risk_pool[:args.risk_quota]
+    if risk_pool:
+        print(f"  配额拆分: alpha {len(alpha_pool)} 条争 {args.quota} 个名额 / "
+              f"risk {len(risk_pool)} 条争 {args.risk_quota} 个名额（不互相挤占）")
+    for rank, (fp, _ic, _icir) in enumerate(admitted, start=1):
+        ledger.mark_verdict(fp, "to_warehouse", commit=False, quota_rank=rank)
+    ledger.flush()   # 必须提交：否则 to_warehouse 状态随连接关闭回滚，账本丢掉本批放行记录
+    print(f"\n  快筛通过 {len(passing)} 条，按配额放行 {len(admitted)} 条 "
+          f"（其余保留 deferred，不重复消耗下游算力）")
+    if admitted:
+        fam_cnt = {}
+        for fp, _ic, _icir in admitted:
+            k = fam_of_fp.get(fp) or (bridge.infer_family(node_map[fp])
+                                      if args.family == "auto" else args.family)
+            fam_cnt[k] = fam_cnt.get(k, 0) + 1
+        print(f"  放行家族分布: {fam_cnt}")
+        print(f"  放行标签周期: " + " / ".join(
+            f"{h}日 {sum(1 for fp, _i, _r in admitted if h_of_fp.get(fp) == h)} 条"
+            for h in sorted(by_h.keys())))
+
+    # 20 日标签放行的因子补算 5 日口径：深评与实盘都锚 5 日，
+    # 这一步直接量化"换回实际调仓周期后还剩多少信号"，塌掉的优先不入深评。
+    dual_5d: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+    slow_ok = [(fp, ic, icir) for fp, ic, icir in admitted
+               if h_of_fp.get(fp) == SLOW_LABEL_HORIZON]
+    if slow_ok:
+        try:
+            lite.use_horizon(FAST_LABEL_HORIZON)
+            m5, _w5 = lite.evaluate_batch([(fp, node_map[fp]) for fp, _i, _r in slow_ok])
+            for fp in [x[0] for x in slow_ok]:
+                if fp in m5.index:
+                    r5 = m5.loc[fp]
+                    dual_5d[fp] = (float(r5["ic"]) if r5["ic"] == r5["ic"] else None,
+                                   float(r5["icir"]) if r5["icir"] == r5["icir"] else None)
+                else:
+                    dual_5d[fp] = (None, None)
+            print("  20日→5日口径核验（深评锚 5 日，保留率过低建议先不退深评）:")
+            for fp, ic20, _ir20 in slow_ok:
+                ic5, _ir5 = dual_5d.get(fp, (None, None))
+                keep = (abs(ic5) / abs(ic20)) if (ic5 is not None and ic20) else None
+                print(f"    {fp}  |IC|20d={abs(ic20):.4f} → 5d="
+                      f"{'NA' if ic5 is None else f'{abs(ic5):.4f}'}"
+                      f"  保留 {'NA' if keep is None else f'{keep:.0%}'}")
+        except Exception as exc:                     # noqa: BLE001
+            print(f"  [警告] 5 日口径核验失败: {exc}")
+    print(f"  淘汰分布: 覆盖不足 {rejected['coverage']} / 取值过少 {rejected['constant']} "
+          f"/ 市值伪装 {rejected['size']} "
+          f"/ 价格伪装 {rejected['price']} "
+          f"/ 正交值缺失 {rejected['neut']} "
+          f"/ |IC|不足 {rejected['ic']} "
+          f"/ |ICIR|不足 {rejected['icir']} / 分位不足 {rejected['quantile']} "
+          f"/ L2不可交易 {rejected['l2']} "
+          f"/ 面板复核 {rejected['panel']} "
+          f"/ 冗余 {rejected['redundant']} / 异常 {rejected['error']}")
+
+    # ── 5. 落地桥 ──
+    yaml_path = list_path = ""
+    if admitted and not args.no_bridge:
+        entries_src = []
+        for fp, ic, icir in admitted:
+            m = ledger.seen(fp) or {}
+            entries_src.append({
+                "fingerprint": fp, "node": node_map[fp], "ic": ic, "icir": icir,
+                "win_rate": m.get("win_rate"), "coverage": m.get("coverage"),
+                "horizon": h_of_fp.get(fp, FAST_LABEL_HORIZON),
+                "ic_5d": dual_5d.get(fp, (None, None))[0],
+            })
+        entries = bridge.build_entries(
+            entries_src, family=None if args.family == "auto" else args.family,
+            engine=args.engine)
+        yaml_path = bridge.write_pending(entries, note=f"{time.strftime('%Y-%m-%d %H:%M')} 批次")
+        by_family: Dict[str, List[str]] = {}
+        for e in entries:
+            fam_e = str(e["category"]).rsplit("-", 1)[-1]
+            by_family.setdefault(fam_e, []).append(e["name"])
+        list_path = bridge.write_factor_list(by_family, extra={
+            "budget": args.budget, "engine": args.engine, "seed": args.seed,
+            "sample_cfg": sample_cfg,
+            "floor_ic": args.min_ic, "floor_icir": args.min_icir,
+            "comb_gate": None,  # 已弃用：分位改为家族内，逐族门槛见 family_quantile
+            "family_quantile": {fam: {"n": n, "kept": k,
+                                      "mode": fam_gate_mode.get(fam, "")}
+                                for fam, (n, k, _thr) in fam_gate_log.items()},
+            "keep_pct": args.keep_pct, "max_corr": args.max_corr,
+            "slow_label_families": list(SLOW_LABEL_FAMILIES),
+            "slow_label_horizon": SLOW_LABEL_HORIZON,
+        })
+        print(f"  YAML:  {yaml_path}")
+        print(f"  名单:  {list_path}")
+
+    # ── 6. 汇总 ──
+    # family 只在是真实五大家族时才用于校正基数；"auto" 会把样本清空导致 N_eff=1
+    _FAMILIES = ("value", "quality", "momentum_price", "sentiment", "risk")
+    corr = ledger.correction_level(family=args.family if args.family in _FAMILIES else None)
+    total = ledger.count()
+    elapsed = time.time() - t_start
+    print("\n" + "-" * 70)
+    print(f"  账本累计试次: {total:,}（本批新增 {len(fps):,}）")
+    print(f"  有效独立试次 N_eff: {corr['n_eff']:.1f}")
+    print(f"  Bonferroni 临界 |t|: {corr['t_crit']:.2f}（alpha={corr['alpha']}）"
+          f"  ← 下游 t 门槛不应低于此值")
+    print(f"  边际发现率(近{min(total, 1000)}条): {ledger.marginal_hit_rate(1000):.4%}")
+    # [P0] Bonferroni 临界换算成等效 ICIR 门槛：|t| = |ICIR| × √n_weeks
+    _nw_rows = ledger.conn.execute(
+        "SELECT n_weeks FROM trials WHERE n_weeks IS NOT NULL AND n_weeks > 0 "
+        "ORDER BY trial_id DESC LIMIT 200").fetchall()
+    _nw_med = int(np.median([r[0] for r in _nw_rows])) if _nw_rows else 0
+    t_equiv = (corr["t_crit"] / np.sqrt(_nw_med)) if _nw_med else None
+    if t_equiv:
+        print(f"  等效 ICIR 门槛: |ICIR| >= {t_equiv:.3f}（n_weeks={_nw_med}，与 Bonferroni 同强度）")
+        if args.min_icir < t_equiv:
+            print(f"  [提示] 快筛 --min-icir={args.min_icir} 低于该等效值，"
+                  f"实际主闸是分位配额（前 {args.keep_pct:.0%}）")
+    print(f"  样本外访问次数: {ledger.oos_access_count()}")
+    print(f"  总耗时: {elapsed:.1f}s（求值 {t_eval:.1f}s）")
+
+    # [P1-3a] L2 分布落盘：极端兜底的阈值要能随样本积累复核，
+    # 只留当批 p10/p50/p90，避免以后靠翻历史 CSV 反推适用性。
+    _l2_dist = {}
+    for _k in ("turnover", "ls_net_oos"):
+        _v = [r[_k] for r in rows if not r["error"] and r.get(_k) is not None]
+        if _v:
+            _a = np.asarray(_v, dtype="float64")
+            _l2_dist[_k] = {"p10": round(float(np.percentile(_a, 10)), 4),
+                            "p50": round(float(np.percentile(_a, 50)), 4),
+                            "p90": round(float(np.percentile(_a, 90)), 4),
+                            "min": round(float(_a.min()), 4),
+                            "max": round(float(_a.max()), 4),
+                            "n": int(_a.size)}
+    if _l2_dist:
+        _t = _l2_dist.get("turnover", {})
+        _n = _l2_dist.get("ls_net_oos", {})
+        print(f"  L2 分布: turnover {_t.get('p10')}/{_t.get('p50')}/{_t.get('p90')}"
+              f"（p10/p50/p90，兜底线 {args.l2_turnover_max}）| "
+              f"ls_net_oos {_n.get('p10')}/{_n.get('p50')}/{_n.get('p90')}"
+              f"（兜底线 {args.l2_net_oos_min}），L2 拦截 {rejected['l2']} 条")
+
+    # [2026-12-16] 判定口径落盘：quality/value 的 |IC| 门吃的是行业+市值正交 IC，
+    # 记录"换尺子换掉了多少条"——_n_neut 是生效条数，_n_boost 是裸 IC 虚高的条数
+    # （正交后掉了 30% 以上），用于以后复核这套口径的实际拦截力。
+    _neut_fams_list = sorted(_neut_fams)
+    _neut_stat = {}
+    if _neut_fams:
+        _grp = [r for r in rows if r.get("neut_used") == "indmv"
+                and r.get("ic") is not None and np.isfinite(r["ic"])
+                and abs(r["ic"]) > 1e-9 and r.get("indmv_ic") is not None]
+        _keeps = [abs(r["indmv_ic"]) / abs(r["ic"]) for r in _grp]
+        _neut_stat = {
+            "families": _neut_fams_list,
+            "n_replaced": int(_n_neut),
+            "n_missing": int(_n_miss),
+            "n_inflated_30pct": int(sum(1 for k in _keeps if k < 0.7)),
+            "keep_median": round(float(np.median(_keeps)), 4) if _keeps else None,
+        }
+        if _keeps:
+            print(f"  [正交口径] {_neut_fams_list}: 生效 {_n_neut} 条，"
+                  f"IC 保留率中位 {np.median(_keeps):.3f}，"
+                  f"裸 IC 虚高≥30% 的 {_neut_stat['n_inflated_30pct']} 条"
+                  f"（缺失 {_n_miss} 条）")
+
+    # [D2] 过拟合防线：DSR 回答"在试了 N 条的前提下这个 SR 还有多少概率是真信号"，
+    # PBO 回答"筛选流程本身多容易被噪声骗"。两者都是概率化结论，
+    # 比 Bonferroni 的单点 t 门槛信息量大得多（后者只抬门槛、不给概率）。
+    _overfit = {}
+    try:
+        from qlworks.mining.overfit import deflated_sharpe, pbo as _pbo_fn
+        _n_eff = float(ledger.effective_n() or 0.0)
+        # 周频 Sharpe：icir 是年化值（×√52），先还原
+        # [2026-12-16] sr_std 改用账本近 2000 条的历史分布 + 99% 截尾，不再只看本批。
+        # 原因：本批仅 40 条时，单条覆盖极低的畸形因子（ICIR=-9.28，覆盖率 0.06）
+        # 就能把 sr_std 从 0.026 顶到 0.206（8 倍），使同批内所有 DSR 一起塌成 0，
+        # 完全失去区分度。sr_std 是"试验 SR 的先验离散度"，样本越多越稳。
+        _hist = ledger.conn.execute(
+            "SELECT icir FROM trials WHERE icir IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 2000").fetchall()
+        _ir_arr = np.asarray([abs(float(x[0])) for x in _hist
+                              if x[0] is not None and np.isfinite(float(x[0]))],
+                             dtype=float)
+        _ir_arr = _ir_arr[_ir_arr > 0]
+        if _ir_arr.size >= 100:
+            _ir_arr = _ir_arr[_ir_arr <= np.percentile(_ir_arr, 99)]
+        _sr_std = float(np.std(_ir_arr / np.sqrt(52))) if _ir_arr.size > 1 else 0.0
+        _nw = int(_nw_med or 0)
+        _sr_note = (f"sr_std 取账本近 {_ir_arr.size} 条 |ICIR| 的 99% 截尾分布；"
+                    f"纯噪声理论下界 1/sqrt(n_obs)={1/np.sqrt(max(_nw,2)):.4f} 为参考上限")
+        _dsr_rows = []
+        for fp, ic, icir in admitted:
+            if icir is None or not np.isfinite(icir):
+                continue
+            _sr = abs(float(icir)) / np.sqrt(52)
+            _dv = deflated_sharpe(_sr, n_trials=max(int(round(_n_eff)), 1),
+                                  sr_std=_sr_std, n_obs=max(_nw, 2))
+            _dsr_rows.append({"fp": fp, "sr_weekly": round(_sr, 4),
+                              "dsr": round(float(_dv), 4)})
+        _overfit["dsr"] = {"n_eff": round(_n_eff, 1), "sr_std": round(_sr_std, 4),
+                           "n_obs": _nw, "sr_std_note": _sr_note, "items": _dsr_rows}
+        # PBO：用库内最近若干条有足够周数的因子组成 (T×N) IC 矩阵
+        # 注意 ic_weekly 是 float32 BLOB（见 ledger.py:177），不是 JSON 字符串
+        _wk = ledger.conn.execute(
+            "SELECT family, ic_weekly FROM trials "
+            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
+            "ORDER BY rowid DESC LIMIT 400").fetchall()
+        # 只在「本批出现过的家族」内算 PBO：跨家族混算会把 IC 量级差异误判成"能力差异"，
+        # 导致最优因子在样本外永远最优、PBO 恒为 0（实测 60 条混合序列得 0.0）。
+        _fams_now = {f for f in fam_of_fp.values() if f}
+        _series = []
+        for _r in _wk:
+            if _fams_now and _r["family"] not in _fams_now:
+                continue
+            _raw = _r["ic_weekly"]
+            try:
+                if isinstance(_raw, (bytes, bytearray, memoryview)):
+                    _arr = np.frombuffer(bytes(_raw), dtype=np.float32).astype(float)
+                elif isinstance(_raw, str):
+                    _arr = np.asarray(json.loads(_raw), dtype=float)
+                else:
+                    continue
+            except Exception:
+                continue
+            if _arr.size >= 52:
+                _series.append(_arr)
+            if len(_series) >= 60:
+                break
+        if len(_series) >= 3:
+            _m = min(len(s) for s in _series)
+            # pbo() 期望 (T 周, N 因子)，而 _series 是「每行一个因子」→ 必须转置
+            _mat = np.array([s[-_m:] for s in _series], dtype=float).T
+            _overfit["pbo"] = _pbo_fn(_mat)
+            # 诚实说明：当前库内样本混杂了大量 fast_reject（IC≈0），
+            # 能力差异远大于选择噪声，PBO 会系统性偏低（实测各家族均为 0）。
+            # 它要等到"候选池里都是过了 IC 门的同质因子"时才有判别力。
+            _overfit["pbo"]["note"] = ("同家族内计算；样本含大量弱因子，"
+                                       "PBO 偏低反映能力差异而非选择稳健，"
+                                       "待候选池同质化后再作门控依据")
+        else:
+            _overfit["pbo"] = {"pbo": None, "note": f"可用序列仅 {len(_series)} 条（需 ≥3）"}
+        _p = _overfit.get("pbo") or {}
+        _ds = _dsr_rows
+        print(f"  [过拟合防线] N_eff={_n_eff:.1f} sr_std={_sr_std:.4f} | "
+              f"DSR: " + (", ".join(f"{d['fp'][:10]}={d['dsr']:.3f}" for d in _ds)
+                          if _ds else "本批无放行候选")
+              + f" | PBO={_p.get('pbo') if _p.get('pbo') is not None else 'NA'}"
+                f"（{_p.get('n_factors', 0)} 因子 × {_p.get('n_obs', 0)} 周）")
+    except Exception as _exc:
+        print(f"  [过拟合防线] 跳过（{_exc}），不影响本批结果")
+
+    summary_path = ROOT / "factor_data" / "mining" / f"mine_summary_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps({
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "budget": args.budget, "engine": args.engine, "family": args.family,
+        "seed": args.seed, "sample_cfg": sample_cfg,
+        "n_candidates": len(fps), "n_passing": len(passing), "n_admitted": len(admitted),
+        "rejected": rejected, "correction": corr,
+        "revive_deferred": {"requested": int(args.revive_deferred),
+                            "score_after_gate_loop": revive_probe},
+        "t_crit_equiv_icir": round(t_equiv, 4) if t_equiv else None,
+        "n_weeks_median": _nw_med,
+        "gates": {"floor_ic": args.min_ic, "floor_icir": args.min_icir,
+                  "keep_pct": args.keep_pct,
+                  "neutral_ic": _neut_stat,
+                  "quantile_mode": "per_family",
+                  "family_quantile": {fam: {"n": n, "kept": k,
+                                            "mode": fam_gate_mode.get(fam, ""),
+                                            "score_gate": (round(thr, 4)
+                                                           if np.isfinite(thr) else None)}
+                                      for fam, (n, k, thr) in fam_gate_log.items()},
+                  "slow_label_families": list(SLOW_LABEL_FAMILIES),
+                  "slow_label_horizon": SLOW_LABEL_HORIZON,
+                  "label_horizon_counts": {str(h): c for h, c in sorted(h_stat.items())},
+                  "max_corr": args.max_corr, "min_coverage": args.min_coverage,
+                  "max_size_r2": args.max_size_r2,
+                  "max_price_r2": args.max_price_r2,
+                  "min_resid_keep": args.min_resid_keep,
+                  "l2_guard": {"turnover_max": args.l2_turnover_max,
+                               "net_oos_min": args.l2_net_oos_min,
+                               "note": "极端兜底非筛选门：实测 turnover 与深评秩相关 +0.650、"
+                                       "ls_net_oos 全为正，绝对值门不可用"},
+                  "l2_dist": _l2_dist,
+                  "panel_verify": {"seeds": _vseeds, "ic_keep": args.verify_ic_keep,
+                                   "split": args.verify_split,
+                                   "n_checked": len(panel_log),
+                                   "detail": {fp: v for fp, v in panel_log.items()}},
+                  "n_instruments": args.n_instruments},
+        "workers": n_workers, "eval_seconds": round(t_eval, 1),
+        "overfit": _overfit,
+        "ms_per_factor": round(t_eval / n_ok * 1000, 1) if n_ok else None,
+        "ledger_total": total,
+        "marginal_hit_rate_1000": ledger.marginal_hit_rate(1000),
+        "elapsed_seconds": round(elapsed, 1),
+        "yaml": yaml_path, "factor_list": list_path,
+        "admitted": [{"fp": fp, "ic": ic, "icir": icir,
+                      "family": fam_of_fp.get(fp), "horizon": h_of_fp.get(fp),
+                      "ic_5d": dual_5d.get(fp, (None, None))[0],
+                      "icir_5d": dual_5d.get(fp, (None, None))[1],
+                      "expr": G.to_qlib(node_map[fp])}
+                     for fp, ic, icir in admitted],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"  批次汇总: {summary_path}")
+    ledger.close()
+
+
+if __name__ == "__main__":
+    main()

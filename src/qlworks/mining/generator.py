@@ -1,0 +1,282 @@
+"""generator.py — 候选表达式生成器。
+
+[定位]
+    P0 用"模板枚举 + 随机采样"产生候选，不引入 gplearn/deap 等第三方依赖。
+    G1（模板枚举）负责覆盖语法空间；G3（遗传搜索）在 P2 以本模块为基础扩展。
+
+[能力]
+    enumerate_universe(max_exprs)   按深度递增枚举，规范化去重，确定性顺序
+    sample(n, seed)                 随机语法树采样（结构受 grammar 约束）
+
+[约束]
+    - 只生成 grammar 能校验通过的表达式（深度≤4、节点≤12、窗口取自允许集合）。
+    - 生成阶段即做规范化去重，避免同一表达式换皮进入账本。
+    - 显式排除 x-x / x/x 这类退化结构（对截面 IC 恒为常数或 NaN，白耗算力）。
+
+[注意]
+    枚举空间是有限资源。字段数 8、窗口 6 时总量在 10^4~10^5 量级，
+    每天 1 万条会在 1~2 周内见底；要维持产出只能扩字段，不是加算力。
+"""
+
+from __future__ import annotations
+
+import random
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set
+
+import numpy as np
+
+from qlworks.mining import grammar as G
+
+# 生成时优先使用的时序算子（Ref 偏移与窗口共用同一允许集合）
+# 注意：这里必须与 grammar 的算子白名单同步。2026-12-14 发现 Rank 已进 grammar
+# 的 TS_WINDOW_OPS，但生成器漏了它，导致 600 条批次里 Rank 出现 0 次。
+_TS_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Rank", "Corr", "Slope",
+           "EMA", "IdxMax", "IdxMin")
+_ARITH = ("+", "-", "*", "/")
+
+
+class Generator:
+    """候选生成器。
+
+    入参:
+        fields: 可参与算术的字段（默认从注册表取 available 且非类别字段）
+        windows: 允许窗口（默认 grammar.DEFAULT_WINDOWS）
+        max_depth / max_nodes: 结构上限，与 grammar 校验保持一致
+        require_ops: 表达式必须至少包含其中之一的算子（默认 None 不约束）。
+            定向挖掘用：risk 族要求含 Std/Corr，否则纯价格形态会被 infer_family
+            判回 momentum_price 在定向过滤里丢弃（实测约一半预算）。
+    """
+
+    def __init__(self, fields: Optional[Sequence[str]] = None,
+                 windows: Sequence[int] = G.DEFAULT_WINDOWS,
+                 max_depth: int = G.MAX_DEPTH, max_nodes: int = G.MAX_NODES,
+                 require_ops: Optional[Sequence[str]] = None):
+        self.fields = list(fields) if fields else G.numeric_fields()
+        self.windows = list(windows)
+        self.max_depth = max_depth
+        self.max_nodes = max_nodes
+        self.require_ops = tuple(require_ops) if require_ops else ()
+        if not self.fields:
+            raise ValueError("没有可用字段：请检查 field_registry.yaml 的 available 标记")
+
+        # 防漂移自检：生成器使用的算子必须都已在 grammar 白名单里注册，
+        # 否则会出现"语法层支持但生成器永不采样"的静默失效（Rank 就曾如此）。
+        known = (set(G.TS_WINDOW_OPS) | set(G.TS_PAIR_OPS) | set(G.TS_SLOPE_OPS)
+                 | set(G.IDX_OPS))
+        missing = [o for o in _TS_OPS if o not in known]
+        if missing:
+            raise ValueError(f"生成器算子未在 grammar 白名单注册: {missing}")
+
+    # ── 单次随机构造 ──
+
+    def _leaf(self, rng: random.Random) -> G.Node:
+        return G.field_node(rng.choice(self.fields))
+
+    def _make(self, rng: random.Random, depth: int) -> G.Node:
+        """递归构造一棵随机子树（深度从 1 起）。"""
+        if depth >= self.max_depth or rng.random() < 0.28:
+            return self._leaf(rng)
+
+        kind = rng.choices(
+            ["ts1", "ts2", "arith", "cmp", "unary"],
+            weights=[34, 10, 30, 12, 14], k=1,
+        )[0]
+
+        if kind == "ts1":
+            op = rng.choice([o for o in _TS_OPS if o not in ("Corr", "Slope")])
+            return G.op_node(op, self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
+        if kind == "ts2":
+            if rng.random() < 0.7:
+                return G.op_node("Corr", self._make(rng, depth + 1), self._make(rng, depth + 1),
+                                 G.const_node(rng.choice(self.windows)))
+            return G.op_node("Slope", self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
+        if kind == "arith":
+            left = self._make(rng, depth + 1)
+            right = self._make(rng, depth + 1)
+            op = rng.choice(_ARITH)
+            if op in ("-", "/") and G.to_qlib(left) == G.to_qlib(right):
+                right = self._leaf(rng)
+            return G.op_node(op, left, right)
+        if kind == "cmp":
+            # 布尔比较用 qlib 的 Gt/Lt/Ge/Le（Greater/Less 在 qlib 里是取大/取小）
+            left = self._make(rng, depth + 1)
+            right = self._make(rng, depth + 1)
+            if G.to_qlib(left) == G.to_qlib(right):
+                right = self._leaf(rng)
+            return G.op_node(rng.choice(["Gt", "Lt", "Ge", "Le"]), left, right)
+        return G.op_node(rng.choice(["Abs", "Log", "Sign"]), self._make(rng, depth + 1))
+
+    def one(self, rng: random.Random) -> Optional[G.Node]:
+        """构造一条通过校验的表达式；连续失败返回 None。"""
+        for _ in range(8):
+            node = self._make(rng, 1)
+            if G.validate(node):
+                continue
+            if self.require_ops and not self._has_any_op(node, self.require_ops):
+                continue
+            return node
+        return None
+
+    @staticmethod
+    def _has_any_op(node: G.Node, ops: Sequence[str]) -> bool:
+        """子树中是否出现指定算子之一（供定向挖掘的形态约束使用）。"""
+        if node.op and str(node.op) in ops:
+            return True
+        return any(Generator._has_any_op(c, ops) for c in node.args)
+
+    # ── 随机采样（挖掘主路径）──
+
+    def sample(self, n: int, seed: int = 0, existing: Optional[Set[str]] = None,
+               max_attempts: Optional[int] = None) -> List[G.Node]:
+        """随机采样 n 条互不重复的表达式。
+
+        入参:
+            n: 目标条数
+            seed: 随机种子（同 seed 可复现）
+            existing: 已存在的指纹集合（来自账本），命中即跳过
+            max_attempts: 尝试上限，默认 n*20；触顶后返回实际条数
+        出参:
+            Node 列表（已规范化去重、已通过 grammar 校验）
+        """
+        rng = random.Random(seed)
+        seen: Set[str] = set(existing or ())
+        out: List[G.Node] = []
+        attempts = 0
+        cap = max_attempts or max(n * 20, 100)
+        while len(out) < n and attempts < cap:
+            attempts += 1
+            node = self.one(rng)
+            if node is None:
+                continue
+            fp = G.fingerprint(node)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            out.append(node)
+        return out
+
+    # ── 模板枚举（空间测量 / 全覆盖批次）──
+
+    def _level1(self) -> List[G.Node]:
+        """一阶：单字段的时序变换与逐元素变换。"""
+        out: List[G.Node] = [G.field_node(f) for f in self.fields]
+        for f in self.fields:
+            base = G.field_node(f)
+            for op in _TS_OPS:
+                if op in ("Corr", "Slope"):
+                    continue
+                for w in self.windows:
+                    out.append(G.op_node(op, base, G.const_node(w)))
+            for op in ("Abs", "Log", "Sign"):
+                out.append(G.op_node(op, base))
+        return out
+
+    def estimate_universe_size(self) -> Dict[str, int]:
+        """解析法估算 level<=2 的唯一表达式数量（不构造节点，常数内存）。
+
+        口径与 enumerate_universe 的构造规则一致：
+            + 和 * 允许同序列（x+x、x*x 合法），- 和 / 仅不同序列；
+            比较（Sum(Gt/Lt, w≥60) 形式）与 Corr 仅不同序列；
+            Slope 只依赖单操作数（去重后为 lv1×窗口）。
+
+        出参:
+            {level1, arith, cmp, corr, slope, total}
+        """
+        lv1 = len(self._level1())
+        pairs = lv1 * (lv1 + 1) // 2
+        neq = pairs - lv1
+        arith = pairs * 2 + neq * 2
+        n_long_w = sum(1 for w in self.windows if w >= G._COMPARE_ACCUM_MIN_WINDOW)
+        cmp_n = neq * 2 * n_long_w
+        corr = neq * len(self.windows)
+        slope = lv1 * len(self.windows)
+        total = lv1 + arith + cmp_n + corr + slope
+        return {"level1": lv1, "arith": arith, "cmp": cmp_n, "corr": corr,
+                "slope": slope, "total": total}
+
+    def enumerate_universe(self, max_exprs: int = 200000,
+                           with_level3: bool = False) -> List[G.Node]:
+        """按深度递增枚举语法空间，规范化去重，确定性顺序。
+
+        入参:
+            max_exprs: 唯一表达式上限（触顶即停，用于空间测量与预算控制）
+            with_level3: 是否枚举三阶（字段两两组合后再套算子），成本高但覆盖更广
+        出参:
+            Node 列表
+        """
+        seen: Set[str] = set()
+        out: List[G.Node] = []
+
+        # 家族配额：避免 Corr（组合数最多）把预算吃光，导致枚举结果全是同一类结构
+        fams = ("arith", "cmp", "corr", "slope")
+        cap = max(1, max_exprs // len(fams))
+        counts = {f: 0 for f in fams}
+
+        def push(node: G.Node, fam: Optional[str] = None, check: bool = True) -> bool:
+            # 配额检查必须先于指纹与校验：该家族已满后仍对剩余全部候选对做
+            # 指纹/校验是 O(全空间) 的纯浪费（实测 1.5M 候选对时卡数分钟）
+            if fam is not None and counts[fam] >= cap:
+                return True  # 该家族配额已满：跳过但仍继续扫其他家族
+            fp = G.fingerprint(node)
+            if fp in seen:
+                return True
+            if check and G.validate(node):
+                return True
+            if fam is not None:
+                counts[fam] += 1
+            seen.add(fp)
+            out.append(node)
+            return len(out) < max_exprs
+
+        lv1 = self._level1()
+        lv1_str = [G.to_qlib(n) for n in lv1]
+        for node in lv1:
+            if not push(node):
+                return out
+
+        # 二阶：两条一阶序列的二元运算 + 时序相关/斜率
+        # [2026-12-17] 原先靠"一阶合法 ⇒ 二阶必然合规"跳过校验（check=False），
+        #   但 grammar 的 Corr 季频直取 / Log 定义域 / 比较算子离散度等规则加入后
+        #   这个前提已失效：实测 6000 条枚举里 2813 条（47%）过不了 validate
+        #   （如 ($amount+$basic_eps_yoy) 量纲不一致、Gt($amount,$basic_eps_yoy)
+        #   档位不足、Corr($amount,$basic_eps_yoy,5) 季频直取）。恢复校验，
+        #   非法的直接不进候选，避免烧预算与污染账本。
+        for i, a in enumerate(lv1):
+            sa = lv1_str[i]
+            for j in range(i, len(lv1)):
+                b = lv1[j]
+                sb = lv1_str[j]
+                same = (sa == sb)
+                for op in _ARITH:
+                    if same and op in ("-", "/"):
+                        continue
+                    if not push(G.op_node(op, a, b), fam="arith", check=True):
+                        return out
+                if same:
+                    continue  # 同序列比较恒为常数、自相关恒为 1，全属无效候选
+                # 比较算子 Gt/Lt 只输出 0/1 两档，grammar 要求套 ≥60 日累加才合规
+                # （_check_compare_discreteness）；直接产出 Gt(a,b) 会被 100% 判非法。
+                # 因此 cmp 族的产物直接是"长窗累加后的宽度"：Sum(Gt(a,b), w)，w≥60。
+                for op in ("Gt", "Lt"):
+                    for w in self.windows:
+                        if w < G._COMPARE_ACCUM_MIN_WINDOW:
+                            continue
+                        node_cmp = G.op_node("Sum", G.op_node(op, a, b), G.const_node(w))
+                        if not push(node_cmp, fam="cmp", check=True):
+                            return out
+                for w in self.windows:
+                    if not push(G.op_node("Corr", a, b, G.const_node(w)), fam="corr", check=True):
+                        return out
+            for w in self.windows:
+                if not push(G.op_node("Slope", a, G.const_node(w)), fam="slope", check=True):
+                    return out
+
+        if with_level3:
+            # 三阶：在二阶结果上再套一层单算子（成本约二阶的 10 倍）
+            base = list(out)
+            for node in base:
+                for op in ("Mean", "Std", "Ref"):
+                    for w in self.windows:
+                        if not push(G.op_node(op, node, G.const_node(w))):
+                            return out
+        return out

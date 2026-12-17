@@ -1,0 +1,78 @@
+strategy_name: mining_admitted
+factors:
+- name: M_D9D1045C
+  version: 0.1-auto
+  category: 自动挖掘-risk
+  sub_category: mining_mining_random
+  expression:
+    qlib: Corr((Slope($amount, 5) + ($high * $volume)), $total_mv, 10)
+  logic:
+    return_source: amount
+    theory: 自动挖掘候选（mining_random 生成，待人工补经济含义）
+    expected_direction: negative
+  parameters:
+    lookback: 10
+    freq: daily
+  data_source: qlib
+  meaning: 自动生成表达式：Corr((Slope($amount, 5) + ($high * $volume)), $total_mv, 10)
+  ref: auto-mining
+  mining_meta:
+    fingerprint: d9d1045c1b83f266
+    engine: mining_random
+    family_inferred: risk
+    depth: 4
+    nodes: 10
+    fast_ic: -0.03804
+    fast_icir: -5.7018
+    fast_win_rate: 0.5
+    fast_coverage: 1.0
+    deep_evidence:
+      tier: satellite
+      direction: negative
+      ic_mean: -0.038036
+      icir_nw: -5.7018
+      admitted_at: '2026-12-15T23:51:17'
+      recovered_from: candidate_pool.json
+      bonferroni_t_crit: 3.27
+    label_horizon: 5
+    fast_ic_5d: null
+  status: admitted
+- name: M_52ECEE13
+  version: 0.1-auto
+  category: 自动挖掘-risk
+  sub_category: mining_mining_random
+  expression:
+    qlib: Log(Std($high, 5))
+  logic:
+    return_source: high
+    theory: 自动挖掘候选（mining_random 生成，待人工补经济含义）
+    expected_direction: positive
+  parameters:
+    lookback: 5
+    freq: daily
+  data_source: qlib
+  meaning: 自动生成表达式：Log(Std($high, 5))
+  ref: auto-mining
+  mining_meta:
+    fingerprint: 52ecee132d7a0937
+    engine: mining_random
+    family_inferred: risk
+    depth: 3
+    nodes: 4
+    fast_ic: null
+    fast_icir: null
+    fast_win_rate: 0.5
+    fast_coverage: 1.0
+    deep_evidence:
+      tier: satellite
+      direction: null
+      ic_mean: null
+      icir_nw: null
+      admitted_at: null
+      recovered_from: candidate_pool.json
+      align_note: '2026-12-17 状态对齐：候选池为 watchlist（边际贡献检验未过，admitted=false），
+        且 risk 家族按 P0-2 不进 alpha 池，故存档 status 由 admitted 改为 retired，保留定义备查'
+  status: retired
+strategy_name_cn: 自动挖掘已入池因子存档
+description: 已通过深评的挖掘因子权威定义源，只增不删；退役用 status 标记。
+note: 由 src/qlworks/mining/bridge.upsert_admitted 维护，请勿手工整批覆盖。

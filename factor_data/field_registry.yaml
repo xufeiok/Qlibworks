@@ -1,0 +1,270 @@
+version: 1
+fields:
+- name: $open
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: price
+  desc: 复权开盘价
+- name: $high
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: price
+  desc: 复权最高价
+- name: $low
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: price
+  desc: 复权最低价
+- name: $close
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: price
+  desc: 复权收盘价
+- name: $volume
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 股
+  dim: volume
+  desc: 成交量
+- name: $amount
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: money
+  desc: 成交额
+- name: $circ_mv
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: size
+  desc: 流通市值
+- name: $total_mv
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: size
+  desc: 总市值
+- name: $sw_l1
+  source: qlib
+  freq: d
+  is_categorical: true
+  available: true
+  unit: 编码
+  desc: 申万一级行业编码（可进中性化，不得进算术）
+- name: $sw_l2
+  source: qlib
+  freq: d
+  is_categorical: true
+  available: true
+  unit: 编码
+  desc: 申万二级行业编码
+- name: $sw_l3
+  source: qlib
+  freq: d
+  is_categorical: true
+  available: true
+  unit: 编码
+  desc: 申万三级行业编码
+- name: $roe
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 净资产收益率（公告日对齐）
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $roa
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 总资产收益率
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $grossprofit_margin
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 毛利率
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $netprofit_margin
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 净利率
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $debt_to_assets
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 资产负债率
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $current_ratio
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 倍
+  dim: ratio
+  desc: 流动比率
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $eps
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 元
+  dim: per_share
+  desc: 每股收益
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $ocfps
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 元
+  dim: per_share
+  desc: 每股经营现金流
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $netprofit_yoy
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 归母净利润同比
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $dt_netprofit_yoy
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 扣非净利润同比
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $basic_eps_yoy
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 基本每股收益同比
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $tr_yoy
+  source: qlib
+  freq: q
+  is_categorical: false
+  available: true
+  pit_lag: 0
+  unit: 百分比
+  dim: ratio
+  desc: 营业收入同比
+  note: 2026-12-14 按 ann_date PIT 物化为 qlib bin
+- name: $pe_ttm
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 倍
+  dim: valuation
+  desc: 市盈率 TTM（<=0 已置空，亏损公司无 PE）
+  note: 2026-12-16 由 daily_indicators 物化，供 value 家族使用
+- name: $pb
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 倍
+  dim: valuation
+  desc: 市净率（<=0 已置空）
+  note: 2026-12-16 由 daily_indicators 物化
+- name: $ps_ttm
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 倍
+  dim: valuation
+  desc: 市销率 TTM（<=0 已置空）
+  note: 2026-12-16 由 daily_indicators 物化
+- name: $dv_ttm
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 百分比
+  dim: valuation
+  desc: 股息率 TTM
+  note: 2026-12-16 由 daily_indicators 物化
+- name: $turnover_rate
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 百分比
+  dim: liquidity
+  desc: 换手率
+  note: 2026-12-16 由 daily_indicators 物化
+- name: $rzye
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: flow
+  desc: 融资余额（建议下游用 Rank/PctChange 消费，量级差异大）
+  note: 2026-12-16 由 daily_indicators 物化
+- name: $money_flow
+  source: clickhouse
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 万元
+  dim: flow
+  desc: 主力资金净流入额
+  note: 2026-12-16 由 money_flow.net_mf_amount 物化

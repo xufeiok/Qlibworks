@@ -1,0 +1,1163 @@
+"""lite_eval.py — 抽样快筛（Lite Evaluation）。
+
+[定位]
+    全量面板约 3489 只 × 3000+ 交易日，1 万条候选全量跑不现实。
+    本模块用"分层抽样面板 + 常驻内存 + 周频 IC"把候选从万级压到百级，
+    只让通过者进入 warehouse 全量计算与 A/B/C 三段评估。
+
+[能力]
+    prepare()               构建或加载抽样面板与标签（带 parquet 缓存）
+    evaluate_node(node)     单表达式求值，返回 (instrument, datetime) Series
+    evaluate_batch(nodes)   批量求值并计算周频指标，返回 (metrics, weekly_ic)
+
+[口径说明 — 必须与 A 段一致的部分]
+    1) 标签：pipeline_config.LABEL_EXPR → 可交易性过滤 → DK_L（行业+市值中性化
+       + 截面分位化），直接复用 label_pipeline，不自行重算。
+    2) IC：逐日截面 Spearman → 每 5 个交易日一期取均值 → 周频 IC。
+       与 scripts/training/factor_screen.py:450 起的口径逐位一致。
+    3) ICIR：周频 IC 均值 / Newey-West 修正后的样本标准差
+       （5 日重叠标签会让原生 std 虚高 √5，必须用 NW）。
+
+[口径说明 — 因子侧正交（2026-12-16 起）]
+    早期快筛完全不做因子侧中性化，代价是快筛 IC 系统性含行业/市值暴露。
+    实测 34 条已入库因子：quality 族做"行业内去均值 + 剔除 log(市值)"后
+    IC 保留率中位数仅 0.448（9 条里 7 条低于 0.5），而 momentum_price 族
+    反而升到 0.973——污染是家族特异的，不能一刀切。
+    因此 _exposure_metrics_wide 现在同时输出两套口径：
+        resid_*  只剔除 log(收盘价)，专抓"低价股伪装"（P0-4 起就有）
+        indmv_*  先按 $sw_l1 行业内去均值、再剔除 log(流通市值)
+    后者供 quality/value 家族的 IC 判定使用，前者作结构门。
+    注意 $sw_l1 是类别编码，只进"中性化"不进"算术"——generator 仍拿不到它。
+
+[口径说明 — 刻意简化的部分]
+    不做因子侧 Ridge 全量中性化。抽样面板 800 只 × 3000 日约 3159 个截面，
+    5000 条候选就是 1580 万次拟合，工程上不可行。行业内去均值 + 市值偏相关
+    是它的向量化近似（纯矩阵运算，无拟合），只用于 quality/value 的判定口径，
+    其余家族仍用裸 IC 排序——量价族正交后 IC 反而变强，用裸 IC 不产生污染。
+    另外，Spearman IC 对任何单调变换不变，去极值/标准化对 IC 无影响，
+    故快筛直接跳过预处理，省下的时间用于扩大候选规模。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from qlworks.mining import grammar as G
+
+# 抽样与窗口默认值（冻结口径：定了之后不许改，否则历史 IC 不可比）
+DEFAULT_N = 500
+DEFAULT_START = "2010-01-01"
+DEFAULT_END = "2022-12-31"
+DEFAULT_SEED = 7
+
+# 辅助轴字段：必须进面板供中性化使用，但绝不能进 G.numeric_fields()
+# （那是生成器的算术原子池，行业编码参与加减乘除会产出无意义表达式）。
+AXIS_FIELDS = ("$sw_l1",)
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _init_qlib() -> None:
+    """初始化 qlib（幂等）。Windows 下强制线程后端 + 0 worker，避免进程池卡死。"""
+    import qlib
+    from qlib.config import REG_CN, C as _QC
+    from qlworks.config import QLIB_DATA_DIR
+
+    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN,
+              joblib_backend="threading", maxtasksperchild=1)
+    _QC.dataloader_workers = 0
+    _QC.joblib_backend = "threading"
+    _QC.maxtasksperchild = 1
+
+
+# ── 对照池周频 IC 子进程工作区（Windows spawn 要求模块级可 pickle）──
+
+_REF_JOB: Dict[str, object] = {}
+
+
+def _ref_worker_init(wh_dir: str, inst_list, t0: str, t1: str,
+                     idx, cols, y_vals, week_idx, wk_index) -> None:
+    """子进程初始化：一次性接收只读的标签宽表与面板配置（避免每条因子重复传参）。"""
+    _REF_JOB.clear()
+    _REF_JOB.update(
+        wh=Path(wh_dir), inst_set=set(inst_list),
+        t0=pd.Timestamp(t0), t1=pd.Timestamp(t1),
+        idx=idx, cols=cols,
+        y=pd.DataFrame(y_vals, index=idx, columns=cols),
+        week_idx=week_idx, wk_index=wk_index,
+    )
+
+
+def _ref_worker_one(name: str):
+    """单对照因子的周频 IC 序列（口径与旧 metrics_from_frame 的 weekly 列逐位一致）。
+
+    返回 (name, np.ndarray | None)；None 表示文件缺失/无有效样本/异常。
+    """
+    st = _REF_JOB
+    p = st["wh"] / name / "data.parquet"
+    if not p.exists():
+        return name, None
+    try:
+        s = pd.read_parquet(p, columns=["value"])["value"]
+        s.index = s.index.set_levels(
+            [lv.str.lower() if lv.name == "instrument" else lv for lv in s.index.levels])
+        mask = (s.index.get_level_values("instrument").isin(st["inst_set"])
+                & (s.index.get_level_values("datetime") >= st["t0"])
+                & (s.index.get_level_values("datetime") <= st["t1"]))
+        s = s[mask]
+        if s.empty:
+            return name, None
+        y_df = st["y"]
+        idx, cols = st["idx"], st["cols"]
+        w = s.unstack("instrument").reindex(index=idx, columns=cols)
+        mask2 = w.notna() & y_df.notna()
+        xr = w.where(mask2).rank(axis=1).to_numpy(dtype="float64")
+        yr = y_df.where(mask2).rank(axis=1).to_numpy(dtype="float64")
+        ic = LiteEval._rowwise_corr(xr, yr)  # 逐日 Spearman IC
+        wk = pd.Series(ic, index=idx).groupby(st["week_idx"]).mean()
+        wk.index = st["wk_index"]
+        return name, wk.to_numpy(dtype="float64")
+    except Exception:
+        return name, None
+
+
+class LiteEval:
+    """抽样快筛器。
+
+    入参:
+        n_instruments: 抽样股票数（默认 500，按流通市值三档分层）
+        start / end:   面板区间（默认 2010-01-01 ~ 2022-12-31，严格早于准入截止日）
+        cache_dir:     parquet 缓存目录（默认 factor_data/mining/cache）
+        seed:          抽样与缓存命名用的随机种子
+    """
+
+    def __init__(self, n_instruments: int = DEFAULT_N, start: str = DEFAULT_START,
+                 end: str = DEFAULT_END, cache_dir: Optional[str] = None,
+                 seed: int = DEFAULT_SEED):
+        self.n = int(n_instruments)
+        self.start = start
+        self.end = end
+        self.seed = int(seed)
+        self.cache_dir = Path(cache_dir) if cache_dir else (_project_root() / "factor_data" / "mining" / "cache")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.panel: Dict[str, pd.DataFrame] = {}
+        self.label: Optional[pd.Series] = None
+        self.instruments: List[str] = []
+        self._prepared = False
+        self._dates: Optional[pd.DatetimeIndex] = None
+        # 按标签周期分桶的对照池周频 IC（5 日与 20 日标签不可混用）；
+        # 键 = (horizon, 排序后的因子名单元组)，避免不同名单互相误命中
+        self._ref_weekly_memo: Dict[tuple, pd.DataFrame] = {}
+
+    # ── 缓存文件 ──
+
+    def _fields_sig(self) -> str:
+        """字段集合签名：面板缓存的键必须包含它，否则新增字段后会命中旧面板
+        （缺列 → 求值全 NaN），这是 2026-12-14 补财务字段时发现的真实隐患。
+        辅助轴（AXIS_FIELDS）也参与签名：它们不进 numeric_fields()，
+        必须单独拼进来，否则补了行业列之后旧缓存照样命中、正交值恒为 NaN。"""
+        import hashlib
+        all_fields = list(G.numeric_fields()) + list(AXIS_FIELDS)
+        return hashlib.sha1("|".join(sorted(all_fields)).encode()).hexdigest()[:8]
+
+    def _panel_path(self) -> Path:
+        return self.cache_dir / (
+            f"panel_{self.n}_{self.start}_{self.end}_s{self.seed}_{self._fields_sig()}.parquet")
+
+    def _panel_fast_path(self) -> Path:
+        """宽表面板快路径缓存（npz：arr + fields + dates + instruments）。
+
+        [为什么] parquet 是长表（(instrument, datetime) 两行索引），缓存命中时
+        需要 28 列逐列 unstack，实测 0.7s/列 ≈ 20s/份；一批里主进程要加载
+        主面板 + 6 个复核面板 ≈ 130s，纯属重复搬运。这里把装配好的宽表存成
+        (字段 × 日 × 股) 的 float32 连续数组，读取约 1s。
+        文件是从 parquet 派生的加速缓存，缺失或损坏时自动回退慢路径重建。
+        """
+        p = self._panel_path()
+        return p.with_name(p.stem + ".wide.npz")
+
+    def _load_panel_fast(self) -> Optional[Dict[str, pd.DataFrame]]:
+        """读取宽表快路径；文件缺失或损坏返回 None（调用方回退 parquet 慢路径）。"""
+        p = self._panel_fast_path()
+        if not p.exists():
+            return None
+        try:
+            with np.load(p, allow_pickle=False) as z:
+                arr = z["arr"]
+                fields = [str(x) for x in z["fields"]]
+                dates = pd.DatetimeIndex(z["dates"])
+                inst = pd.Index([str(x) for x in z["instruments"]])
+            if arr.ndim != 3 or arr.shape[0] != len(fields):
+                return None
+            return {f: pd.DataFrame(arr[i], index=dates, columns=inst, copy=False)
+                    for i, f in enumerate(fields)}
+        except Exception:
+            return None
+
+    def _save_panel_fast(self, panel: Dict[str, pd.DataFrame]) -> None:
+        """把已装配的宽表面板写入快路径缓存；失败忽略（下次仍走慢路径，不影响结果）。"""
+        if not panel:
+            return
+        try:
+            fields = list(panel.keys())
+            first = panel[fields[0]]
+            arr = np.stack([panel[f].to_numpy(dtype=np.float32, copy=False) for f in fields],
+                           axis=0)
+            np.savez(self._panel_fast_path(), arr=arr,
+                     fields=np.array(fields, dtype="U64"),
+                     dates=np.asarray(first.index.asi8, dtype="int64"),
+                     instruments=np.array([str(c) for c in first.columns], dtype="U32"))
+        except Exception:
+            pass
+
+    def _label_path(self, horizon: int = 5) -> Path:
+        """标签缓存路径。5 日标签沿用历史文件名，避免已有缓存失效重算。"""
+        if int(horizon) == 5:
+            return self.cache_dir / f"label_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet"
+        return self.cache_dir / (
+            f"label{int(horizon)}d_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet")
+
+    # ── 抽样 ──
+
+    def _q(self) -> List[str]:
+        """qlib 查询用的股票代码（大写）。面板与标签统一用小写，两边不能混。"""
+        return [c.upper() for c in self.instruments]
+
+    def _stratified_sample(self) -> List[str]:
+        """按流通市值三档分层抽样，保证面板不被大盘股或微盘股单边主导。
+
+        做法: 取窗口内某一年的流通市值快照 → 三档分位 → 各抽 n/3。
+        快照取不到时退化为等间距抽样（保证脚本可跑，不静默失败）。
+        """
+        from qlworks.pipeline_config import resolve_instrument_codes, INSTRUMENTS
+        from qlib.data import D
+
+        pool = resolve_instrument_codes(INSTRUMENTS)
+        pool = [c.lower() for c in pool]  # 对外统一小写，查询时再转大写
+        if len(pool) <= self.n:
+            return pool
+        rng = np.random.default_rng(self.seed)
+        snap_start = "2016-06-01"
+        snap_end = "2016-06-15"
+        try:
+            raw = D.features([c.upper() for c in pool], ["$circ_mv"], snap_start, snap_end)
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = [c[0] for c in raw.columns]
+            s = raw.iloc[:, 0].groupby(level="instrument").median().dropna()
+            s = s.sort_values()
+            if len(s) >= self.n:
+                codes = s.index.to_numpy()
+                q1, q2 = np.quantile(s.to_numpy(), [1 / 3, 2 / 3])
+                tiers = [codes[s.to_numpy() <= q1], codes[(s.to_numpy() > q1) & (s.to_numpy() <= q2)],
+                         codes[s.to_numpy() > q2]]
+                per = self.n // 3
+                picked: List[str] = []
+                for t in tiers:
+                    k = min(per, len(t))
+                    picked.extend(rng.choice(t, size=k, replace=False).tolist())
+                # 余数从全池补齐
+                rest = [c for c in pool if c not in set(picked)]
+                if len(picked) < self.n:
+                    picked.extend(rng.choice(rest, size=self.n - len(picked), replace=False).tolist())
+                return [str(c).lower() for c in sorted(picked)]
+        except Exception:
+            pass
+        idx = np.linspace(0, len(pool) - 1, self.n).astype(int)
+        return [pool[i] for i in idx]
+
+    # ── 面板构建 ──
+
+    def prepare(self, force: bool = False) -> None:
+        """构建或加载抽样面板与标签。
+
+        缓存双命中时直接从 parquet 装配（约 1~2s，且不初始化 qlib）；
+        缓存缺失时走 qlib 拉取（分钟级）。force=True 忽略缓存重建。
+        """
+        if self._prepared and not force:
+            return
+        if not force and self._panel_path().exists() and self._label_path().exists():
+            self._load_cache()
+            return
+
+        _init_qlib()
+        from qlib.data import D
+
+        self.instruments = self._stratified_sample()
+
+        # 1) 字段面板
+        if self._panel_path().exists() and not force:
+            long = pd.read_parquet(self._panel_path())
+        else:
+            fields = G.numeric_fields()
+            # $circ_mv 已在 numeric_fields 里，去重后保留；AXIS_FIELDS 是类别轴，
+            # 单独追加，供 indmv_* 联合正交使用（不进算术池）。
+            exprs = list(dict.fromkeys(fields + ["$circ_mv"] + list(AXIS_FIELDS)))
+            frames = []
+            for i in range(0, len(self.instruments), 250):
+                batch = self._q()[i:i + 250]
+                raw = D.features(batch, exprs, self.start, self.end)
+                if raw.empty:
+                    continue
+                if isinstance(raw.columns, pd.MultiIndex):
+                    raw.columns = [c[0] for c in raw.columns]
+                frames.append(raw)
+            if not frames:
+                raise RuntimeError("抽样面板为空：请检查 qlib 数据与股票池")
+            long = pd.concat(frames).sort_index()
+            long.index = long.index.set_levels(
+                [lv.str.lower() if lv.name == "instrument" else lv for lv in long.index.levels]
+            )
+            long.to_parquet(self._panel_path())
+
+        self.panel = {}
+        for col in long.columns:
+            wide = long[col].unstack("instrument")
+            wide = wide.sort_index()
+            self.panel[str(col)] = wide
+        self._dates = pd.DatetimeIndex(self.panel["$close"].index)
+        self._save_panel_fast(self.panel)   # 派生快路径，下次命中约 1s 完成装配
+
+        # 2) 标签（原始 → 可交易性过滤 → DK_L）
+        if self._label_path().exists() and not force:
+            label = pd.read_parquet(self._label_path()).iloc[:, 0]
+        else:
+            from qlworks.pipeline_config import LABEL_EXPR, LABEL_NAME
+            from qlworks.evaluation.label_pipeline import apply_dk_label_series
+            from qlworks.factors.filter_utils import filter_untradeable_labels
+
+            raw = D.features(self._q(), [LABEL_EXPR], self.start, self.end)
+            if raw.empty:
+                raise RuntimeError("标签为空：请检查 qlib 数据区间")
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = raw.columns.droplevel(1)
+            raw = raw.rename(columns={raw.columns[0]: LABEL_NAME})
+            try:
+                filt = filter_untradeable_labels(raw, self._q(), self.start, self.end)
+                if filt is not None and not filt.empty:
+                    raw = filt
+            except Exception:
+                pass  # 过滤失败不阻断，标签口径退化但不影响排序一致性
+            raw = raw.reset_index()
+            raw["instrument"] = raw["instrument"].str.lower()
+            label = raw.set_index(["instrument", "datetime"])[LABEL_NAME].sort_index()
+            label = apply_dk_label_series(label, quantile_norm=True, fetch_exposures=True)
+            label.to_frame("label").to_parquet(self._label_path())
+
+        if label.index.names != ["instrument", "datetime"]:
+            label = label.swaplevel().sort_index()
+        self.label = label.astype(float)
+        # 宽表缓存：逐日截面 IC 的快速通道需要 (date × instrument) 视图
+        self._label_wide: Optional[pd.DataFrame] = None
+        self._active_horizon: int = 5
+        self._label_wide_cache: Dict[int, pd.DataFrame] = {5: None}
+        self._prepared = True
+
+    # ── 多周期标签（quality/value 慢变量用 20 日）──
+
+    @staticmethod
+    def label_expr_for(horizon: int) -> str:
+        """h 日标签表达式：h 日后收盘 / 次日开盘 - 1（与既有 LABEL_5D 同构）。"""
+        return f"Ref($close, -{int(horizon)}) / Ref($open, -1) - 1"
+
+    def _build_label(self, horizon: int) -> pd.Series:
+        """构造指定周期标签并缓存；口径与 5 日标签完全一致（可交易性过滤 + DK_L 中性化）。
+
+        说明: 不做这一步的话，20 日标签会缺可交易性过滤，与 5 日标签不可比，
+              家族间 IC 也就没有共同基准。
+        """
+        p = self._label_path(horizon)
+        if p.exists():
+            lab = pd.read_parquet(p).iloc[:, 0]
+        else:
+            _init_qlib()
+            from qlib.data import D
+            from qlworks.evaluation.label_pipeline import apply_dk_label_series
+            from qlworks.factors.filter_utils import filter_untradeable_labels
+
+            expr = self.label_expr_for(horizon)
+            raw = D.features(self._q(), [expr], self.start, self.end)
+            if raw.empty:
+                raise RuntimeError(f"{horizon} 日标签为空：请检查 qlib 数据区间")
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = raw.columns.droplevel(1)
+            raw = raw.rename(columns={raw.columns[0]: f"LABEL_{horizon}D"})
+            try:
+                filt = filter_untradeable_labels(raw, self._q(), self.start, self.end)
+                if filt is not None and not filt.empty:
+                    raw = filt
+            except Exception:
+                pass
+            raw = raw.reset_index()
+            raw["instrument"] = raw["instrument"].str.lower()
+            lab = raw.set_index(["instrument", "datetime"])[f"LABEL_{horizon}D"].sort_index()
+            lab = apply_dk_label_series(lab, quantile_norm=True, fetch_exposures=True)
+            lab.to_frame("label").to_parquet(p)
+        if lab.index.names != ["instrument", "datetime"]:
+            lab = lab.swaplevel().sort_index()
+        return lab.astype(float)
+
+    def use_horizon(self, horizon: int = 5) -> None:
+        """切换到指定标签周期，后续所有 IC / 交易性 / 暴露指标都基于该周期。
+
+        入参:
+            horizon: 5（默认，短周期量价）或 20（quality/value 慢变量）
+        说明:
+            切换只重建标签宽表，不重算面板。宽表按周期缓存，来回切换不会重复 unstack。
+            `metrics_from_wide(horizon=...)` 会自动调用本方法，一般无需手工调。
+        """
+        h = int(horizon)
+        if getattr(self, "_active_horizon", None) == h and self._label_wide is not None:
+            return
+        if h == 5:
+            lab = self.label
+        else:
+            lab = self._build_label(h)
+        cache = self._label_wide_cache.setdefault(h, None)
+        if cache is None:
+            if lab.index.names != ["instrument", "datetime"]:
+                lab = lab.swaplevel().sort_index()
+            cache = lab.unstack("instrument").reindex(
+                index=self._dates, columns=sorted(lab.index.get_level_values("instrument").unique()))
+            self._label_wide_cache[h] = cache
+        self._label_wide = cache
+        self._active_horizon = h
+
+    def _load_cache(self) -> None:
+        """缓存命中路径：从 parquet 装配面板与标签，不碰 qlib。
+
+        注意: 股票池以面板文件列名为准（与当初抽样结果一致），不再重跑分层抽样，
+              否则 qlib 初始化与行情拉取会吃掉每次运行的前几秒。
+        优先读宽表快路径（npz，约 1s）；缺失时回退 parquet + 逐列 unstack（约 20s）
+        并顺带写出快路径供后续批次复用。
+        """
+        panel = self._load_panel_fast()
+        if panel is None:
+            long = pd.read_parquet(self._panel_path())
+            panel = {}
+            for col in long.columns:
+                panel[str(col)] = long[col].unstack("instrument").sort_index()
+            self._save_panel_fast(panel)
+        self.panel = panel
+        self.instruments = [str(c) for c in self.panel["$close"].columns]
+        self._dates = pd.DatetimeIndex(self.panel["$close"].index)
+
+        label = pd.read_parquet(self._label_path()).iloc[:, 0]
+        if label.index.names != ["instrument", "datetime"]:
+            label = label.swaplevel().sort_index()
+        self.label = label.astype(float)
+        self._label_wide: Optional[pd.DataFrame] = None
+        self._active_horizon: int = 5
+        self._label_wide_cache: Dict[int, pd.DataFrame] = {5: None}
+        self._prepared = True
+
+    # ── 快速逐日 IC ──
+
+    def _ensure_label_wide(self) -> None:
+        """构建标签宽表与逐日秩（一次性，供 _daily_ic_fast 复用）。"""
+        if self._label_wide is not None:
+            return
+        lab = self.label
+        if lab.index.names != ["instrument", "datetime"]:
+            lab = lab.swaplevel().sort_index()
+        wide = lab.unstack("instrument")
+        wide = wide.reindex(index=self._dates, columns=sorted(wide.columns))
+        self._label_wide = wide
+
+    @staticmethod
+    def _rowwise_corr(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        """逐行 Pearson 相关（成对剔除 NaN，零方差返回 NaN）。"""
+        m = ~np.isnan(X) & ~np.isnan(Y)
+        n = m.sum(axis=1).astype(float)
+        Xm = np.where(m, X, 0.0)
+        Ym = np.where(m, Y, 0.0)
+        sx = Xm.sum(axis=1)
+        sy = Ym.sum(axis=1)
+        sxx = (Xm * Xm).sum(axis=1)
+        syy = (Ym * Ym).sum(axis=1)
+        sxy = (Xm * Ym).sum(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cov = sxy - sx * sy / n
+            vx = sxx - sx * sx / n
+            vy = syy - sy * sy / n
+            ic = cov / np.sqrt(vx * vy)
+        bad = (n < 2) | (vx <= 1e-18) | (vy <= 1e-18)
+        ic[bad] = np.nan
+        return ic
+
+    def _daily_ic_wide(self, wides: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+        """逐日截面 Spearman IC（全向量化），index=交易日，列=因子。
+
+        入参 wides: {因子名: (date × instrument) 宽表}，直接复用求值结果，省掉 stack/unstack 往返。
+        口径: 在"因子与标签同时非缺失"的样本子集内取平均秩后算 Pearson（等价 Spearman）。
+              实现上对每个因子先把非子集位置置 NaN 再 rank(axis=1)——pandas 的 rank 会跳过 NaN，
+              因此得到的正是子集内的平均秩，且一次向量化完成所有交易日，无逐日循环。
+        """
+        self._ensure_label_wide()
+        y_df = self._label_wide
+        idx, cols = y_df.index, y_df.columns
+
+        out: Dict[str, np.ndarray] = {}
+        for name, w in wides.items():
+            if not (w.index.equals(idx) and w.columns.equals(cols)):
+                w = w.reindex(index=idx, columns=cols)
+            mask = w.notna() & y_df.notna()
+            xr = w.where(mask).rank(axis=1).to_numpy(dtype="float64")
+            yr = y_df.where(mask).rank(axis=1).to_numpy(dtype="float64")
+            out[name] = self._rowwise_corr(xr, yr)
+        return pd.DataFrame(out, index=idx)
+
+    def _daily_ic_fast(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """逐日 IC 快速通道的宽表入口（frame 为 (instrument, datetime) 长表，列=因子）。"""
+        wides: Dict[str, pd.DataFrame] = {}
+        for name in frame.columns:
+            s = frame[name]
+            if s.index.names != ["instrument", "datetime"]:
+                s = s.swaplevel().sort_index()
+            wides[name] = s.unstack("instrument")
+        return self._daily_ic_wide(wides)
+
+    # ── L2 可交易性 + L0 风险暴露（快筛代理，口径对齐 5 日标签）──
+
+    def _trade_metrics_wide(self, wides: Mapping[str, pd.DataFrame],
+                            direction: Optional[pd.Series] = None,
+                            cost_bp: float = 20.0, n_groups: int = 5,
+                            stride: int = 5) -> pd.DataFrame:
+        """按日横截面分组的对空组合代理指标（不物化，全在内存宽表上算）。
+
+        [为什么需要] IC/ICIR 只衡量"预测方向对不对"，不衡量"扣成本后还剩多少"。
+            深评里 11 条因子有 9 条卡在"多空净收益为负 + 换手过高"，而快筛完全看不到
+            这两项，导致快筛排序与深评档位 Spearman 仅 0.264。
+
+        [口径] 每 stride 个交易日调仓（与 LABEL_5D 对齐，避免重叠期重复计收益）；
+            等权分组；方向按 IC 符号（与深评一致，负 IC 因子做反向组合）；
+            净收益 = 毛收益 - 单边换手 × 2 × 单边成本（往返）。
+
+        [入参] wides: {名字: 宽表 (date × instrument)}
+            direction: 各因子方向（+1/-1），缺省按 IC 符号推断
+            cost_bp: 单边成本（基点），默认 20bp
+            n_groups: 分组数，默认 5
+            stride: 调仓间隔（交易日），默认 5
+
+        [出参] DataFrame(index=名字)，列：
+            ls_gross / ls_net（期均毛/净收益）、ls_net_annual（年化）、
+            ls_net_sharpe（年化）、turnover（单边换手率）、size_r2（对 log 市值 R² 中位）
+
+        [注意] 这是代理指标不是实盘回测：刻意用等权、不设容量与冲击成本，
+            目的是"排序"而非"估值"，因此只用于快筛门槛与排序。
+        """
+        self._ensure_label_wide()
+        y = self._label_wide
+        idx, cols = y.index, y.columns
+        y_np = y.to_numpy(dtype="float64")
+        stride = max(int(stride), 1)
+        pos = np.arange(0, len(idx), stride)
+        P, n_inst = len(pos), len(cols)
+        y_p = y_np[pos]                     # (P, n) 调仓期标签
+        y_ok = np.isfinite(y_p)
+
+        # 市值暴露：一元回归 R² = Pearson 相关平方，直接复用 _rowwise_corr（全日期，不是调仓期）
+        mv = self.panel.get("$circ_mv")
+        mv_np = None
+        if mv is not None:
+            mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            mv_np = np.where(mvv > 0, np.log(np.where(mvv > 0, mvv, np.nan)), np.nan)
+
+        c = float(cost_bp) / 1e4
+        ppy = 252.0 / stride               # 年化期数
+        min_valid = n_groups * 4
+        out: Dict[str, Dict[str, float]] = {}
+        for name, w in wides.items():
+            x_full = w.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            x_p = x_full[pos]
+            valid = np.isfinite(x_p) & y_ok
+            cnt = valid.sum(axis=1)
+            ok = cnt >= min_valid
+
+            # 逐期百分位排名（NaN 置 +inf 排到末位，只对 valid 位置取分位）
+            key = np.where(valid, x_p, np.inf)
+            order = np.argsort(key, axis=1, kind="stable")
+            ranks = np.empty_like(order)
+            ar = np.arange(n_inst, dtype=np.int64)
+            np.put_along_axis(ranks, order, np.broadcast_to(ar, (P, n_inst)), axis=1)
+            denom = np.maximum(cnt, 1).astype("float64")
+            pct = (ranks + 1.0) / (denom[:, None] + 1.0)   # (rank+1)/(N+1)，避开端点
+            grp = np.minimum((pct * n_groups).astype(np.int64), n_groups - 1)
+
+            # 各分组等权收益（5 组，只循环 5 次）
+            y_grp = np.full((P, n_groups), np.nan)
+            for k in range(n_groups):
+                sel = valid & (grp == k)
+                nk = sel.sum(axis=1)
+                s = np.where(sel, y_p, 0.0).sum(axis=1)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    y_grp[:, k] = np.where(nk > 0, s / np.maximum(nk, 1), np.nan)
+
+            top = (valid & (grp == n_groups - 1)).astype("float64")
+            bot = (valid & (grp == 0)).astype("float64")
+            # 换手：两端组成分变化 / 组内只数（等权口径，单边）；分母取相邻两期只数均值，
+            # 否则组内只数随覆盖率波动会把换手率算到 1 以上。首期建仓按满换手计。
+            to = np.full(P, np.nan)
+            if P > 1:
+                nt, nb = top.sum(axis=1), bot.sum(axis=1)
+                # 等权组单边换手 = 进出只数 / (2×组内只数)；|diff| 已同时计"出"和"进"
+                dt = 0.5 * np.abs(np.diff(top, axis=0)).sum(axis=1) / np.maximum(0.5 * (nt[1:] + nt[:-1]), 1.0)
+                db = 0.5 * np.abs(np.diff(bot, axis=0)).sum(axis=1) / np.maximum(0.5 * (nb[1:] + nb[:-1]), 1.0)
+                to[1:] = 0.5 * (dt + db)
+            to[0] = 1.0
+
+            gross = y_grp[:, -1] - y_grp[:, 0]
+            keep = ok & np.isfinite(gross)
+            if keep.sum() < 40:            # 有效调仓期太少：交覆盖率门槛处理
+                out[name] = {"ls_gross": np.nan, "ls_net": np.nan, "ls_net_annual": np.nan,
+                             "ls_net_oos": np.nan, "ls_net_sharpe": np.nan,
+                             "turnover": np.nan, "size_r2": np.nan}
+                continue
+            gr = gross[keep]
+            tr = np.where(np.isfinite(to[keep]), to[keep], 1.0)
+
+            # 方向：walk-forward（只按前 60% 调仓期定多空方向，后 40% 才是样本外收益），
+            # 避免"用全样本 IC 定方向"这种前视偏差；外部显式传入时以外部为准。
+            if direction is not None and name in direction.index:
+                dv = float(direction.loc[name])
+                d = -1.0 if dv < 0 else 1.0
+                cut = int(round(len(gr) * 0.6))
+            else:
+                cut = max(int(round(len(gr) * 0.6)), 1)
+                head = gr[:cut]
+                head = head[np.isfinite(head)]
+                d = -1.0 if (head.size and float(np.mean(head)) < 0) else 1.0
+            net = d * gr - tr * 2.0 * c
+            net_oos = net[cut:]
+            sd = float(np.std(net, ddof=1)) if net.size > 1 else np.nan
+            sharpe = (float(np.mean(net)) / sd * np.sqrt(ppy)) if sd and sd > 1e-12 else np.nan
+
+            r2 = np.nan
+            if mv_np is not None:
+                try:
+                    corr = self._rowwise_corr(x_full, mv_np)
+                    cv = corr[np.isfinite(corr)]
+                    if cv.size:
+                        r2 = float(np.median(cv ** 2))
+                except Exception:
+                    r2 = np.nan
+
+            out[name] = {
+                "ls_gross": float(np.mean(d * gr)),
+                "ls_net": float(np.mean(net)),
+                "ls_net_annual": float(np.mean(net) * ppy),
+                "ls_net_oos": float(np.mean(net_oos) * ppy) if net_oos.size else np.nan,
+                "ls_net_sharpe": sharpe,
+                "turnover": float(np.mean(tr)),
+                "size_r2": r2,
+            }
+        return pd.DataFrame(out).T
+
+    # ── L0 风格暴露与残差 alpha（快筛代理）──
+
+    def _industry_masks(self, idx: pd.Index, cols: pd.Index):
+        """行业分组掩码列表，供业内去均值复用（一次构建、全因子共享）。
+
+        [入参] idx / cols: 标签宽表的日期与标的轴，保证与因子宽表严格对齐
+        [出参] (masks, n_codes)；面板无 $sw_l1 或全缺失时返回 (None, 0)
+        [注意] 掩码只对"有行业编码"的样本为 True，缺编码样本在所有掩码里都是
+            False，demean 结果保持 NaN——绝不用全市场均值兜底，否则等于凭空
+            制造一份"伪市场中性化"，与深评的行业中性化口径对不上。
+        """
+        ind = self.panel.get("$sw_l1")
+        if ind is None:
+            return None, 0
+        ind_np = ind.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+        codes = np.unique(ind_np[np.isfinite(ind_np)])
+        if codes.size == 0:
+            return None, 0
+        return [ind_np == c for c in codes], int(codes.size)
+
+    def orthogonalize(self, wides: Mapping[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
+        """行业+市值双正交：返回与入参同形状的残差宽表。
+
+        [入参] wides: {名字: (date × instrument)} 因子宽表
+        [出参] {名字: 同形状残差宽表}；缺 $sw_l1 / $circ_mv 时返回 {}，
+            调用方据此判定"正交值缺失"，不得退化为裸 IC 放行。
+        [口径] 与 _exposure_metrics_wide 的 indmv_* 完全同源：
+            1) 按 $sw_l1 行业内去均值（掩码只覆盖有行业编码的样本，
+               缺编码的不参与，绝不用全市场均值兜底）；
+            2) 对 log($circ_mv) 做逐日一元回归取残差，beta = corr × std_x / std_mv。
+        [为什么单独抽出来] 多面板复核（mine_factors._panel_consistency）必须与主面板
+            走同一套正交口径，否则"主面板用正交 IC、复核面板用裸 IC"会互相打架，
+            复核强度判据直接失效。实现只此一份。
+        """
+        ind = self.panel.get("$sw_l1")
+        mv = self.panel.get("$circ_mv")
+        if ind is None or mv is None:
+            return {}
+        self._ensure_label_wide()
+        idx, cols = self._label_wide.index, self._label_wide.columns
+        masks, _ = self._industry_masks(idx, cols)
+        if not masks:
+            return {}
+        mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+        mv_np = np.log(np.where(mvv > 0, mvv, np.nan))
+        mv_dev = mv_np - np.nanmean(mv_np, axis=1, keepdims=True)
+        sd_m = np.nanstd(mv_np, axis=1)
+
+        out: Dict[str, pd.DataFrame] = {}
+        for name, w in wides.items():
+            x = w.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            neu = np.full_like(x, np.nan)
+            for m in masks:
+                mm = m & np.isfinite(x)
+                cnt = mm.sum(axis=1)
+                ssum = np.where(mm, x, 0.0).sum(axis=1)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    mu = np.where(cnt > 0, ssum / np.maximum(cnt, 1), np.nan)[:, None]
+                neu = np.where(mm, x - mu, neu)
+            r_xm = self._rowwise_corr(neu, mv_np)
+            sd_x = np.nanstd(neu, axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                beta = r_xm * sd_x / sd_m
+            neu = neu - np.where(np.isfinite(beta), beta, 0.0)[:, None] * mv_dev
+            out[name] = pd.DataFrame(neu, index=idx, columns=cols)
+        return out
+
+    def _exposure_metrics_wide(self, wides: Mapping[str, pd.DataFrame],
+                               indmv_names: Optional[Sequence[str]] = None) -> pd.DataFrame:
+        """价格暴露，以及剔除价格 / 行业+市值后的纯化 alpha。
+
+        [为什么需要] 两件事，都是实证驱动的：
+            1) 价格伪装：M_1F34B8C3 = ($grossprofit_margin / $low) 的 ICIR 8.41，
+               剔除 log(收盘价) 后塌到 0.74，即 91% 的强度来自"低价股"暴露；
+               而剔除 log(市值) 后 IC 反而升到 0.0229——现有 size_r2 门完全抓不到。
+               A 股低价效应与市值效应并不等价，只查市值等于给价格伪装因子发通行证。
+            2) 行业/市值污染：实测 34 条已入库因子，做"行业内去均值 + 剔除
+               log(流通市值)"后，quality 族 IC 保留率中位数仅 0.448（9 条里 7 条
+               低于 0.5，netprofit_margin 从 0.0164 掉到 0.0058），而
+               momentum_price 族中位数 0.973（正交后反而更强）。
+               财务因子天然带行业属性（银行 ROA 低、白酒毛利高），抽样面板行业
+               分布不均时会伪装成 alpha；量价因子则不含这层暴露。
+               所以污染是家族特异的，只对 quality/value 换判定口径，不搞一刀切。
+
+        [口径] 用逐日横截面 Pearson 相关 + 偏相关公式（FWL 定理的相关系数形式）：
+                r(X,Y|P) = (r_xy - r_xp·r_py) / sqrt((1-r_xp²)(1-r_py²))
+            等价于"把 X 对 P 做横截面回归后取残差再与 Y 相关"，但只需三次向量化相关，
+            比逐日 lstsq 快约 20 倍（实测 lstsq 全样本不可接受）。
+            indmv_* 在此之上多一步：先对 X 按 $sw_l1 行业内去均值，再剔除 log(流通市值)。
+            用 Pearson 而非 Spearman：偏相关是线性代数恒等式，只在 Pearson 下严格成立；
+            方向与量级用于筛除，精度由深评复核。
+
+        [入参] wides: {名字: (date × instrument)} 因子宽表
+            indmv_names: 只对这些键做行业+市值双正交（None=全部）；
+                双正交 + 残差 Spearman IC 占 _exposure_metrics_wide 九成耗时，
+                而 indmv_* 只有 quality/value 的判定会用，量价族跳过以提速。
+        [出参] DataFrame(index=名字)，列：
+            px_corr    因子与 log(收盘价) 的日横截面相关中位数
+            price_r2   上述相关平方的中位数（与 size_r2 同口径）
+            resid_keep 剔除价格后 Pearson IC 保留比例（<0.5 视为价格伪装）
+            resid_ic   剔除价格后的偏相关 IC 均值
+            resid_icir 偏相关序列的 IR（按当前标签周期年化）
+            indmv_ic   行业+市值双正交后的 IC 均值（与 ic 同为 Spearman 口径，
+                       故可直接替代 ic 去比家族的 ic_min；quality/value 的判定用它）
+            indmv_icir 同上序列的周频 IR（与 icir 完全同口径）
+
+        [注意] 收盘价缺失时 resid_* 与 px_corr 走"跳过该门"（不误杀）；
+            $sw_l1 缺失时 indmv_* 恒 NaN，调用方应把 quality/value 判为
+            "正交值缺失"而拒绝——宁可不出因子，也不放行虚高 IC。
+        """
+        self._ensure_label_wide()
+        y_df = self._label_wide
+        idx, cols = y_df.index, y_df.columns
+        y_np = y_df.to_numpy(dtype="float64")
+        h_act = int(getattr(self, "_active_horizon", 5) or 5)
+        ann = np.sqrt(252.0 / h_act)
+
+        px = self.panel.get("$close")
+        lp_np = None
+        if px is not None:
+            pv = px.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            lp_np = np.log(np.where(pv > 0, pv, np.nan))
+        r_py = self._rowwise_corr(lp_np, y_np) if lp_np is not None else None
+
+        # 市值轴：只在 log 域上用，与 size_r2 / 深评中性化口径一致
+        mv = self.panel.get("$circ_mv")
+        mv_np = None
+        r_py_mv = None
+        if mv is not None:
+            mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            mv_np = np.log(np.where(mvv > 0, mvv, np.nan))
+            r_py_mv = self._rowwise_corr(mv_np, y_np)
+        masks, n_codes = self._industry_masks(idx, cols)
+
+        cols_out = ("px_corr", "price_r2", "resid_keep", "resid_ic", "resid_icir",
+                    "indmv_ic", "indmv_icir")
+        out: Dict[str, Dict[str, float]] = {}
+        # 口径 B 第一步（行业去均值 + 剔除市值）统一走 orthogonalize，
+        # 保证与多面板复核共用同一份实现。只对指定因子做（未指定=全部）。
+        if indmv_names is None:
+            _neu_src = wides
+        else:
+            _need = set(indmv_names)
+            _neu_src = {k: v for k, v in wides.items() if k in _need}
+        neu_wides = self.orthogonalize(_neu_src) if _neu_src else {}
+        for name, w in wides.items():
+            rec = {c: np.nan for c in cols_out}
+            x = w.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+            r_xy = self._rowwise_corr(x, y_np)
+            base = float(np.nanmean(r_xy)) if np.isfinite(r_xy).any() else np.nan
+
+            # ── 口径 A：只剔除 log(收盘价)，Pearson 偏相关 ──
+            if lp_np is not None:
+                r_xp = self._rowwise_corr(x, lp_np)
+                den = np.sqrt(np.maximum((1.0 - r_xp ** 2) * (1.0 - r_py ** 2), 1e-12))
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    pr = (r_xy - r_xp * r_py) / den
+                okp = np.isfinite(pr)
+                if okp.any():
+                    resid_ic = float(np.mean(pr[okp]))
+                    resid_icir = np.nan
+                    if okp.sum() > 30:
+                        sd = float(np.std(pr[okp], ddof=1))
+                        resid_icir = (resid_ic / sd * ann) if sd > 1e-12 else np.nan
+                    cxp = r_xp[np.isfinite(r_xp)]
+                    rec.update({
+                        "px_corr": float(np.median(cxp)) if cxp.size else np.nan,
+                        "price_r2": float(np.median(cxp ** 2)) if cxp.size else np.nan,
+                        "resid_ic": resid_ic,
+                        "resid_icir": resid_icir,
+                        "resid_keep": (resid_ic / base) if (base and abs(base) > 1e-9) else np.nan,
+                    })
+            out[name] = rec
+
+        # ── 口径 B 第二步：残差按 Spearman 算逐日 IC → 周频聚合（与 _metrics_core 同口径）──
+        if neu_wides:
+            try:
+                ic_mat = self._daily_ic_wide(neu_wides)
+            except Exception as exc:            # noqa: BLE001
+                print(f"  [警告] 行业市值正交 IC 计算失败: {exc}", file=sys.stderr)
+                ic_mat = None
+            if ic_mat is not None and not ic_mat.empty:
+                n_rows = len(ic_mat)
+                wk_idx = np.arange(n_rows) // 5
+                for name in neu_wides:
+                    if name not in ic_mat.columns:
+                        continue
+                    s_full = pd.Series(ic_mat[name].to_numpy(dtype="float64"))
+                    if int(s_full.notna().sum()) < 60:
+                        continue
+                    wk = s_full.groupby(wk_idx).mean().dropna()
+                    sd_w = float(wk.std(ddof=1)) if len(wk) > 2 else np.nan
+                    out[name]["indmv_ic"] = float(s_full.mean())
+                    out[name]["indmv_icir"] = (
+                        float(wk.mean()) / sd_w * np.sqrt(52.0)
+                        if (sd_w and sd_w > 1e-12) else np.nan)
+        return pd.DataFrame(out).T
+
+    # ── 求值 ──
+
+    def reference_weekly_ic(self, names: Sequence[str]) -> Optional[pd.DataFrame]:
+        """库内已有因子的周频 IC 序列（用于冗余判定），index=周频日期，列=因子名。
+
+        数据来源: factor_data/warehouse/<name>/data.parquet（物化值），
+        截取到与快筛面板相同的股票与区间；缺失的因子名自动跳过。
+
+        说明:
+            1) 用"周频 IC 序列相关性"做冗余代理，只用于快筛阶段省算力；
+               正式冗余判定仍由 A/C 段的截面相关性把关。
+            2) [2026-12-17 修复] 内存与磁盘缓存都按标签周期(horizon)分桶：
+               旧实现只有一个 `_ref_weekly` 且缓存文件名不含 horizon，
+               同一进程先算 5 日后切 20 日会把 5 日的对照池误当 20 日使用。
+            3) [2026-12-17 提速] 对照池由 36 扩到全库 444 因子：
+               - 内存 memo 键 = (horizon, 排序后的名单)，不同名单不互相误命中；
+               - 磁盘缓存粒度 = 每个 (horizon, n, 区间, seed) 一份全库周频 IC 表，
+                 新入 warehouse 的因子只补算缺失列（增量），不再因名单变化整表重建；
+               - 缺失列构建走多进程（Windows spawn，子进程只读共享标签宽表），
+                 绕开 pandas rank 的 GIL 限制；多进程不可用时自动回退单进程。
+        """
+        h = int(getattr(self, "_active_horizon", 5) or 5)
+        names = list(dict.fromkeys(str(n) for n in names))
+        memo_key = (h, tuple(sorted(names)))
+        if memo_key in self._ref_weekly_memo:
+            return self._ref_weekly_memo[memo_key]
+        if not self._prepared:
+            self.prepare()
+        self.use_horizon(h)        # 确保标签宽表对应当前 horizon（幂等）
+        self._ensure_label_wide()  # 先建好标签宽表（懒加载，多进程前取快照）
+
+        cache_path = (self.cache_dir
+                      / f"ref_weekly_h{h}_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet")
+        cached = pd.DataFrame()
+        if cache_path.exists():
+            try:
+                cached = pd.read_parquet(cache_path)
+            except Exception:
+                cached = pd.DataFrame()
+        have = set(cached.columns)
+        missing = [n for n in names if n not in have]
+        if missing:
+            wh = _project_root() / "factor_data" / "warehouse"
+            y_df = self._label_wide
+            idx, cols = y_df.index, y_df.columns
+            week_idx = np.arange(len(idx)) // 5
+            wk_index = pd.DatetimeIndex(
+                pd.to_datetime(idx).to_series().groupby(week_idx).last().values)
+            init_args = (str(wh), list(self.instruments), self.start, self.end,
+                         idx, cols, y_df.to_numpy(dtype="float64"), week_idx, wk_index)
+            new_cols: Dict[str, np.ndarray] = {}
+            n_proc = max(1, min(8, (os.cpu_count() or 4), len(missing)))
+            try:
+                import multiprocessing as mp
+                ctx = mp.get_context("spawn")
+                with ctx.Pool(processes=n_proc, initializer=_ref_worker_init,
+                              initargs=init_args) as pool:
+                    for name, arr in pool.imap_unordered(_ref_worker_one, missing, chunksize=4):
+                        if arr is not None:
+                            new_cols[name] = arr
+            except Exception as exc:  # noqa: BLE001
+                print(f"  [警告] 对照池多进程构建失败，回退单进程: {exc}", file=sys.stderr)
+                _ref_worker_init(*init_args)
+                for name in missing:
+                    _, arr = _ref_worker_one(name)
+                    if arr is not None:
+                        new_cols[name] = arr
+            if new_cols:
+                add = pd.DataFrame(new_cols, index=wk_index)
+                cached = add if cached.empty else cached.join(add, how="outer")
+                cached = cached.sort_index()
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cached.to_parquet(cache_path)
+                except Exception:
+                    pass  # 写缓存失败不影响本次判定
+        out = (cached[[c for c in names if c in cached.columns]]
+               if not cached.empty else pd.DataFrame())
+        self._ref_weekly_memo[memo_key] = out
+        return out
+
+    @staticmethod
+    def max_corr_with_refs(ic_weekly: Optional[np.ndarray],
+                           weekly_index,
+                           ref: Optional[pd.DataFrame]) -> Tuple[float, str]:
+        """候选因子的周频 IC 序列与库内因子的最大相关（取绝对值）。
+
+        [2026-12-17 向量化] 原实现逐列 pd.concat + corr（444 列 × 每条候选），
+        改为一次性成对剔除缺失后算 Pearson，口径不变（|corr|、n≥30 才参评）。
+        """
+        if ic_weekly is None or ref is None or ref.empty or len(ic_weekly) == 0:
+            return float("nan"), ""
+        s = pd.Series(np.asarray(ic_weekly, dtype=float), index=weekly_index)
+        r = ref.reindex(s.index)
+        if r.empty:
+            return float("nan"), ""
+        R = r.to_numpy(dtype="float64")
+        S = s.to_numpy(dtype="float64")[:, None]
+        m = ~np.isnan(R) & ~np.isnan(S)
+        n = m.sum(axis=0).astype("float64")
+        S0 = np.where(m, S, 0.0)
+        R0 = np.where(m, R, 0.0)
+        sx = S0.sum(axis=0)
+        sy = R0.sum(axis=0)
+        sxx = (S0 * S0).sum(axis=0)
+        syy = (R0 * R0).sum(axis=0)
+        sxy = (S0 * R0).sum(axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cov = sxy - sx * sy / n
+            vx = sxx - sx * sx / n
+            vy = syy - sy * sy / n
+            c = cov / np.sqrt(vx * vy)
+        bad = (n < 30) | (vx <= 1e-18) | (vy <= 1e-18) | ~np.isfinite(c)
+        c[bad] = np.nan
+        if np.all(np.isnan(c)):
+            return float("nan"), ""
+        j = int(np.nanargmax(np.abs(c)))
+        return float(c[j]), str(ref.columns[j])
+
+    def evaluate_node(self, node: G.Node) -> pd.Series:
+        """单表达式求值，返回 (instrument, datetime) MultiIndex Series。"""
+        if not self._prepared:
+            self.prepare()
+        wide = G.evaluate(node, self.panel)
+        return G.to_series(wide)
+
+    def evaluate_batch(self, items: Sequence[Tuple[str, G.Node]],
+                       progress: bool = False,
+                       indmv_names: Optional[Sequence[str]] = None
+                       ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """批量求值 + 周频指标。
+
+        入参:
+            items: [(fingerprint, node), ...]
+            indmv_names: 需要 indmv_*（行业+市值双正交）指标的因子键；
+                None=全部计算（兼容旧调用），空序列=全部跳过。
+                快筛主路径只在 family ∈ quality/value 时传入，量价族
+                （占账本 73%）不做正交，省约 34% 求值耗时。
+        出参:
+            metrics:   index=fingerprint，列 coverage/nunique/ic/ic_std/icir/icir_nw/win_rate/n_weeks
+            weekly_ic: index=周频日期，列=fingerprint（供账本做 N_eff 折算）
+        """
+        if not self._prepared:
+            self.prepare()
+        if not items:
+            return pd.DataFrame(), pd.DataFrame()
+
+        cols_done: Dict[str, pd.DataFrame] = {}
+        for fp, node in items:
+            try:
+                cols_done[fp] = G.evaluate(node, self.panel)  # 直接保留宽表，避免 stack 往返
+            except Exception as exc:  # 单条失败不拖垮整批
+                if progress:
+                    print(f"  [跳过] {fp} 求值失败: {exc}")
+                continue
+        if not cols_done:
+            return pd.DataFrame(), pd.DataFrame()
+        return self.metrics_from_wide(cols_done, progress=progress, indmv_names=indmv_names)
+
+    def metrics_from_wide(self, wides: Mapping[str, pd.DataFrame],
+                          progress: bool = False,
+                          horizon: Optional[int] = None,
+                          indmv_names: Optional[Sequence[str]] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """宽表入口的周频指标（与 metrics_from_frame 口径一致，省掉长宽转换）。
+
+        入参:
+            horizon: 标签周期；None 表示沿用当前 active 周期（默认 5 日）。
+                     quality/value 这类慢变量应显式传 20，否则 5 日窗口里
+                     财务字段的 IC 被噪声稀释，跨家族比较会出现系统性压制。
+            indmv_names: 需要 indmv_* 正交指标的因子键；None=全部（旧行为），
+                     空序列=不做正交（其余指标与旧口径逐位一致）。
+        """
+        if horizon is not None:
+            self.use_horizon(horizon)
+        self._ensure_label_wide()
+        names = list(wides)
+        y_np = self._label_wide.to_numpy(dtype="float64")
+        y_valid = np.isfinite(y_np).sum()
+        cov, nuniq = {}, {}
+        for name in names:
+            v = wides[name].reindex(index=self._label_wide.index,
+                                    columns=self._label_wide.columns).to_numpy(dtype="float64")
+            finite = np.isfinite(v)
+            # 覆盖率 = 有效样本 / 可评分样本（标签非缺失），比"占全部单元格"更贴近 IC 实际用到的样本
+            cov[name] = float((finite & np.isfinite(y_np)).sum()) / y_valid if y_valid else 0.0
+            nuniq[name] = int(np.unique(v[finite]).size)
+        daily_ic = self._daily_ic_wide(wides)
+        metrics, weekly = self._metrics_core(daily_ic, pd.Series(cov), pd.Series(nuniq),
+                                             names, progress)
+        # L2 可交易性 / L0 市值暴露：叠加到同一张指标表，供闸门与排序使用
+        try:
+            # 不传 direction：让指标内部按"前 60% 定方向、后 40% 评估"做 walk-forward
+            trade = self._trade_metrics_wide(wides)
+            if not trade.empty:
+                metrics = metrics.join(trade, how="left")
+        except Exception as exc:
+            print(f"  [警告] 可交易性指标计算失败，已跳过: {exc}", file=sys.stderr)
+        # [P0-4] 价格暴露与残差 alpha：size_r2 抓不到的"低价股伪装"由这道门负责
+        # [2026-12-16] 同表还输出 indmv_*：行业+市值双正交后的纯化 IC，
+        #              供 quality/value 家族的 IC 判定使用（见 _exposure_metrics_wide）
+        try:
+            expo = self._exposure_metrics_wide(wides, indmv_names=indmv_names)
+            if not expo.empty:
+                metrics = metrics.join(expo, how="left")
+        except Exception as exc:
+            print(f"  [警告] 暴露指标计算失败，已跳过: {exc}", file=sys.stderr)
+        return metrics, weekly
+
+    def metrics_from_frame(self, frame: pd.DataFrame, progress: bool = False,
+                           fast_ic: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """对已求值的因子长表（列=因子）计算周频指标。
+
+        fast_ic=True 走向量化逐日 IC；False 走 selector 的正式实现，用于交叉校验。
+        """
+        names = list(frame.columns)
+        cov = frame.notna().mean(axis=0)
+        nuniq = frame.nunique(dropna=True, axis=0)
+
+        if fast_ic:
+            daily_ic = self._daily_ic_fast(frame)
+        else:
+            from qlworks.evaluation.selector import compute_daily_ic_frame
+            daily_ic = compute_daily_ic_frame(frame, self.label)
+        return self._metrics_core(daily_ic, cov, nuniq, names, progress)
+
+    def _metrics_core(self, daily_ic: pd.DataFrame, cov: pd.Series, nuniq: pd.Series,
+                      names: Sequence[str],
+                      progress: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """逐日 IC → 周频聚合（每 5 个交易日一期）→ 指标表。"""
+        from qlworks.evaluation.ic_analysis import calc_newey_west_tstat
+
+        if daily_ic.empty:
+            metrics = pd.DataFrame({"coverage": cov, "nunique": nuniq})
+            return metrics, pd.DataFrame()
+
+        # 周频口径：每 5 个交易日一期（与 factor_screen.py:459 一致）
+        n_rows = len(daily_ic)
+        week_idx = np.arange(n_rows) // 5
+        weekly = daily_ic.groupby(week_idx).mean()
+        date_idx = pd.to_datetime(daily_ic.index)
+        last_dates = date_idx.to_series().groupby(week_idx).last()
+        weekly.index = pd.DatetimeIndex(last_dates.values)
+
+        ic_mean = weekly.mean(axis=0)
+        ic_std = weekly.std(axis=0, ddof=1).replace(0, np.nan)
+
+        nw_std = {}
+        # 向量化 Newey-West（Bartlett 核），与 calc_newey_west_tstat 同式同舍入：
+        # 无缺失的列整块算完（原实现逐列 Python 循环，约 0.4s/条）；
+        # 含缺失的列回退逐列调用原函数（dropna 后相邻间距会变，不能直接套矩阵公式）
+        wk_np = weekly.to_numpy(dtype="float64")
+        n_wk, n_col = wk_np.shape
+        if n_wk >= 10:
+            lags = int(4 * (n_wk / 100) ** (2 / 9))
+            lags = max(1, min(lags, n_wk // 3))
+            full_cols = np.isfinite(wk_np).all(axis=0)
+            if full_cols.any():
+                cols_f = np.flatnonzero(full_cols)
+                resid = wk_np[:, cols_f] - wk_np[:, cols_f].mean(axis=0)
+                nw_var = (resid ** 2).mean(axis=0)
+                for j in range(1, lags + 1):
+                    nw_var = nw_var + 2 * (1 - j / (lags + 1)) * (
+                        resid[j:] * resid[:-j]).mean(axis=0)
+                nw_var = np.maximum(nw_var / n_wk, 1e-20)
+                se_arr = np.sqrt(nw_var)
+                for k, ci in enumerate(cols_f):
+                    se_r = float(round(float(se_arr[k]), 6))
+                    if se_r > 1e-12:
+                        nw_std[weekly.columns[ci]] = se_r * np.sqrt(n_wk)
+                    else:
+                        nw_std[weekly.columns[ci]] = float(np.std(wk_np[:, ci], ddof=1))
+        for c in weekly.columns:
+            if c in nw_std:
+                continue
+            s = weekly[c].dropna()
+            if len(s) >= 10:
+                info = calc_newey_west_tstat(s)
+                se = info.get("nw_std")
+                n = info.get("n_obs", len(s))
+                nw_std[c] = (se * np.sqrt(n)) if (se and se > 1e-12 and n > 0) else float(s.std())
+            else:
+                nw_std[c] = float(s.std()) if len(s) > 1 else np.nan
+        nw_series = pd.Series(nw_std).replace(0, np.nan)
+
+        sign = ic_mean >= 0
+        win = (weekly > 0).mean(axis=0).where(sign, (weekly < 0).mean(axis=0))
+
+        metrics = pd.DataFrame({
+            "coverage": cov.reindex(names),
+            "nunique": nuniq.reindex(names),
+            "ic": ic_mean.reindex(names),
+            "ic_std": ic_std.reindex(names),
+            "icir": (ic_mean / nw_series).reindex(names),
+            "icir_raw": (ic_mean / ic_std).reindex(names),
+            "icir_nw": (ic_mean / nw_series).reindex(names),
+            "win_rate": win.reindex(names),
+            "n_weeks": int(len(weekly)),
+        })
+        metrics.index.name = "fingerprint"
+        if progress:
+            print(f"  [快筛] {len(names)} 条完成，周频样本 {len(weekly)} 期")
+        return metrics, weekly

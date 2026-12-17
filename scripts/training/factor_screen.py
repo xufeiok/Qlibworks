@@ -59,6 +59,18 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+# [mining-ledger] 挖掘通道的 Bonferroni 临界 |t|（由 main 从试次账本读入）。
+# 只作用于 M_ 前缀的挖掘因子：它们的"选择过程"经历过账本里数千次试次，
+# 正式因子不是在这批假设里选出来的，不应被同一基数惩罚。
+_MINING_T_CRIT = 0.0
+
+# [P0-2] 深评准入主路径的多重检验门参数。
+# 年化 ICIR 与 t 值差 sqrt(n/252) 倍，必须换算后再与 _MINING_T_CRIT 比较；
+# 直接拿 icir_nw 比 3.27 会把 t≈7 的因子误判成不合格。
+_IC_ANNUAL_FACTOR = 252.0
+_MINING_T_FLOOR = 2.0      # 账本未接入时的兜底 |t| 下限（HLZ 常规双尾 5% 量级）
+_MINING_T_DEFAULT_N = 1455  # --admit-only 无 IC 序列时，按 2020-2025 日频期数的保守缺省
+
 os.environ['MLFLOW_ALLOW_FILE_STORE'] = 'true'
 
 # Conda site-packages 优先，避免 Roaming 覆盖
@@ -620,10 +632,20 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
             ic_m = daily_ic.mean(axis=0)
             ic_s = daily_ic.std(axis=0, ddof=1).replace(0, np.nan)
             card["t_stat"] = ic_m / (ic_s / np.sqrt(n_weeks))
-            card["t_min_ok"] = card["t_stat"].abs() >= t_min
+            # 逐因子门槛：挖掘因子取 max(家族软门槛, 账本 Bonferroni 临界)
+            thr = pd.Series(float(t_min), index=card.index)
+            if _MINING_T_CRIT > 0:
+                _m = np.array([str(i).startswith("M_") for i in card.index])
+                if _m.any():
+                    thr.iloc[np.flatnonzero(_m)] = np.maximum(
+                        thr.iloc[np.flatnonzero(_m)].to_numpy(), _MINING_T_CRIT)
+            card["t_min_ok"] = card["t_stat"].abs() >= thr
             # [P3] t 门槛接入 passed（此前仅打印不筛选；HLZ 2016 硬门槛生效）
             card["special_ok"] &= card["t_min_ok"]
-            print(f"  [t 门槛] {int(card['t_min_ok'].sum())}/{len(card)} 个通过 (|t|>={t_min})")
+            _thr_show = f"{t_min}"
+            if _MINING_T_CRIT > 0 and any(str(i).startswith("M_") for i in card.index):
+                _thr_show += f"（挖掘因子用 {max(t_min, _MINING_T_CRIT):.2f}）"
+            print(f"  [t 门槛] {int(card['t_min_ok'].sum())}/{len(card)} 个通过 (|t|>={_thr_show})")
         except Exception:
             card["t_min_ok"] = True
     else:
@@ -1218,11 +1240,39 @@ def _find_factor_in_library(m, name):
                         expr = str(expr.get("qlib", str(expr)))
                     return {"name": name, "expr": str(expr),
                             "duckdb_expr": duckdb_expr, "category": s,
+                            # item 级 category（如 "自动挖掘-value"）：策略名归一不成家族时用它兜底
+                            "_item_category": fd.get("category", ""),
                             "sub_category": fd.get("sub_category", ""),
                             "meaning": fd.get("meaning", ""),
                             "_source_file": fd.get("_source_file", "")}
         except Exception:
             pass
+    # [2026-12-17 P1-5] mining_queue / mining_pending 已移出 factor_library
+    # （避免被 batch_compute --all 等全量扫描当正式因子），此处按同结构补查，
+    # 保证 --factor-list 深评仍能查到队列/待评因子定义。
+    import yaml as _yaml
+    _ext_dir = Path(__file__).resolve().parents[2] / "factor_data" / "mining"
+    for _fn, _sname in (("mining_queue.yaml", "mining_queue"),
+                        ("mining_pending.yaml", "mining_pending")):
+        _p = _ext_dir / _fn
+        if not _p.exists():
+            continue
+        try:
+            _cfg = _yaml.safe_load(_p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        for fd in _cfg.get("factors", []) or []:
+            if fd.get("name") != name:
+                continue
+            expr = fd.get("expression", "")
+            duckdb_expr = ""
+            if isinstance(expr, dict):
+                duckdb_expr = str(expr.get("duckdb", ""))
+                expr = str(expr.get("qlib", str(expr)))
+            return {"name": name, "expr": str(expr), "duckdb_expr": duckdb_expr,
+                    "category": _sname, "_item_category": fd.get("category", ""),
+                    "sub_category": fd.get("sub_category", ""),
+                    "meaning": fd.get("meaning", ""), "_source_file": ""}
     return None
 
 
@@ -1365,8 +1415,23 @@ def _run_deep_eval_mode(args, cfg):
         sys.exit(1)
 
     # [类别口径统一] 归一化类别为五大家族口径，保证筛查端→候选池→训练端前后一致
+    # 兜底顺序：策略/文件 stem → item 级 category（挖掘清单按 "自动挖掘-{家族}" 写）
+    # 归到 other 说明 category 字符串没被 _FAMILY_KEYWORDS 覆盖：该值会写进卡片、候选池
+    # 和组合层配额分组，静默错标比报错更难查，故显式告警并提示补关键词。
+    _other_f = []
     for f in factors:
-        f["category"] = _normalize_factor_family(f.get("category", ""))
+        _norm = _normalize_factor_family(f.get("category", ""))
+        if _norm == "other" and f.get("_item_category"):
+            _norm = _normalize_factor_family(f["_item_category"])
+        f["category"] = _norm
+        if _norm == "other":
+            _other_f.append(f.get("name", "?"))
+    if _other_f:
+        print(f"  [警告] {len(_other_f)} 个因子的 category 无法归一化到五大家族，"
+              f"候选池会被标为 other：{', '.join(map(str, _other_f[:5]))}"
+              f"{' ...' if len(_other_f) > 5 else ''}")
+        print("         处理方式：在 qlworks/evaluation/factor_stats.py 的 "
+              "_FAMILY_KEYWORDS 补对应中文关键词，或修正 YAML 的 category 字段。")
 
     _tm = time.monotonic()
     print("=" * 66)
@@ -1380,6 +1445,20 @@ def _run_deep_eval_mode(args, cfg):
     print("=" * 66)
 
     qlib.init(provider_uri=str(QLIB_DATA_DIR), region="cn", joblib_backend="threading")
+
+    # [mining-ledger] 取挖掘账本的 Bonferroni 临界 |t|，用于 M_ 因子加严
+    global _MINING_T_CRIT
+    try:
+        from qlworks.mining.ledger import Ledger as _MiningLedger
+        _ml = _MiningLedger()
+        _mc = _ml.correction_level()
+        _MINING_T_CRIT = float(_mc.get("t_crit") or 0.0)
+        print(f"  [挖掘账本] N_eff={_mc.get('n_eff'):.1f}  Bonferroni 临界 |t|={_MINING_T_CRIT:.2f}"
+              f"（仅对 M_ 因子生效）")
+        _ml.close()
+    except Exception as _exc:
+        _MINING_T_CRIT = 0.0
+        print(f"  [挖掘账本] 未接入（{_exc}）")
 
     # ── 模块 B：深评（仅统计，不建任何树模型；机构：单因子评测阶段无模型）──
     if args.admit_only:
@@ -1402,6 +1481,7 @@ def _run_deep_eval_mode(args, cfg):
             log=log,
         )
         print(f"[深评] 完成（{time.monotonic() - _tm:.1f}s）")
+        _sync_mining_ledger(results, "computed")
 
     # ── 模块 C：四关准入 → 候选池 v2（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）──
     if args.admit or args.admit_only:
@@ -1458,6 +1538,33 @@ def _run_deep_eval_mode(args, cfg):
         elif args.seed_quota and args.seed_quota > 0:
             print(f"  [seed-quota] 候选池非空（{len(_pool_now.get('factors', []))} 个），种子配额不生效，走正常增量三关")
 
+        # [P0-2] 多重检验门：深评主路径此前只打印 Bonferroni 临界、从不消费（形同虚设）。
+        # 现在在准入前对 M_ 因子强制 |t| ≥ max(2, t_crit)，t 由年化 ICIR 换算而来。
+        # --admit-only 时深评结果为空、icir_nw 为 None，需先从 registry 回填，否则会被全部误杀。
+        if args.admit_only:
+            for _r in _admit_queue:
+                if _r.get("icir_nw") is None:
+                    _im, _inw = _read_registry_metrics(_r["name"])
+                    _r["ic_mean"], _r["icir_nw"] = _im, _inw
+        _m_tinfo = {}
+        if _MINING_T_CRIT > 0:
+            _kept, _dropped = [], []
+            for _r in _admit_queue:
+                _ok, _t, _n = _mining_t_gate(_r, _MINING_T_CRIT)
+                _m_tinfo[_r.get("name")] = (_t, _n)
+                (_kept if _ok else _dropped).append(_r)
+            if _dropped:
+                print(f"  [多重检验门] Bonferroni |t|≥{max(_MINING_T_FLOOR, _MINING_T_CRIT):.2f} "
+                      f"拦下 {len(_dropped)} 个挖掘因子（t=年化ICIR×√(n/252)）：")
+                for _r in _dropped:
+                    _t, _n = _m_tinfo.get(_r.get("name"), (float("nan"), 0))
+                    print(f"    - {_r.get('name')}: icir_nw={(_r.get('icir_nw') or 0):+.3f} "
+                          f"n={_n} → |t|={abs(_t):.2f}")
+            else:
+                print(f"  [多重检验门] {len(_kept)} 个挖掘因子全部通过 "
+                      f"（|t|≥{max(_MINING_T_FLOOR, _MINING_T_CRIT):.2f}）")
+            _admit_queue = _kept
+
         admitted = 0
         for i, r in enumerate(_admit_queue, 1):
             name = r["name"]
@@ -1466,6 +1573,14 @@ def _run_deep_eval_mode(args, cfg):
             if tier not in ("core", "satellite"):
                 print(f"  [admit] {name}: 评测档位={tier}（非 core/satellite），不入候选池"
                       f"——先调因子再评测（机构范式：reject 不进 Alpha Book）")
+                continue
+            # [P0-2] 风控家族隔离：挖掘出的 risk 因子不进 alpha 候选池
+            if name.startswith("M_") and (r.get("factor_info") or {}).get("category") == "risk":
+                _t, _n = _m_tinfo.get(name, (float("nan"), 0))
+                _stash_risk_candidate(r, _t, _MINING_T_CRIT)
+                # [2026-12-17] risk 留档后回写账本：否则该条永远停在 computed，
+                # 账本分不清"深评完成"与"已转风控备选池"
+                _sync_mining_ledger([r], "risk_stash")
                 continue
             if args.admit_only:
                 ic_mean, icir_nw = _read_registry_metrics(name)
@@ -1484,10 +1599,16 @@ def _run_deep_eval_mode(args, cfg):
             )
             if ok:
                 admitted += 1
+                # [P0-1] 入池即存档：pending 每批整批覆盖，已入池因子的定义必须落 admitted
+                _archive_admitted(r, name)
         print(f"\n[准入汇总] {admitted}/{len(_admit_queue)} 个因子进入候选池"
               + (f"（seed-quota 每家族 {args.seed_quota} 个）" if args.seed_quota else ""))
     else:
         print("\n[提示] 未指定 --admit，仅输出深评报告（候选池写入需 --admit）")
+
+    # [账本回写] 准入段结束 → 按候选池现状给挖掘因子补 admit
+    if (args.admit or args.admit_only) and results:
+        _sync_mining_ledger(results, "pool")
 
     print(f"\n[完成] 深评模式结束，总耗时 {time.monotonic() - _tm:.1f}s | 运行日志: {_RUN_LOG_PATH}")
     return 0
@@ -1539,6 +1660,196 @@ def _setup_run_log() -> str:
     print(f"  日志文件: {log_path}")
     print("=" * 72)
     return str(log_path)
+
+
+def _mining_t_gate(rec, t_crit: float, default_n: int = _MINING_T_DEFAULT_N):
+    """挖掘因子多重检验门：把年化 ICIR 换算成 t 值后与 Bonferroni 临界比较。
+
+    入参:
+        rec:       深评结果字典（含 name / icir_nw / result.ic_stats.ic_series）
+        t_crit:    账本给出的 Bonferroni 临界 |t|
+        default_n: 无 IC 序列（--admit-only）时的保守期数
+    出参:
+        (是否通过, t 值, 期数)；非 M_ 因子直接通过并返回 (True, nan, 0)
+    说明:
+        ic_stats 中 icir_nw = ic_mean / nw_std_series × sqrt(252)，
+        而 t = ic_mean / nw_se_of_mean = icir_nw × sqrt(n/252)。
+        两者相差一个 sqrt(n/252)，不换算就比会系统性误杀强因子。
+        门槛取 max(_MINING_T_FLOOR, t_crit)，账本未接入时仍保留 |t|≥2 兜底。
+    """
+    name = str(rec.get("name") or "")
+    if not name.startswith("M_"):
+        return True, float("nan"), 0
+    icir = rec.get("icir_nw")
+    if icir is None:
+        return False, float("nan"), 0
+    n = 0
+    series = ((rec.get("result") or {}).get("ic_stats") or {}).get("ic_series")
+    if series is not None:
+        try:
+            n = int(len(series))
+        except Exception:
+            n = 0
+    if n <= 0:
+        n = default_n
+    t = float(icir) * np.sqrt(n / _IC_ANNUAL_FACTOR)
+    passed = bool(abs(t) >= max(_MINING_T_FLOOR, float(t_crit or 0.0)))
+    return passed, t, n
+
+
+def _stash_risk_candidate(rec, t_val: float, t_crit: float, extra: dict = None) -> None:
+    """把挖掘出的 risk 家族因子写入风控备选池（不进 alpha 候选池）。
+
+    入参:
+        rec:    深评结果字典
+        t_val:  换算后的 t 值
+        t_crit: 账本 Bonferroni 临界
+        extra:  附加证据字段
+    说明:
+        risk 家族因子表达的是"风险暴露"（波动/相关性结构），语义上不是收益预测，
+        混进 alpha 候选池会让下游把风险因子当 alpha 配权。故单独留档，等风控模型消费。
+        失败只打印一行，不阻断准入主流程。
+    """
+    try:
+        p = PROJECT_ROOT / "factor_data" / "registry" / "mining_risk_candidates.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = {"updated_at": datetime.now().isoformat(timespec="seconds"), "factors": []}
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8")) or data
+            except Exception:
+                pass
+        items = {f.get("name"): f for f in (data.get("factors") or []) if isinstance(f, dict)}
+        items[rec.get("name")] = {
+            "name": rec.get("name"),
+            "expression": ((rec.get("factor_info") or {}).get("expression") or {}).get("qlib"),
+            "family": "risk",
+            "ic_mean": rec.get("ic_mean"),
+            "icir_nw": rec.get("icir_nw"),
+            "t_stat": None if t_val != t_val else round(float(t_val), 3),
+            "bonferroni_t_crit": round(float(t_crit or 0.0), 3),
+            "note": "风控备选：risk 家族挖掘因子，不参与 alpha 候选池配权",
+            "stashed_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if extra:
+            items[rec.get("name")].update(extra)
+        data["factors"] = list(items.values())
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"  [风控隔离] {rec.get('name')} → {p.name}（risk 家族不进 alpha 池）")
+    except Exception as exc:
+        print(f"  [风控隔离] {rec.get('name')} 留档失败（{exc}），已跳过入池")
+
+
+def _archive_admitted(rec, name: str) -> None:
+    """把刚入池的挖掘因子写进入池存档 mining_admitted.yaml（只增不删）。
+
+    入参:
+        rec:  深评结果字典（含 factor_info / ic_mean / icir_nw / result）
+        name: 因子名
+    说明:
+        mining_pending.yaml 每批整批覆盖，入池因子若不单独存档，表达式会随下一批消失
+        （M_D9D1045C / M_52ECEE13 曾因此丢定义）。此处按指纹幂等 upsert，重复入池不会产生副本。
+        存档失败只打印一行，不回溯回滚候选池写入。
+    """
+    try:
+        from qlworks.mining import bridge as _bridge
+        from qlworks.mining import grammar as _G
+
+        info = rec.get("factor_info") or {}
+        expr = (info.get("expression") or {}).get("qlib")
+        if not expr:
+            print(f"  [入池存档] {name} 无 expression.qlib，跳过存档")
+            return
+        node = _G.parse(expr)
+        fp = _G.fingerprint(node)
+        if _bridge.name_for(fp) != name:
+            print(f"  [入池存档] {name} 指纹不符（{_bridge.name_for(fp)}），疑似定义漂移，跳过")
+            return
+        items = [{"fingerprint": fp, "node": node,
+                  "ic": rec.get("ic_mean"), "icir": rec.get("icir_nw"),
+                  "coverage": 1.0, "win_rate": 0.5}]
+        entries = _bridge.build_entries(items, family=info.get("category"), engine="mining_random")
+        evidence = {fp: {
+            "tier": rec.get("tier"),
+            "ic_mean": rec.get("ic_mean"),
+            "icir_nw": rec.get("icir_nw"),
+            "bonferroni_t_crit": round(float(_MINING_T_CRIT or 0.0), 3),
+            "admitted_at": datetime.now().isoformat(timespec="seconds"),
+        }}
+        _bridge.upsert_admitted(entries, evidence=evidence)
+    except Exception as exc:
+        print(f"  [入池存档] {name} 失败（{exc}），候选池写入不受影响")
+
+
+def _sync_mining_ledger(results, stage: str) -> None:
+    """把深评/准入结果回写到挖掘试次账本（只处理 M_ 前缀的挖掘因子）。
+
+    入参:
+        results: 深评结果列表，元素含 name / ic_mean / icir_nw / tier
+        stage: "computed"=深评完成；"risk_stash"=risk 家族转入风控备选池；
+               "pool"=按候选池现状回填 admit
+    说明:
+        账本的状态机只有接上下游才能算出"挖了多少、活了多少"，
+        否则 N_eff 与边际发现率永远是半截数据。
+        任何异常都只打印一行，绝不阻断评测主流程。
+    """
+    try:
+        from qlworks.mining.ledger import Ledger
+        from qlworks.mining.bridge import name_for
+
+        led = Ledger()
+    except Exception as exc:  # 账本不可用不应影响评测
+        print(f"  [账本回写] 跳过（{exc}）")
+        return
+
+    pool_names = set()
+    if stage == "pool":
+        p = PROJECT_ROOT / "factor_data" / "registry" / "candidate_pool.json"
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                for f in (data.get("factors") or []):
+                    if isinstance(f, dict) and f.get("name"):
+                        pool_names.add(str(f["name"]))
+            except Exception:
+                pass
+
+    try:
+        # 全表建 名称→指纹 映射：早期批次的 to_warehouse 曾因未提交丢失，
+        # 这些因子在账本里仍是 deferred，按状态过滤会漏掉它们。
+        rows = led.conn.execute("SELECT fingerprint FROM trials").fetchall()
+        fp_of = {name_for(r["fingerprint"]): r["fingerprint"] for r in rows}
+        n = 0
+        for r in results:
+            name = str(r.get("name") or "")
+            fp = fp_of.get(name)
+            if not fp:
+                continue
+            if stage == "computed":
+                led.mark_verdict(fp, "computed", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"))
+                n += 1
+            elif stage == "risk_stash":
+                led.mark_verdict(fp, "risk_stash", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"),
+                                 risk_stash_file="mining_risk_candidates.json")
+                n += 1
+            elif name in pool_names:
+                led.mark_verdict(fp, "admit", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"))
+                n += 1
+        led.flush()
+        print(f"  [账本回写] {stage}: {n} 个挖掘因子已同步")
+    except Exception as exc:
+        print(f"  [账本回写] 失败（{exc}），不影响评测结果")
+    finally:
+        try:
+            led.close()
+        except Exception:
+            pass
 
 
 def main(argv=None):
@@ -1799,6 +2110,10 @@ def main(argv=None):
         q_str = f"参考配额 {q[0]}-{q[1]}" if q else "无配额（风控）"
         print(f"    {fam:<16s}: {cnt:3d} 个  {q_str}")
     print(f"    合计: {sum(len(v) for v in final_by_family.values())} 个")
+
+    # [账本回写] 准入段跑完后，按候选池现状给挖掘因子补 admit
+    if (args.admit or args.admit_only) and results:
+        _sync_mining_ledger(results, "pool")
 
     # 8. 输出
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")

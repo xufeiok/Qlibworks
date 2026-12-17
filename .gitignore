@@ -131,6 +131,11 @@ factor_data/registry/
 factor_data/_backup_*/
 factor_data/archive_verify/
 factor_data/factor_library/archive/*_backup_*/
+factor_data/factor_library/_archive/
+factor_data/factor_library/_archive
+
+# 因子挖掘运行时产物（账本/缓存/日志/批摘要/临时报告体量大或可再生成，不入库；代码与语法定义入库）
+factor_data/mining/
 
 # GitHub
 .github/instructions/codacy.instructions.md
