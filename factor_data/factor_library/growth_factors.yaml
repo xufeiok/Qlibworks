@@ -1,4 +1,18 @@
 # ============================================================================
+# 【已作废 · 2026-12-15 并入 quality_factors.yaml】请勿再向本文件新增因子
+# ----------------------------------------------------------------------------
+# 作废原因：growth 不是 FAMILY_DEFS 注册家族，factor_screen 的 families 循环
+#   取的是 FAMILY_DEFS 的键，本文件从未被任何一次筛选加载（--family growth
+#   会直接报"未知家族"退出），属孤儿数据。
+# 处置结果（4 条逐条判定，非整体搬迁）：
+#   revenue_growth_yoy   $tr_yoy            → 与 quality.tr_yoy 表达式重复，丢弃
+#   profit_growth_yoy    $netprofit_yoy     → 与 quality.netprofit_yoy 重复，丢弃
+#   q_revenue_growth_yoy $q_sales_yoy       → 该字段 0 标的物化，暂不并入
+#   dt_profit_growth_yoy $dt_netprofit_yoy  → 已并入 quality_factors.yaml（成长 类）
+# 备份：_archive/growth_factors_merged_20261215.yaml
+# 本文件保留原因：scripts/evaluation/backfill_warehouse_other_categories.py
+#   的 STRATEGIES 仍引用该文件名，删除会导致回填脚本读空。
+# ============================================================================
 # 【growth_factors 家族】因子统计（新增 2026-10-17）
 # ----------------------------------------------------------------------------
 # 因子总数: 4 | warehouse 缓存一一对应: 4/4 ✓

@@ -1,10 +1,10 @@
 # ============================================================================
 # 【value_factors 家族】因子统计（归档 2026-10-08）
 # ----------------------------------------------------------------------------
-# 因子总数: 4 | warehouse 缓存一一对应: 4/4 ✓
+# 因子总数: 6 | warehouse 缓存一一对应: 6/6 ✓
 # 子类构成:
-  #   价值  ×4
-  #   dv_ttm pb_lf pe_ttm ps_ttm
+  #   价值  ×6
+  #   dv_ttm pb_lf pe_ttm ps_ttm ep_ind_neutral pb_mrq
 # 家族口径: 日频滚动 | 均值回归 | 风格依赖强，需控行业市值暴露
 # 排列规则: 因子按 category 分组排列，组内按名称排序；条目间空 1 行
 # ============================================================================
@@ -36,6 +36,20 @@ factors:
   meaning: 市净率（LF）。反映股价相对最新净资产的溢价。
   usage_scenario: 金融、周期等重资产行业，全市场价值选股。
   strategy_hint: 通常作为负向因子，在行业轮动或小市值估值过滤中使用。
+
+- name: pb_mrq
+  category: 价值
+  expression:
+    qlib: $pb_mrq
+    duckdb: close / bps
+  meaning: 市净率（MRQ/PIT）。close(T) / 最近一期 ann_date < T 的财务 BPS；分母只用 T 日决策前已公告的财报。
+  usage_scenario: 需要严格 PIT 的价值选股、月频多因子；替代仅有 trade_date 的 pb_lf。
+  strategy_hint: 通常作为负向因子；过滤 bps>0、end_date<=T、报告期距 T<=200 天，避免陈旧净资产和负净资产失真。
+  # [2026-12-16 标记停用] $pb_mrq 在 qlib_data/features 下无任何 bin（0 个标的），
+  # 挖掘器的 field_registry 也未登记该字段 → 表达式无法求值，属"引用不存在字段"的死条目。
+  # 若将来需要 PIT 口径 PB，应先物化 $pb_mrq 并登记 registry，再把 status 改回 admitted。
+  status: disabled
+  disabled_reason: 字段未物化，qlib bin 缺失，表达式不可求值
 
 - name: pe_ttm
   category: 价值

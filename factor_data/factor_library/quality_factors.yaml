@@ -1,13 +1,13 @@
 # ============================================================================
 # 【quality_factors 家族】因子统计（归档 2026-10-08）
 # ----------------------------------------------------------------------------
-# 因子总数: 11 | warehouse 缓存一一对应: 11/11 ✓
+# 因子总数: 14 | warehouse 缓存一一对应: 14/14 ✓
 # 子类构成:
-  #   质量  ×8
+  #   质量  ×10
   #   current_ratio debt_to_assets grossprofit_margin inv_turn netprofit_margin ocf_to_netprofit
-  #   roa_ttm roe_ttm
-  #   成长  ×3
-  #   basic_eps_yoy netprofit_yoy tr_yoy
+  #   roa_ttm roe_ttm gross_margin_chg_4q accruals_sloan
+  #   成长  ×4
+  #   basic_eps_yoy netprofit_yoy tr_yoy dt_profit_growth_yoy
 # 家族口径: 季度更新 | 信号慢噪声低 | 半衰期6-12月 | 策略底仓
 # 排列规则: 因子按 category 分组排列，组内按名称排序；条目间空 1 行
 # ============================================================================
@@ -134,5 +134,16 @@ factors:
   expression:
     qlib: 'CH: (n_income - n_cashflow_act) / total_assets'
   meaning: Sloan应计利润。(净利润-经营现金流)/总资产。应计高=利润含金量低。
-  usage_scenario: 识别利润质量，Sloan(1996)经典因子：应计高的公司未来收益低。
+  usage_scenario: 识别利润质量，Sloan(1996)经典因子：应计高的公司未来收益跑输。
   strategy_hint: 反向因子（应计高=利润质量差=未来跑输），季度频。
+
+- name: dt_profit_growth_yoy
+  category: 成长
+  expression:
+    qlib: $dt_netprofit_yoy
+  meaning: 扣非净利润同比增长率。剔除非经常性损益后的真实盈利增长。
+  usage_scenario: 识别主业真实成长性，剔除卖资产/政府补贴等一次性收益。
+  strategy_hint: 正向因子（扣非高增=主业真实成长），季度频。
+  # [2026-12-15 并入] 原属 growth_factors.yaml。该家族未在 FAMILY_DEFS 注册，
+  # 4 条中 2 条与 tr_yoy/netprofit_yoy 表达式重复、1 条 $q_sales_yoy 未物化，
+  # 仅本条既有独立信息又已物化（3300 标的），故并入 quality 统一走该族门槛。
