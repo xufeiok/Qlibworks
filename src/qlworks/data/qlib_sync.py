@@ -302,23 +302,34 @@ class QlibSynchronizer:
                 return ds.split(' ')[0]
             return ds
 
+        def _iter_valid_rows(slist):
+            for s in slist:
+                list_d, delist_d = all_stocks[s]
+                list_d = _fmt_date(list_d)
+                delist_d = _fmt_date(delist_d)
+                if delist_d in ('1970-01-01', ''):
+                    delist_d = '9999-12-31'
+                if list_d in ('1970-01-01', ''):
+                    list_d = '2010-01-01'
+                if list_d > delist_d:
+                    continue
+                yield s, list_d, delist_d
+
         sh = sorted(c for c in all_stocks if c.upper().endswith('.SH'))
         sz = sorted(c for c in all_stocks if c.upper().endswith('.SZ'))
 
         for slist, fname in [(sh + sz, "all.txt"), (sh, "all_sh.txt"), (sz, "all_sz.txt")]:
+            rows = list(_iter_valid_rows(slist))
             file_path = self.instruments_dir / fname
             with open(file_path, 'w') as f:
-                for s in slist:
-                    list_d, delist_d = all_stocks[s]
-                    list_d = _fmt_date(list_d)
-                    delist_d = _fmt_date(delist_d)
-                    if delist_d in ('1970-01-01', ''):
-                        delist_d = '9999-12-31'
-                    if list_d in ('1970-01-01', ''):
-                        list_d = '2010-01-01'
+                for s, list_d, delist_d in rows:
                     f.write(f"{s}\t{list_d}\t{delist_d}\n")
-            dcount = sum(1 for c in slist if all_stocks.get(c, ['', '9999-12-31'])[1] not in ('9999-12-31', '1970-01-01'))
-            print(f"    {fname}: {len(slist)} 只（含 {dcount} 只退市股）")
+            dcount = sum(
+                1 for _, _, delist_d in rows
+                if delist_d not in ('9999-12-31', '1970-01-01')
+            )
+            skipped = len(slist) - len(rows)
+            print(f"    {fname}: {len(rows)} 只（含 {dcount} 只退市股，跳过 {skipped} 只无效区间）")
     
     def _get_main_board_stocks(self) -> List[str]:
         """
