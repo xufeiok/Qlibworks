@@ -338,3 +338,12 @@ def test_factor_screen_pre_admit_cli_default_on_with_opt_out():
     # 保证显式关闭时整段不执行（不加载面板、不算同质）
     assert "if _pre_admit_on and _admit_queue:" in src
     assert "enabled=_pre_admit_on" in src
+
+
+def test_factor_screen_primes_scratch_before_pre_admit_audit():
+    """准入前审计前必须先把 scratch 候选序列注入缓存，避免相关矩阵为空误拦截。"""
+    src = (ROOT / "scripts" / "training" / "factor_screen.py").read_text(encoding="utf-8")
+    pre_idx = src.index("if _pre_admit_on and _admit_queue:")
+    apply_idx = src.index("_apply_pre_admit(", pre_idx)
+
+    assert "_prime_scratch_admission_cache(" in src[pre_idx:apply_idx]

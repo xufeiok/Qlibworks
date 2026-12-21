@@ -1731,6 +1731,16 @@ def _run_deep_eval_mode(args, cfg):
                         "family": str(_fi.get("category") or ""),
                     })
 
+                # 准入前同质审计也必须看到本次深评的 scratch 序列；
+                # 否则新候选尚未物化到 warehouse，相关矩阵为空会被 fail-closed 误拦。
+                for _r in _admit_queue:
+                    _fi = dict(_r.get("factor_info") or {})
+                    _prime_scratch_admission_cache(
+                        _r,
+                        str(_r.get("name") or ""),
+                        _deep_eval.factor_label_horizon(_fi),
+                    )
+
                 def _homogeneity_fn(names, horizon, _ccm=_ccm):
                     """同周期组内最大 |corr|：与准入第一关同一实现（RankIC 相关矩阵）。"""
                     _win = _admission_window_for(horizon)
