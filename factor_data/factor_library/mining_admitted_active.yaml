@@ -810,6 +810,168 @@ factors:
   status: admitted
   sub_category: mining_promote
   version: 0.1-auto
+- category: 自动挖掘-quality
+  data_source: qlib
+  expression:
+    qlib: Mean((Log(Cov($roa, $close, 5)) * Log($turnover_rate)), 250)
+  logic:
+    expected_direction: positive
+    return_source: close
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：Mean((Log(Cov($roa, $close, 5)) * Log($turnover_rate)), 250)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-22T06:36:36'
+      bonferroni_t_crit: 3.359
+      ic_mean: 0.059534
+      icir_nw: 2.6975
+      tier: satellite
+    depth: 5
+    engine: promote
+    family_inferred: quality
+    fast_coverage: 1.0
+    fast_ic: 0.05953
+    fast_ic_5d: null
+    fast_icir: 2.6975
+    fast_win_rate: 0.5
+    fingerprint: 82904b5a017c7516
+    horizon_profile:
+      best_horizon: 10
+      evaluated:
+      - horizon: 5
+        ic_mean: 0.036
+        icir_nw: 3.6556
+        n_independent_periods: 243.0
+        n_obs: 1215
+        positive_ic_ratio: 0.6658
+        status: ok
+      - horizon: 10
+        ic_mean: 0.04712
+        icir_nw: 3.6789
+        n_independent_periods: 121.5
+        n_obs: 1215
+        positive_ic_ratio: 0.7235
+        status: ok
+      - horizon: 20
+        ic_mean: 0.061804
+        icir_nw: 3.5232
+        n_independent_periods: 60.8
+        n_obs: 1215
+        positive_ic_ratio: 0.7819
+        status: ok
+      - horizon: 40
+        ic_mean: 0.079004
+        icir_nw: 3.1768
+        n_independent_periods: 30.4
+        n_obs: 1215
+        positive_ic_ratio: 0.8379
+        status: ok
+      - horizon: 60
+        ic_mean: 0.092196
+        icir_nw: 3.1551
+        n_independent_periods: 20.2
+        n_obs: 1215
+        positive_ic_ratio: 0.9021
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 10
+      suggested_rebalance_days: 10
+    label_horizon: 20
+    nodes: 10
+    suggested_rebalance_days: 10
+  name: M_82904B5A
+  parameters:
+    freq: daily
+    label_horizon: 20
+    lookback: 250
+    suggested_rebalance_days: 10
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-sentiment
+  data_source: qlib
+  expression:
+    qlib: (Kurt($rzye, 250) / ($circ_mv / $amount))
+  logic:
+    expected_direction: positive
+    return_source: amount
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：(Kurt($rzye, 250) / ($circ_mv / $amount))
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-22T06:44:04'
+      bonferroni_t_crit: 3.359
+      ic_mean: 0.037706
+      icir_nw: 4.9968
+      tier: satellite
+    depth: 3
+    engine: promote
+    family_inferred: sentiment
+    fast_coverage: 1.0
+    fast_ic: 0.03771
+    fast_ic_5d: null
+    fast_icir: 4.9968
+    fast_win_rate: 0.5
+    fingerprint: 468d2164fcb92dec
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: 0.045019
+        icir_nw: 6.7933
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.8022
+        status: ok
+      - horizon: 10
+        ic_mean: 0.054679
+        icir_nw: 6.2697
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.8544
+        status: ok
+      - horizon: 20
+        ic_mean: 0.065241
+        icir_nw: 5.3053
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.9135
+        status: ok
+      - horizon: 40
+        ic_mean: 0.076875
+        icir_nw: 4.9469
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.9327
+        status: ok
+      - horizon: 60
+        ic_mean: 0.082717
+        icir_nw: 4.8371
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.9615
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 7
+    suggested_rebalance_days: 5
+  name: M_468D2164
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 250
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
 strategy_name_cn: 自动挖掘已入池因子存档
 description: 【归档兼容投影·active 版】仅含 status=admitted 的因子定义；训练与下游仍以 factor_data/factor_sets/mining_admitted_h<horizon>.json
   为准。
