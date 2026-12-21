@@ -160,3 +160,19 @@ def test_quarantine_skips_factors_not_in_pool(tmp_path, audit_mod, monkeypatch):
     )
     assert {f["name"] for f in pool["factors"]} == {bad, good}
     assert not list((root / "factor_data" / "registry").glob("candidate_pool.json.bak_*"))
+
+
+def test_harden_stdout_encoding_sets_replace(audit_mod, monkeypatch):
+    """Windows GBK 控制台打印审计报告中的特殊符号时不得因编码错误中断。"""
+    class _FakeStdout:
+        errors = "strict"
+
+        def reconfigure(self, **kwargs):
+            self.errors = kwargs.get("errors", self.errors)
+
+    fake = _FakeStdout()
+    monkeypatch.setattr(audit_mod.sys, "stdout", fake)
+
+    audit_mod._harden_stdout_encoding()
+
+    assert fake.errors == "replace"

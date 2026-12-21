@@ -1075,7 +1075,19 @@ def quarantine_failed_factors(entries: dict[str, dict]) -> list[str]:
     return todo
 
 
+def _harden_stdout_encoding() -> None:
+    """避免 Windows GBK 控制台打印报告中的特殊符号时抛出编码错误。"""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if not callable(reconfigure):
+        return
+    try:
+        reconfigure(errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def main(argv=None) -> int:
+    _harden_stdout_encoding()
     parser = argparse.ArgumentParser(description="入池挖掘因子三项审计（暴露/同质/2023+样本外）")
     parser.add_argument("--skip-exposure", action="store_true", help="跳过价格暴露审计")
     parser.add_argument("--skip-homogeneity", action="store_true", help="跳过同质相关审计")
