@@ -400,6 +400,8 @@ class EnhancedQlibStrategy(bt.Strategy):
                             'stop_loss': stop_price,
                             'stop_order': None,
                             'tp_triggered': False,
+                            # 移动止盈"武装"标志：任一日浮盈超过阈值后永久置位（见 check_risk_control）
+                            'armed': False,
                         }
                         self.log(f"  [{d._name}] 建立风控追踪 | 止损价: {stop_price:.4f}")
                         
@@ -509,13 +511,18 @@ class EnhancedQlibStrategy(bt.Strategy):
                     self.log(f"!!! [{d._name}] 触发止损 !!! low {low_price:.4f} <= {state['stop_loss']:.4f}")
                     del self.trade_states[d]
                     continue
-                    
-                # 检查移动止盈
+
+                # 检查移动止盈（峰值武装式状态机）
                 if self.p.trailing_stop:
                     current_profit_pct = (current_price - state['entry_price']) / state['entry_price']
                     current_pullback = (state['max_high'] - current_price) / state['max_high']
-                    
-                    if current_profit_pct > self.p.trailing_start_pct and current_pullback > self.p.trailing_callback_pct:
+
+                    # 武装：任一日收盘浮盈超过阈值即永久置位，此后浮盈回落也不撤销
+                    if current_profit_pct > self.p.trailing_start_pct:
+                        state['armed'] = True
+
+                    # 已武装后，任一日回撤超过阈值即触发（不再要求同日同时满足）
+                    if state.get('armed') and current_pullback > self.p.trailing_callback_pct:
                         if not state['tp_triggered']:
                             sell_size = pos.size * self.p.take_profit_pct
                             current_pos = self.getposition(d).size
