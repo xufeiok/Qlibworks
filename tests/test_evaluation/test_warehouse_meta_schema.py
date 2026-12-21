@@ -253,6 +253,73 @@ def test_compact_warehouse_only_keeps_protected_data(tmp_path):
     assert status_map["M_DROP"]["data_retained"] is False
 
 
+def test_reconcile_warehouse_status_covers_all_warehouse_dirs(tmp_path):
+    """仓库状态快照应覆盖所有因子目录，并保留已有统计字段。"""
+    store = _store(tmp_path)
+    store.save_warehouse_frame("M_DATA", _tiny_frame())
+    status_path = tmp_path / "factor_data" / "warehouse_status.json"
+    status_path.write_text(
+        json.dumps({
+            "M_DATA": {
+                "status": "ok",
+                "null_count": 1,
+                "zero_count": 2,
+                "valid_count": 7,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    meta_dir = store.warehouse_dir / "AlphaMETA"
+    meta_dir.mkdir()
+    (meta_dir / "meta.json").write_text(
+        json.dumps({
+            "storage_state": "metadata_only",
+            "data_retained": False,
+            "data_range": {
+                "years": [2020],
+                "first_date": "2020-01-02",
+                "last_date": "2020-01-08",
+                "total_records": 5,
+            },
+            "archived_data_bytes": 1234,
+            "data_removed_at": "2026-12-19 20:21:00",
+        }),
+        encoding="utf-8",
+    )
+    (store.warehouse_dir / "M_EMPTY").mkdir()
+
+    store.reconcile_warehouse_status(write=True)
+
+    status_map = json.loads(status_path.read_text(encoding="utf-8"))
+    assert sorted(status_map) == ["AlphaMETA", "M_DATA", "M_EMPTY"]
+    assert status_map["M_DATA"]["status"] == "ok"
+    assert status_map["M_DATA"]["data_retained"] is True
+    assert status_map["M_DATA"]["years"] == [2020]
+    assert status_map["M_DATA"]["total_records"] == 5
+    assert status_map["M_DATA"]["null_count"] == 1
+    assert status_map["AlphaMETA"]["status"] == "metadata_only"
+    assert status_map["AlphaMETA"]["data_retained"] is False
+    assert status_map["AlphaMETA"]["archived_data_bytes"] == 1234
+    assert status_map["AlphaMETA"]["archived_at"] == "2026-12-19 20:21:00"
+    assert status_map["M_EMPTY"]["status"] == "empty"
+    assert status_map["M_EMPTY"]["data_retained"] is False
+
+
+def test_save_warehouse_frame_updates_warehouse_status(tmp_path):
+    """新写入 warehouse 的因子应同步出现在状态快照中。"""
+    store = _store(tmp_path)
+
+    store.save_warehouse_frame("M_NEW", _tiny_frame())
+
+    status_path = tmp_path / "factor_data" / "warehouse_status.json"
+    assert status_path.exists()
+    status_map = json.loads(status_path.read_text(encoding="utf-8"))
+    assert status_map["M_NEW"]["status"] == "ok"
+    assert status_map["M_NEW"]["data_retained"] is True
+    assert status_map["M_NEW"]["total_records"] == 5
+
+
 def test_scratch_ttl_cleanup(tmp_path, monkeypatch):
     """超过 TTL 的深评临时数据应可被清理。"""
     store = _store(tmp_path)

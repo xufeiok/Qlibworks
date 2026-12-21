@@ -196,12 +196,10 @@ def _inject_yaml_meta(store, factors):
 def show_warehouse_status(store):
     """显示仓库状态：读取 parquet 数据，计算详细统计，输出 JSON。"""
     factors = store.list_warehouse_factors()
+    out_path = store.warehouse_dir.parent / "warehouse_status.json"
     if not factors:
-        print("\n  仓库为空，请先运行 --all 批量计算。")
-        # 仍然输出空 JSON
-        out_path = store.warehouse_dir.parent / "warehouse_status.json"
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({}, f, ensure_ascii=False, indent=2)
+        print("\n  仓库暂无可保留数据的因子，生成全目录状态快照...")
+        store.reconcile_warehouse_status(write=True)
         print(f"\n  仓库状态已保存至: {out_path}")
         return
 
@@ -317,10 +315,8 @@ def show_warehouse_status(store):
     print(f"  {'合计':28s} {'':28s} {total_records:>10,} {total_null:>10,} {total_zero:>10,} {total_valid:>10,}")
     print(f"\n  共 {total_factors} 个因子，总计 {total_records:,} 条记录")
 
-    # 输出 JSON
-    out_path = store.warehouse_dir.parent / "warehouse_status.json"
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    # 保留现有 metadata_only 记录，并补齐所有 warehouse 目录
+    store.reconcile_warehouse_status(records=result, write=True)
     print(f"\n  仓库状态已保存至: {out_path}")
 
 

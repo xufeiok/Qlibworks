@@ -420,6 +420,40 @@ class FactorStore:
                 return json.load(f)
         return None
 
+    def reconcile_warehouse_status(
+        self,
+        *,
+        records: Optional[Dict[str, dict]] = None,
+        write: bool = True,
+    ) -> Dict[str, dict]:
+        """按仓库实际目录重建状态快照，合并已有明细统计。"""
+        status_path = self._warehouse_status_path()
+        existing: Dict[str, dict] = {}
+        if status_path.exists():
+            try:
+                loaded = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+
+        computed = records or {}
+        status_map: Dict[str, dict] = {}
+        for folder in sorted(self.warehouse_dir.iterdir()):
+            if not folder.is_dir():
+                continue
+            name = folder.name
+            base = existing.get(name)
+            record = dict(base) if isinstance(base, dict) else {}
+            detail = computed.get(name)
+            if isinstance(detail, dict):
+                record.update(detail)
+            status_map[name] = self._build_warehouse_status_record(name, record)
+
+        if write:
+            _atomic_write_json(status_path, status_map)
+        return status_map
+
     def get_warehouse_years(self, name: str) -> List[int]:
         """获取仓库中某个因子已有的年份列表。
 
@@ -481,6 +515,7 @@ class FactorStore:
 
         p = self._warehouse_meta_path(name)
         _atomic_write_json(p, meta)
+        self._update_warehouse_status_entry(name)
 
         logger.info(f"[仓库] 已注入 YAML 元数据到 {name}")
 
@@ -1593,6 +1628,7 @@ class FactorStore:
         combined = combined.sort_index()
         self._write_warehouse_data(name, combined)
         self._update_warehouse_meta(name, semantic_meta=semantic_meta)
+        self._update_warehouse_status_entry(name)
 
         years = combined.index.get_level_values("datetime").year
         return {int(y): int((years == y).sum()) for y in sorted(set(years))}
@@ -1845,9 +1881,89 @@ class FactorStore:
     def _warehouse_meta_path(self, name: str) -> Path:
         return self._warehouse_dir(name) / "meta.json"
 
+    def _warehouse_status_path(self) -> Path:
+        return self.warehouse_dir.parent / "warehouse_status.json"
+
     def _warehouse_data_path(self, name: str) -> Path:
         """单文件仓库的数据文件路径。"""
         return self._warehouse_dir(name) / _WAREHOUSE_DATA_FILE
+
+    def _build_warehouse_status_record(
+        self,
+        name: str,
+        existing: Optional[dict] = None,
+    ) -> dict:
+        """按目录、meta 与 data.parquet 实际状态构造单因子状态记录。"""
+        folder = self._warehouse_dir(name)
+        meta = self.get_warehouse_meta(name) or {}
+        has_data = self._warehouse_data_path(name).exists()
+        has_meta = self._warehouse_meta_path(name).exists()
+        if has_data:
+            status = "ok"
+        elif has_meta:
+            status = "metadata_only"
+        else:
+            status = "empty"
+
+        record = dict(existing or {})
+        record["status"] = status
+        record["data_retained"] = bool(has_data)
+        if has_data:
+            record.pop("archived_data_bytes", None)
+            record.pop("archived_at", None)
+
+        data_range = meta.get("data_range") or {}
+        years = data_range.get("years")
+        if years:
+            record["years"] = sorted(int(y) for y in years)
+        else:
+            record["years"] = record.get("years") or []
+        record["start_date"] = (
+            data_range.get("first_date")
+            or record.get("start_date")
+            or ""
+        )
+        record["end_date"] = (
+            data_range.get("last_date")
+            or record.get("end_date")
+            or ""
+        )
+        total_records = data_range.get("total_records")
+        if total_records is None:
+            total_records = record.get("total_records", 0)
+        record["total_records"] = int(total_records or 0)
+
+        if not has_data:
+            archived_bytes = meta.get("archived_data_bytes")
+            if archived_bytes is None:
+                archived_bytes = record.get("archived_data_bytes")
+            if archived_bytes is not None:
+                record["archived_data_bytes"] = int(archived_bytes)
+            archived_at = meta.get("data_removed_at") or record.get("archived_at")
+            if archived_at:
+                record["archived_at"] = archived_at
+        return record
+
+    def _update_warehouse_status_entry(self, name: str) -> None:
+        """增量刷新单因子状态；状态文件缺失或损坏时改为全量重建。"""
+        if not self._warehouse_dir(name).is_dir():
+            return
+        status_path = self._warehouse_status_path()
+        if not status_path.exists():
+            self.reconcile_warehouse_status(write=True)
+            return
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("warehouse_status.json 顶层不是对象")
+        except Exception:
+            self.reconcile_warehouse_status(write=True)
+            return
+
+        existing = loaded.get(name)
+        base = existing if isinstance(existing, dict) else {}
+        loaded[name] = self._build_warehouse_status_record(name, base)
+        _atomic_write_json(status_path, dict(sorted(loaded.items())))
 
     def _load_warehouse_data(
         self,
