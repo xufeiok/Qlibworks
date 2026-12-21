@@ -58,6 +58,7 @@ from qlworks.evaluation.selector import (
 )
 from qlworks.features.dataset import build_custom_feature_cache
 from qlworks.config import QLIB_DATA_DIR
+from qlworks.evaluation.screen_output import _Tee
 from qlworks.pipeline_config import (
     LABEL_EXPR, LABEL_NAME, INSTRUMENTS, START_TIME, END_TIME,
     REDUNDANCY_THRESHOLD, ICIR_WINDOW, ICIR_KEEP_RATIO, TOP_K,
@@ -361,23 +362,6 @@ def _screening_config_from(cfg: dict) -> dict:
             "redundancy_threshold", "redundancy_method",
             "correction_alpha", "correction_method"]
     return {k: cfg[k] for k in keys if k in cfg}
-
-
-class _Tee:
-    """同时输出到终端与日志文件（Windows 终端 stdout 捕获不可靠，日志文件为准）。"""
-
-    def __init__(self, *streams):
-        self.streams = streams
-
-    def write(self, data):
-        for s in self.streams:
-            s.write(data)
-            s.flush()          # 逐行落盘，避免缓冲丢失
-        return len(data)
-
-    def flush(self):
-        for s in self.streams:
-            s.flush()
 
 
 # ─────────────────────────── 分年度 IC 报告 ───────────────────────────
