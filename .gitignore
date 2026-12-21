@@ -39,6 +39,9 @@ _add_debug.py
 _*.py
 # 例外：包初始化文件不被上面的 `_*.py` 误伤
 !__init__.py
+# NautilusTrader 回测子进程入口依赖固定下划线命名，需纳入版本库
+!src/qlworks/backtest/nautilus_side/_runner_entry.py
+!src/qlworks/backtest/nautilus_side/_strategy.py
 
 # 运行日志与临时输出
 *.log

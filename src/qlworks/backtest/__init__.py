@@ -12,10 +12,12 @@ if bt_superplot_dir not in sys.path:
 
 from .bt_strategy import QlibPandasData, EnhancedQlibStrategy
 from .bt_runner import run_qlib_backtrader, run_duckdb_backtrader
+from .nautilus_bridge import run_qlib_nautilus
 
 __all__ = [
     'QlibPandasData',
     'EnhancedQlibStrategy',
     'run_qlib_backtrader',
-    'run_duckdb_backtrader'
+    'run_duckdb_backtrader',
+    'run_qlib_nautilus'
 ]

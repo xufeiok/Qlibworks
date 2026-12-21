@@ -361,10 +361,15 @@ def run_qlib_backtrader(
     output_dir='./bt_output',
     start_date=None,
     end_date=None,
-    result_file_name='backtest_result.json'
+    result_file_name='backtest_result.json',
+    engine=None,
 ):
     """
-    运行基于 Qlib 预测结果的 Backtrader 回测，并支持上传至 SuperPlotView 前端。
+    运行基于 Qlib 预测结果的回测（默认 Backtrader，可切换 NautilusTrader）。
+
+    引擎切换:
+        engine 参数或环境变量 BACKTEST_ENGINE 取 'nautilus' 时，走 NautilusTrader 2.x
+        子进程后端（见 nautilus_bridge.py），其余取值保持 Backtrader 行为不变。
 
     参数:
         pred_df: Qlib 预测结果，必须包含 MultiIndex ['datetime', 'instrument'] 和一列名为 'score'
@@ -380,7 +385,31 @@ def run_qlib_backtrader(
         start_date: 回测起始日期，若不指定则从 pred_df 推断
         end_date: 回测结束日期，若不指定则从 pred_df 推断
         result_file_name: 双前端通用回测 JSON 的文件名
+        engine: 回测引擎，'backtrader'（默认）或 'nautilus'
     """
+
+    # ==================== 引擎分发 ====================
+    engine_name = str(engine or os.environ.get('BACKTEST_ENGINE') or 'backtrader').strip().lower()
+    if engine_name in ('nautilus', 'nautilus_trader', 'nt'):
+        if strategy_class is not EnhancedQlibStrategy:
+            print(f"  [Nautilus] 警告: 策略类 {getattr(strategy_class, '__name__', strategy_class)} "
+                  f"未移植到 Nautilus 后端，将使用等价的 EnhancedQlibNautilusStrategy 逻辑")
+        from .nautilus_bridge import run_qlib_nautilus
+        return run_qlib_nautilus(
+            pred_df=pred_df,
+            price_df_dict=price_df_dict,
+            benchmark_df=benchmark_df,
+            strategy_params=strategy_params,
+            initial_cash=initial_cash,
+            commission=commission,
+            stamp_duty=stamp_duty,
+            set_slippage_perc=set_slippage_perc,
+            timeframe_label=timeframe_label,
+            output_dir=output_dir,
+            start_date=start_date,
+            end_date=end_date,
+            result_file_name=result_file_name,
+        )
 
     # 确定回测日期范围（使用预测数据中的实际交易日，避免引入非交易日的 NaN）
     full_calendar = pred_df.index.get_level_values('datetime').unique().sort_values()
