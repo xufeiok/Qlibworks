@@ -2,11 +2,11 @@
   "_meta": {
     "set_version": "mining_admitted_h5",
     "horizon": "h5",
-    "count": 7,
-    "updated_at": "2026-12-21T22:13:42",
+    "count": 8,
+    "updated_at": "2026-12-22T06:46:32",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
-    "audit_registry_updated_at": "2026-12-21T22:13:42",
+    "audit_registry_updated_at": "2026-12-22T06:46:32",
     "audit_registry_oos_end": "2026-12-11",
     "audit_skipped": [],
     "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
@@ -47,7 +47,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.542)"
         ],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -83,7 +83,7 @@
         "oos_decay": 1.0378,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -121,7 +121,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -159,7 +159,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.518)"
         ],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -197,7 +197,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.515)"
         ],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -233,7 +233,7 @@
         "oos_decay": 1.0363,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
       }
     },
     {
@@ -271,7 +271,45 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-21T22:13:42"
+        "audited_at": "2026-12-22T06:46:32"
+      }
+    },
+    {
+      "name": "M_468D2164",
+      "category": "sentiment",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "positive",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": 4.9968,
+      "expression": "(Kurt($rzye, 250) / ($circ_mv / $amount))",
+      "meaning": "自动生成表达式：(Kurt($rzye, 250) / ($circ_mv / $amount))",
+      "admitted_at": "2026-12-22T06:43:32",
+      "_metrics": {
+        "ic_mean": 0.037706,
+        "icir_nw": 4.9968
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.003797325665221552,
+        "resid_keep": 0.9754018838818935,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8417279518828172,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.5793,
+        "oos_status": "通过",
+        "oos_ic": 0.035764,
+        "oos_icir_nw": 5.1312,
+        "oos_t_nw": 9.921,
+        "oos_decay": 0.9485,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.579)"
+        ],
+        "audited_at": "2026-12-22T06:46:32"
       }
     }
   ]
