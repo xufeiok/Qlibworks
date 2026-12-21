@@ -1,0 +1,66 @@
+{
+  "_meta": {
+    "set_version": "custom_combo_reversal_value_v1",
+    "updated_at": "2026-11-29",
+    "description": "反转+价值混合因子组合（5 个）：Alpha132 / Alpha70 / MIN60 / VOL_REV / pb_lf；4 个量价反转类（momentum_price_factors.yaml）+ 1 个价值类（value_factors.yaml），截至 2026-11-27 看板评测结论均为「近期有效」。",
+    "note": "name 为因子库/warehouse 实际可用名；alias 与看板展示名一致。category 直接写标准家族名，供组合层配额使用（YAML 子类：Alpha132/Alpha70=量价形态，MIN60=滚动统计，VOL_REV=动量与反转，统一并入 momentum_price 家族；pb_lf=价值 → value 家族）。指标口径来自 plans/factor_eval/<name>.json：market=主板、start=2020-01-01、period=20 交易日、标签=未来 20 交易日收益；latest_ric=全期 Rank IC 均值、latest_icir=全期 Rank ICIR、direction=walk-forward 训练符号（-1 表示原始因子值方向需取反）、ic_best_lag=decay 中 Rank IC 最强的持有期（5 个因子均为 20 日）、conclusion=评测结论标签。warehouse 覆盖：Alpha132/Alpha70/MIN60/pb_lf 为 2020-01-02 ~ 2026-11-27，VOL_REV 为 2010-01-04 ~ 2026-11-27。",
+    "rebalance_hint": "5 个因子 decay 最佳持有期均为 20 日，周频（T+5）并非最优匹配；本次仍按用户要求做周频训练与回测。"
+  },
+  "factors": [
+    {
+      "name": "Alpha70",
+      "alias": "Alpha70",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.7086,
+      "latest_ric": 0.1122,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "Alpha132",
+      "alias": "Alpha132",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.5882,
+      "latest_ric": 0.1031,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "MIN60",
+      "alias": "MIN60",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.5609,
+      "latest_ric": 0.0965,
+      "direction": 1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "VOL_REV",
+      "alias": "VOL_REV",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.4132,
+      "latest_ric": 0.0922,
+      "direction": 1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "pb_lf",
+      "alias": "PB_LF",
+      "category": "value",
+      "status": "admitted",
+      "latest_icir": 0.3659,
+      "latest_ric": 0.0606,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "_meta": {
+    "set_version": "custom_combo_monthly_v1",
+    "updated_at": "2026-11-24",
+    "description": "月度调仓多因子组合（10 个）：momentum_price 3 + value 2 + volatility 1 + momentum 1 + short_rev 1 + quality 1 + liquidity 1；面向未来 20 个交易日（约 1 个月）收益预测。",
+    "note": "选型流程：warehouse 全量因子按覆盖率>=0.9、PIT 合规初筛 → 62 个月末截面 Rank IC/ICIR（标签=未来 20 交易日收益，2020-02~2026-10）排序 → 34 个月末截面 Spearman 相关去冗余（组合内两两 |corr|<0.55）→ 家族均衡配额。latest_icir 为本口径月度 Rank ICIR（带符号，按原始因子值方向）：Alpha161/pb_lf/MOM_skip1m 为负、其余为正，训练时由模型自行学习符号。name 均为 factor_library 与 warehouse 实际可用名，全部落在 momentum_price/value/quality/risk 四个 YAML 内，可直接被 train_linear/train_icir/train_tree 的 factor_set 引用；roe_ttm 月度 ICIR 接近 0，仅作质量风格锚点，树模型可自动降权；资金情绪类因子未纳入，以保证与上述脚本的 factor_files 兼容。"
+  },
+  "factors": [
+    {
+      "name": "Alpha161",
+      "alias": "Alpha161",
+      "category": "volatility",
+      "status": "admitted",
+      "latest_icir": -2.019
+    },
+    {
+      "name": "pb_lf",
+      "alias": "pb_lf",
+      "category": "value",
+      "status": "admitted",
+      "latest_icir": -1.792
+    },
+    {
+      "name": "Alpha42",
+      "alias": "Alpha42",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 1.763
+    },
+    {
+      "name": "illiquidity_amihud",
+      "alias": "illiquidity_amihud",
+      "category": "liquidity",
+      "status": "admitted",
+      "latest_icir": 1.623
+    },
+    {
+      "name": "Alpha157",
+      "alias": "Alpha157",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 1.278
+    },
+    {
+      "name": "MOM_skip1m",
+      "alias": "MOM_skip1m",
+      "category": "momentum",
+      "status": "admitted",
+      "latest_icir": -0.96
+    },
+    {
+      "name": "MIN60",
+      "alias": "MIN60",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.765
+    },
+    {
+      "name": "ep_ind_neutral",
+      "alias": "ep_ind_neutral",
+      "category": "value",
+      "status": "admitted",
+      "latest_icir": 0.562
+    },
+    {
+      "name": "STR_20d",
+      "alias": "STR_20d",
+      "category": "short_rev",
+      "status": "admitted",
+      "latest_icir": 0.444
+    },
+    {
+      "name": "roe_ttm",
+      "alias": "roe_ttm",
+      "category": "quality",
+      "status": "admitted",
+      "latest_icir": 0.092
+    }
+  ]
+}

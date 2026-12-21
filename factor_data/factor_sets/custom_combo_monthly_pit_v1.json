@@ -1,0 +1,91 @@
+{
+  "_meta": {
+    "set_version": "custom_combo_monthly_pit_v1",
+    "updated_at": "2026-11-30",
+    "description": "月频核心 6 因子 strict-PIT 版本：Alpha132 / Alpha174 / MIN60 / VOL_REV / pb_mrq / MOM_12m。用 pb_mrq 替换缺少公告日证据的 pb_lf，其余权重保持不变。",
+    "note": "pb_mrq 口径：close(T) / 最近一期 ann_date < T 的财务 BPS；过滤 bps>0、end_date<=T、报告期距 T<=200 天，pit_flag=verified。权重：Alpha132 25% / Alpha174 15% / MIN60 15% / VOL_REV 20% / pb_mrq 15% / MOM_12m 10%。指标来自 plans/factor_eval/*.json：market=主板、start=2020-01-01、period=20 交易日、标签=未来 20 交易日收益、82 个调仓期、方向为逐期 walk-forward。pb_mrq 的 decay 最佳持有期为 10 日，但在月频 20 日口径下 RankIC 仍为正。",
+    "rebalance_hint": "月频 20 交易日；pb_mrq 单独看 10 日更强，若做周频需单独验证。"
+  },
+  "weights": {
+    "Alpha132": 0.25,
+    "Alpha174": 0.15,
+    "MIN60": 0.15,
+    "VOL_REV": 0.2,
+    "pb_mrq": 0.15,
+    "MOM_12m": 0.1
+  },
+  "factors": [
+    {
+      "name": "Alpha132",
+      "alias": "Alpha132",
+      "category": "momentum_price",
+      "status": "admitted",
+      "pit_flag": "price_pit",
+      "latest_icir": 0.57851,
+      "latest_ric": 0.10183,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "Alpha174",
+      "alias": "Alpha174",
+      "category": "momentum_price",
+      "status": "admitted",
+      "pit_flag": "price_pit",
+      "latest_icir": 0.334772,
+      "latest_ric": 0.065223,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "MIN60",
+      "alias": "MIN60",
+      "category": "momentum_price",
+      "status": "admitted",
+      "pit_flag": "price_pit",
+      "latest_icir": 0.5616,
+      "latest_ric": 0.09722,
+      "direction": 1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "VOL_REV",
+      "alias": "VOL_REV",
+      "category": "momentum_price",
+      "status": "admitted",
+      "pit_flag": "price_pit",
+      "latest_icir": 0.41508,
+      "latest_ric": 0.092766,
+      "direction": 1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "pb_mrq",
+      "alias": "PB_MRQ",
+      "category": "value",
+      "status": "admitted",
+      "pit_flag": "verified",
+      "latest_icir": 0.360601,
+      "latest_ric": 0.061794,
+      "direction": -1,
+      "ic_best_lag": 10,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "MOM_12m",
+      "alias": "MOM_12m",
+      "category": "momentum",
+      "status": "admitted",
+      "pit_flag": "price_pit",
+      "latest_icir": 0.259525,
+      "latest_ric": 0.044736,
+      "direction": -1,
+      "ic_best_lag": 20,
+      "conclusion": "近期有效"
+    }
+  ]
+}

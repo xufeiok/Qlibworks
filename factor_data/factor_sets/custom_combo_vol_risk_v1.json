@@ -1,0 +1,65 @@
+{
+  "_meta": {
+    "set_version": "custom_combo_vol_risk_v1",
+    "updated_at": "2026-11-29",
+    "description": "波动与风险主题因子组合（5 个）：Alpha184 / CORD10 / CORR5 / Alpha179 / Alpha141，全部来自 momentum_price_factors.yaml（量价形态 3 + 滚动统计 2）；截至 2026-11-27 评测结论均为「近期有效」，IC 最佳持有期 5 日。",
+    "note": "name 为因子库/warehouse 实际可用名；alias 与看板展示名一致。category 直接写标准家族名，供组合层配额使用（YAML 子类分别为：Alpha184/Alpha179/Alpha141 = 量价形态，CORD10/CORR5 = 滚动统计，统一并入 momentum_price 家族）。指标口径来自 plans/factor_eval/<name>.json：market=主板、start=2020-01-01、period=20 交易日、标签=未来 20 交易日收益；ric_mean=全期 Rank IC 均值（看板 RIC）、latest_icir=全期 Rank ICIR、latest_ric=全期 Rank IC 均值、direction=walk-forward 训练符号（-1 表示原始因子值方向需取反，Alpha141 原始表达式自带 *(-1)，故 direction=1），ic_best_lag=decay 中 Rank IC 最强的持有期（均为 5 日），conclusion=评测结论标签。warehouse 覆盖区间均为 2020-01-02 ~ 2026-11-27。"
+  },
+  "factors": [
+    {
+      "name": "Alpha184",
+      "alias": "Alpha184",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.3601,
+      "latest_ric": 0.0348,
+      "direction": 1,
+      "ic_best_lag": 5,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "CORD10",
+      "alias": "CORD10",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.3805,
+      "latest_ric": 0.0321,
+      "direction": -1,
+      "ic_best_lag": 5,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "CORR5",
+      "alias": "CORR5",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.2932,
+      "latest_ric": 0.0256,
+      "direction": -1,
+      "ic_best_lag": 5,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "Alpha179",
+      "alias": "Alpha179",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.3705,
+      "latest_ric": 0.0246,
+      "direction": -1,
+      "ic_best_lag": 5,
+      "conclusion": "近期有效"
+    },
+    {
+      "name": "Alpha141",
+      "alias": "Alpha141",
+      "category": "momentum_price",
+      "status": "admitted",
+      "latest_icir": 0.2534,
+      "latest_ric": 0.0109,
+      "direction": 1,
+      "ic_best_lag": 5,
+      "conclusion": "近期有效"
+    }
+  ]
+}
