@@ -46,6 +46,11 @@ LINEAR_CONFIG_DEFAULTS: dict[str, Any] = {
     "factor_files": ["momentum_price_factors"],
     "factor_categories": ["动量与反转"],
     "factor_cache_names": [],
+    "monitor_filter": {
+        "enabled": True,
+        "mode": "active_only",
+        "keep_unmonitored": True,
+    },
     "normalize_features": True,
     "neutralize_features": True,
     "renormalize_features_after_neutralize": True,

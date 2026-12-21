@@ -27,6 +27,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
@@ -37,6 +39,105 @@ from qlworks.mining import grammar as G
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """原子写入文本文件，避免进程中断留下半截 YAML/JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name, suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+# 兼容历史内部调用名。
+_atomic_write_text = atomic_write_text
+
+
+def load_queue_factor(name: str, mining_dir: Optional[str | Path] = None) -> Optional[Dict]:
+    """从待深评队列 YAML 读取单个因子定义。
+
+    入参:
+        name: 因子名（M_ 前缀）。
+        mining_dir: 队列目录；None 使用项目 factor_data/mining。
+    出参:
+        兼容 factor_screen 的因子定义字典；未找到返回 None。
+    说明:
+        必须保留 mining_meta、parameters 与 label_horizon，避免 20 日慢变量
+        进入深评后被静默按 5 日标签重算。
+    """
+    base = Path(mining_dir) if mining_dir is not None else (_project_root() / "factor_data" / "mining")
+    for filename, strategy_name in (("mining_queue.yaml", "mining_queue"),
+                                    ("mining_pending.yaml", "mining_pending")):
+        p = base / filename
+        if not p.exists():
+            continue
+        try:
+            cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        for fd in cfg.get("factors", []) or []:
+            if not isinstance(fd, dict) or fd.get("name") != name:
+                continue
+            expr = fd.get("expression", "")
+            duckdb_expr = ""
+            if isinstance(expr, dict):
+                duckdb_expr = str(expr.get("duckdb", ""))
+                expr = str(expr.get("qlib", str(expr)))
+            meta = fd.get("mining_meta") or {}
+            params = fd.get("parameters") or {}
+            try:
+                horizon = int(meta.get("label_horizon") or params.get("label_horizon") or 5)
+            except (TypeError, ValueError):
+                horizon = 5
+            return {
+                "name": name,
+                "expr": str(expr),
+                "duckdb_expr": duckdb_expr,
+                "category": strategy_name,
+                "_item_category": fd.get("category", ""),
+                "sub_category": fd.get("sub_category", ""),
+                "meaning": fd.get("meaning", ""),
+                "_source_file": "",
+                "mining_meta": dict(meta),
+                "parameters": dict(params),
+                "label_horizon": horizon,
+            }
+    return None
+
+
+def extract_factor_expression(info: Optional[Dict]) -> str:
+    """从因子定义字典中兼容提取 Qlib 表达式。
+
+    入参:
+        info: factor_screen / bridge 返回的因子定义字典。
+    出参:
+        规范化后的 Qlib 表达式字符串；缺失时返回空串。
+    边界:
+        同时兼容 ``expr`` 与 ``expression.qlib`` 两种历史结构。
+    """
+    if not isinstance(info, dict):
+        return ""
+    expr = info.get("expr")
+    if isinstance(expr, str) and expr.strip():
+        return expr.strip()
+    expression = info.get("expression")
+    if isinstance(expression, dict):
+        qlib_expr = expression.get("qlib")
+        if isinstance(qlib_expr, str) and qlib_expr.strip():
+            return qlib_expr.strip()
+    elif isinstance(expression, str) and expression.strip():
+        return expression.strip()
+    return ""
 
 
 def name_for(fp: str) -> str:
@@ -199,6 +300,37 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
         ic = it.get("ic")
         icir = it.get("icir")
         fam = family or infer_family(node)
+        label_horizon = int(it.get("horizon") or 5)
+        horizon_profile = it.get("horizon_profile") or {}
+        suggested_rebalance = (
+            horizon_profile.get("suggested_rebalance_days") or label_horizon
+        )
+        params = {
+            "lookback": max([int(c.const) for c in _consts(node)] or [1]),
+            "freq": "daily",
+            "label_horizon": label_horizon,
+            "suggested_rebalance_days": suggested_rebalance,
+        }
+        mining_meta = {
+            "fingerprint": fp,
+            "engine": engine,
+            "family_inferred": fam,
+            "depth": depth,
+            "nodes": nodes,
+            "fast_ic": round(float(ic), 5) if ic is not None else None,
+            "fast_icir": round(float(icir), 4) if icir is not None else None,
+            "fast_win_rate": round(
+                float(1.0 - float(it.get("win_rate") or 0)) if (icir or 0) < 0
+                else float(it.get("win_rate") or 0), 4),
+            "fast_coverage": round(float(it.get("coverage") or 0), 4),
+            # 标签周期：5=常规量价；20=慢变量家族专用；深评/准入按该周期复算。
+            "label_horizon": label_horizon,
+            "suggested_rebalance_days": suggested_rebalance,
+            "fast_ic_5d": (round(float(it["ic_5d"]), 5)
+                           if it.get("ic_5d") is not None else None),
+        }
+        if horizon_profile:
+            mining_meta["horizon_profile"] = horizon_profile
         entries.append({
             "name": name_for(fp),
             "version": "0.1-auto",
@@ -211,31 +343,11 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
                 "theory": f"自动挖掘候选（{engine} 生成，待人工补经济含义）",
                 "expected_direction": "positive" if (icir or 0) >= 0 else "negative",
             },
-            "parameters": {
-                "lookback": max([int(c.const) for c in _consts(node)] or [1]),
-                "freq": "daily",
-            },
+            "parameters": params,
             "data_source": "qlib",
             "meaning": f"自动生成表达式：{expr}",
             "ref": "auto-mining",
-            "mining_meta": {
-                "fingerprint": fp,
-                "engine": engine,
-                "family_inferred": fam,
-                "depth": depth,
-                "nodes": nodes,
-                "fast_ic": round(float(ic), 5) if ic is not None else None,
-                "fast_icir": round(float(icir), 4) if icir is not None else None,
-                "fast_win_rate": round(
-                    float(1.0 - float(it.get("win_rate") or 0)) if (icir or 0) < 0
-                    else float(it.get("win_rate") or 0), 4),
-                "fast_coverage": round(float(it.get("coverage") or 0), 4),
-                # 标签周期：5=常规量价；20=慢变量家族专用。深评默认按 5 日复算，
-                # 20 日候选在快筛里已是 20 日口径，两者的 IC 量级不可直接横比。
-                "label_horizon": int(it.get("horizon") or 5),
-                "fast_ic_5d": (round(float(it["ic_5d"]), 5)
-                               if it.get("ic_5d") is not None else None),
-            },
+            "mining_meta": mining_meta,
         })
     return entries
 
@@ -271,8 +383,7 @@ def write_pending(entries: Sequence[Dict], path: Optional[str] = None,
         "note": note or "整批覆盖写入；已入池因子请确认已写入 mining_admitted.yaml。",
         "factors": list(entries),
     }
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(yaml.safe_dump(header, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    _atomic_write_text(p, yaml.safe_dump(header, allow_unicode=True, sort_keys=False))
     return str(p)
 
 
@@ -284,9 +395,27 @@ def _admitted_path(path: Optional[str] = None) -> Path:
         _project_root() / "factor_data" / "factor_library" / ADMITTED_FILENAME)
 
 
+def _catalog_root_for_admitted(path: Optional[str] = None) -> Optional[Path]:
+    """标准 factor_data/factor_library/mining_admitted.yaml 启用统一目录。"""
+    p = _admitted_path(path).resolve()
+    expected = ("factor_data", "factor_library", ADMITTED_FILENAME)
+    if len(p.parts) >= 3 and tuple(p.parts[-3:]) == expected:
+        return p.parents[2]
+    return None
+
+
 def load_admitted(path: Optional[str] = None) -> Dict:
     """读取入池存档；文件不存在时返回空骨架（不抛异常）。"""
     p = _admitted_path(path)
+    catalog_root = _catalog_root_for_admitted(path)
+    if catalog_root is not None:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        with FactorAssetCatalog(root=catalog_root) as catalog:
+            catalog.ensure_bootstrapped(catalog_root)
+            archive = catalog.export_admitted_archive()
+            if archive.get("factors") or not p.exists():
+                return archive
     if not p.exists():
         return {"strategy_name": "mining_admitted", "factors": []}
     data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
@@ -296,20 +425,44 @@ def load_admitted(path: Optional[str] = None) -> Dict:
 
 def upsert_admitted(entries: Sequence[Dict], path: Optional[str] = None,
                     status: str = "admitted",
-                    evidence: Optional[Dict[str, Dict]] = None) -> str:
-    """把已通过深评的因子写入 mining_admitted.yaml（只增不删）。
+                    evidence: Optional[Dict[str, Dict]] = None,
+                    reactivate_retired: bool = False,
+                    run_id: str = "") -> str:
+    """把已通过深评的因子写入统一资产目录，并重建 mining_admitted.yaml 投影。
 
     入参:
         entries:  build_entries() 产出的条目列表（必须含 mining_meta.fingerprint）
         status:   入池状态，默认 admitted；退役传 retired（保留定义，不删条目）
         evidence: {fingerprint: {...}} 深评证据，合并进 mining_meta.deep_evidence
+        reactivate_retired: 是否允许把已退役因子恢复为 status；默认 False
     出参:
-        写入的文件路径。
+        兼容投影文件路径。
     说明:
+        标准目录结构下先更新 factor_data/mining/trials.db 资产目录，再生成 YAML；
         幂等：同 fingerprint 已存在时只更新状态与证据，不重复追加。
         已存在且 status 为 retired 的，除非本次显式传 status="admitted"，否则不回滚。
     """
     p = _admitted_path(path)
+    catalog_root = _catalog_root_for_admitted(path)
+    if catalog_root is not None:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        with FactorAssetCatalog(root=catalog_root) as catalog:
+            catalog.ensure_bootstrapped(catalog_root)
+            archive = catalog.upsert_admitted_entries(
+                entries,
+                status=status,
+                evidence=evidence,
+                reactivate_retired=reactivate_retired,
+                run_id=run_id,
+            )
+            _atomic_write_text(
+                p, yaml.safe_dump(archive, allow_unicode=True, sort_keys=False)
+            )
+            catalog.record_projection("admitted_archive", p)
+        print(f"[admitted] 已同步统一资产目录并重建 {p}（共 {len(archive.get('factors') or [])} 条）")
+        return str(p)
+
     data = load_admitted(path)
     data.setdefault("strategy_name", "mining_admitted")
     data.setdefault("strategy_name_cn", "自动挖掘已入池因子存档")
@@ -337,7 +490,8 @@ def upsert_admitted(entries: Sequence[Dict], path: Optional[str] = None,
             cur.setdefault("mining_meta", {}).update(meta)
             if extra_ev:
                 cur["mining_meta"].setdefault("deep_evidence", {}).update(extra_ev)
-            cur["status"] = status
+            if cur.get("status") != "retired" or reactivate_retired:
+                cur["status"] = status
             updated += 1
         else:
             item = dict(e)
@@ -348,8 +502,7 @@ def upsert_admitted(entries: Sequence[Dict], path: Optional[str] = None,
             by_fp[fp] = len(data["factors"]) - 1
             added += 1
 
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    _atomic_write_text(p, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     print(f"[admitted] 新增 {added} 条，更新 {updated} 条，当前共 {len(data['factors'])} 条 → {p}")
     return str(p)
 
@@ -377,6 +530,5 @@ def write_factor_list(names, family: str = "other",
         "candidates_by_family": groups,
         "meta": extra or {},
     }
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(p, json.dumps(payload, ensure_ascii=False, indent=2))
     return str(p)

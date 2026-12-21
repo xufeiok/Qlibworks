@@ -16,8 +16,8 @@
 稳健性约定：
   - 中性化回归与 ``processors/neutralize.CSNeutralize`` 同一套 Ridge 实现
     （α=1e-5、行业 dummy ``drop_first=False``、市值先取对数、NaN 保留）；
-  - 暴露度缺失或截面有效样本不足时，退化为截面去均值，不抛异常，保证评测
-    链路不中断；退化情况由调用方按需记录告警。
+- 默认兼容模式在暴露度缺失或截面有效样本不足时退化为截面去均值；深评与
+  准入链路通过 ``strict_exposures=True`` 禁止退化，缺失时显式失败。
 """
 
 from __future__ import annotations
@@ -39,57 +39,117 @@ def _log_market_cap(mc: pd.Series) -> pd.Series:
     return np.log(mc.where(mc > 0))
 
 
+def _encode_industry(values) -> tuple[Optional[np.ndarray], int]:
+    """把行业标签编码为整数数组；缺失值编码为 -1。"""
+    if values is None:
+        return None, 0
+    arr = np.asarray(values, dtype=object)
+    mask = pd.notna(arr)
+    codes = np.full(len(arr), -1, dtype=np.int64)
+    if not mask.any():
+        return codes, 0
+    labels = arr[mask].astype(str)
+    cats, inverse = np.unique(labels, return_inverse=True)
+    codes[mask] = inverse
+    return codes, int(len(cats))
+
+
+def _ridge_residual_valid(
+    y: np.ndarray,
+    industry_codes: Optional[np.ndarray],
+    n_codes: int,
+    mc_log: Optional[np.ndarray],
+) -> np.ndarray:
+    """对单个有效截面做中心化 Ridge 残差计算。"""
+    m = len(y)
+    parts: list[np.ndarray] = []
+    if mc_log is not None:
+        parts.append(mc_log.reshape(-1, 1))
+    if industry_codes is not None:
+        dummies = np.zeros((m, max(int(n_codes), 1)), dtype=float)
+        dummies[np.arange(m), industry_codes] = 1.0
+        parts.append(dummies)
+    if not parts:
+        return y - y.mean()
+    x = np.hstack(parts).astype(float, copy=False)
+    y_mean = float(y.mean())
+    x_mean = x.mean(axis=0)
+    xc = x - x_mean
+    yc = y - y_mean
+    gram = xc.T @ xc
+    gram.flat[:: gram.shape[0] + 1] += _RIDGE_ALPHA
+    rhs = xc.T @ yc
+    try:
+        coef = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+    return yc - xc @ coef
+
+
+def _neutralize_arrays(
+    y: np.ndarray,
+    industry_codes: Optional[np.ndarray],
+    n_codes: int,
+    mc_log: Optional[np.ndarray],
+    group_codes: Optional[np.ndarray],
+    strict: bool,
+) -> np.ndarray:
+    """按截面分组执行 Ridge 中性化，避免逐日构造 Pandas dummy / sklearn 对象。"""
+    y = np.asarray(y, dtype=float)
+    n = len(y)
+    out = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return out
+    base_valid = ~np.isnan(y)
+    if industry_codes is not None:
+        base_valid &= industry_codes >= 0
+    if mc_log is not None:
+        base_valid &= ~np.isnan(mc_log)
+
+    if group_codes is None:
+        groups = [np.arange(n, dtype=np.int64)]
+    else:
+        codes = np.asarray(group_codes)
+        order = np.argsort(codes, kind="stable")
+        sorted_codes = codes[order]
+        bounds = np.r_[
+            0,
+            np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1,
+            n,
+        ]
+        groups = [order[left:right] for left, right in zip(bounds[:-1], bounds[1:])]
+
+    has_exposures = industry_codes is not None or mc_log is not None
+    for pos in groups:
+        y_g = y[pos]
+        valid = base_valid[pos]
+        if int(valid.sum()) < _MIN_NEUTRAL_SAMPLES or not has_exposures:
+            if not strict:
+                finite_y = ~np.isnan(y_g)
+                if finite_y.any():
+                    out[pos[finite_y]] = y_g[finite_y] - y_g[finite_y].mean()
+            continue
+        codes_g = industry_codes[pos][valid] if industry_codes is not None else None
+        mc_g = mc_log[pos][valid] if mc_log is not None else None
+        out[pos[valid]] = _ridge_residual_valid(
+            y_g[valid], codes_g, n_codes, mc_g
+        )
+    return out
+
+
 def _ridge_neutralize_slice(
     y: pd.Series,
     industry: pd.Series | None,
     mc_log: pd.Series | None,
+    strict: bool = False,
 ) -> pd.Series:
-    """单截面 Ridge 中性化：返回剥离行业 + 对数市值后的残差标签。
-
-    Args:
-        y: 单截面标签 Series（索引为本截面股票）。
-        industry: 同截面行业分类 Series，可为 None。
-        mc_log: 同截面对数市值 Series，可为 None。
-
-    Returns:
-        残差标签 Series，索引与 y 一致；原 NaN 位置保持 NaN。
-    """
-    valid = y.notna()
-    if industry is not None:
-        valid &= industry.notna()
-    if mc_log is not None:
-        valid &= mc_log.notna()
-
-    # 有效样本不足：退化为截面去均值（与 CSNeutralize 暴露缺失回退一致）
-    if valid.sum() < _MIN_NEUTRAL_SAMPLES:
-        return y - y.mean()
-
-    x_parts: list[pd.DataFrame] = []
-    if mc_log is not None:
-        x_parts.append(mc_log[valid].rename("log_mc").to_frame())
-    if industry is not None:
-        dummies = pd.get_dummies(
-            industry[valid].astype(str), prefix="ind", drop_first=False
-        )
-        x_parts.append(dummies)
-    if not x_parts:
-        # 无任何风格暴露可剥离：仅去均值
-        return y - y.mean()
-
-    x = pd.concat(x_parts, axis=1).fillna(0).values.astype(float)
-    y_valid = y[valid].values.astype(float)
-
-    from sklearn.linear_model import Ridge
-
-    model = Ridge(alpha=_RIDGE_ALPHA, fit_intercept=True)
-    y_filled = np.nan_to_num(y_valid, nan=0.0)
-    model.fit(x, y_filled)
-    resid = y_filled - model.predict(x)
-    resid[np.isnan(y_valid)] = np.nan
-
-    out = pd.Series(np.nan, index=y.index, dtype=float)
-    out.loc[valid] = resid
-    return out
+    """单截面 Ridge 中性化：返回剥离行业 + 对数市值后的残差标签。"""
+    codes, n_codes = _encode_industry(industry) if industry is not None else (None, 0)
+    mc_arr = mc_log.to_numpy(dtype=float) if mc_log is not None else None
+    vals = _neutralize_arrays(
+        y.to_numpy(dtype=float), codes, n_codes, mc_arr, None, strict
+    )
+    return pd.Series(vals, index=y.index, dtype=float)
 
 
 def neutralize_label_cross_sectional(
@@ -97,6 +157,7 @@ def neutralize_label_cross_sectional(
     label_col: str,
     industry_col: str = "sw_l1",
     mc_col: str = "circ_mv",
+    strict_exposures: bool = False,
 ) -> pd.Series:
     """按交易日截面，对标签做行业 + 市值中性化。
 
@@ -106,6 +167,7 @@ def neutralize_label_cross_sectional(
         label_col: 标签列名。
         industry_col: 行业暴露列名。
         mc_col: 流通市值列名（函数内部取对数）。
+        strict_exposures: True 时要求行业与市值暴露存在，否则抛异常。
 
     Returns:
         中性化残差标签 Series，索引与 df 一致；暴露列缺失时退化为按日去均值。
@@ -113,22 +175,27 @@ def neutralize_label_cross_sectional(
     label = df[label_col]
     industry = df[industry_col] if industry_col in df.columns else None
     mc = df[mc_col] if mc_col in df.columns else None
+    if strict_exposures:
+        if industry is None or not industry.notna().any():
+            raise ValueError("行业暴露 sw_l1 缺失")
+        if mc is None or not mc.notna().any():
+            raise ValueError("市值暴露 circ_mv 缺失")
     mc_log = _log_market_cap(mc) if mc is not None else None
 
-    out = pd.Series(np.nan, index=df.index, dtype=float)
+    y_arr = label.to_numpy(dtype=float)
+    codes, n_codes = _encode_industry(industry) if industry is not None else (None, 0)
+    mc_arr = mc_log.to_numpy(dtype=float) if mc_log is not None else None
     if "datetime" not in df.columns:
         # 无时间列：整表作为单个截面处理
-        out.loc[:] = _ridge_neutralize_slice(label, industry, mc_log).values
-        return out
-
-    for _, grp in df.groupby("datetime", sort=False):
-        idx = grp.index
-        out.loc[idx] = _ridge_neutralize_slice(
-            label.loc[idx],
-            industry.loc[idx] if industry is not None else None,
-            mc_log.loc[idx] if mc_log is not None else None,
-        ).values
-    return out
+        vals = _neutralize_arrays(
+            y_arr, codes, n_codes, mc_arr, None, strict_exposures
+        )
+    else:
+        group_codes, _ = pd.factorize(df["datetime"], sort=False)
+        vals = _neutralize_arrays(
+            y_arr, codes, n_codes, mc_arr, group_codes, strict_exposures
+        )
+    return pd.Series(vals, index=df.index, dtype=float)
 
 
 def quantile_rank_label(df: pd.DataFrame, label_col: str) -> pd.Series:
@@ -150,6 +217,7 @@ def build_dk_label(
     industry_col: str = "sw_l1",
     mc_col: str = "circ_mv",
     quantile_norm: bool = False,
+    strict_exposures: bool = False,
 ) -> pd.Series:
     """DK_L 标签管线：中性化（+ 可选分位化）。
 
@@ -159,11 +227,15 @@ def build_dk_label(
         industry_col / mc_col: 风格暴露列名。
         quantile_norm: 是否在中性化后再做截面分位化；研究端 IC 默认 False，
             训练拟合场景可置 True。
+        strict_exposures: True 时暴露缺失直接失败，用于深评/准入可信度链路。
 
     Returns:
         处理后的标签 Series，索引与 df 一致。
     """
-    neu = neutralize_label_cross_sectional(df, label_col, industry_col, mc_col)
+    neu = neutralize_label_cross_sectional(
+        df, label_col, industry_col, mc_col,
+        strict_exposures=strict_exposures,
+    )
     if quantile_norm:
         # 分位化基于中性化残差截面排名
         neu_frame = pd.DataFrame({"_neu": neu}, index=df.index)
@@ -188,32 +260,53 @@ def neutralize_series(
     label: pd.Series,
     industry: Optional[pd.Series] = None,
     mc: Optional[pd.Series] = None,
+    strict_exposures: bool = False,
 ) -> pd.Series:
     """Series 截面行业 + 市值中性化（核心实现，扁平 df 版本亦复用此口径）。
 
     Args:
         label: 标签 Series，可为 MultiIndex (instrument, datetime)。
         industry / mc: 与 label 对齐的行业、流通市值 Series；可为 None。
+        strict_exposures: True 时暴露缺失返回空结果。
 
     Returns:
         中性化残差 Series，索引与输入一致。
     """
-    mc_log = _log_market_cap(mc) if mc is not None else None
-    out = pd.Series(np.nan, index=label.index, dtype=float)
+    if strict_exposures:
+        if industry is None or not industry.notna().any():
+            raise ValueError("行业暴露缺失")
+        if mc is None or not mc.notna().any():
+            raise ValueError("市值暴露缺失")
+    ind_aligned = industry.loc[label.index] if industry is not None else None
+    mc_aligned = mc.loc[label.index] if mc is not None else None
+    mc_log = _log_market_cap(mc_aligned) if mc_aligned is not None else None
+    codes, n_codes = (
+        _encode_industry(ind_aligned) if ind_aligned is not None else (None, 0)
+    )
+    mc_arr = mc_log.to_numpy(dtype=float) if mc_log is not None else None
     dt_level = _series_datetime_level(label)
 
     if dt_level is None:
-        out.loc[:] = _ridge_neutralize_slice(label, industry, mc_log).values
-        return out
+        vals = _neutralize_arrays(
+            label.to_numpy(dtype=float),
+            codes,
+            n_codes,
+            mc_arr,
+            None,
+            strict_exposures,
+        )
+        return pd.Series(vals, index=label.index, dtype=float)
 
-    for _, grp in label.groupby(level=dt_level, sort=False):
-        idx = grp.index
-        out.loc[idx] = _ridge_neutralize_slice(
-            label.loc[idx],
-            industry.loc[idx] if industry is not None else None,
-            mc_log.loc[idx] if mc_log is not None else None,
-        ).values
-    return out
+    group_codes, _ = pd.factorize(label.index.get_level_values(dt_level), sort=False)
+    vals = _neutralize_arrays(
+        label.to_numpy(dtype=float),
+        codes,
+        n_codes,
+        mc_arr,
+        group_codes,
+        strict_exposures,
+    )
+    return pd.Series(vals, index=label.index, dtype=float)
 
 
 def rank_series(label: pd.Series) -> pd.Series:
@@ -253,6 +346,7 @@ def apply_dk_label_series(
     mc: Optional[pd.Series] = None,
     quantile_norm: bool = True,
     fetch_exposures: bool = False,
+    strict_exposures: bool = False,
 ) -> pd.Series:
     """DK_L 标签管线（Series 版）：中性化（+ 可选分位化）。
 
@@ -261,6 +355,7 @@ def apply_dk_label_series(
         industry / mc: 对齐暴露列；为 None 且 ``fetch_exposures=True`` 时从 Qlib 拉取。
         quantile_norm: 是否中性化后再截面分位化（粗筛/训练拟合置 True）。
         fetch_exposures: 暴露列缺失时是否自动从 Qlib 拉取行业/市值。
+        strict_exposures: True 时暴露拉取失败或缺失直接抛异常。
 
     Returns:
         处理后的标签 Series，索引与输入一致。
@@ -269,7 +364,11 @@ def apply_dk_label_series(
         exp_ind, exp_mc = _fetch_exposures(series)
         industry = industry if industry is not None else exp_ind
         mc = mc if mc is not None else exp_mc
-    neu = neutralize_series(series, industry, mc)
+    if strict_exposures and (industry is None or mc is None):
+        raise RuntimeError("标签中性化暴露拉取失败")
+    neu = neutralize_series(
+        series, industry, mc, strict_exposures=strict_exposures
+    )
     if quantile_norm:
         neu = rank_series(neu)
     return neu

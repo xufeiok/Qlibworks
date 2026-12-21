@@ -93,6 +93,67 @@ def quantile_returns(
     Args:
         need_instruments: 是否收集每层成分股列表（仅主评测换手率需要；场景测试传 False 可显著加速）
     """
+    if not group_col or group_col not in df.columns:
+        required = {"datetime", factor_col, label_col}
+        if not required.issubset(df.columns) or df.empty:
+            return pd.DataFrame(columns=["datetime", "quantile", "mean", "count"])
+
+        dates = df["datetime"].to_numpy()
+        factors = df[factor_col].to_numpy(dtype=float)
+        labels = df[label_col].to_numpy(dtype=float)
+        labels = np.where(np.isfinite(labels), labels, np.nan)
+        instruments = (
+            df["instrument"].to_numpy() if "instrument" in df.columns
+            else np.full(len(df), None, dtype=object)
+        )
+        dt_codes, _ = pd.factorize(df["datetime"], sort=True)
+        order = np.argsort(dt_codes, kind="stable")
+        sorted_codes = dt_codes[order]
+        bounds = np.r_[
+            0,
+            np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1,
+            len(sorted_codes),
+        ]
+        rows = []
+        q_count = int(quantiles)
+        for left, right in zip(bounds[:-1], bounds[1:]):
+            pos = order[left:right]
+            f = factors[pos]
+            l = labels[pos]
+            valid = ~np.isnan(f) & ~np.isnan(l)
+            if int(valid.sum()) < q_count * 2:
+                continue
+            vpos = pos[valid]
+            fv = f[valid]
+            lv = l[valid]
+            rank_order = np.argsort(fv, kind="stable")
+            q_sorted = np.floor(
+                np.arange(len(fv), dtype=float) * q_count / len(fv)
+            ).astype(np.int64)
+            q_sorted = np.clip(q_sorted, 0, q_count - 1)
+            q_valid = np.empty(len(fv), dtype=np.int64)
+            q_valid[rank_order] = q_sorted
+            dt_value = dates[pos[0]]
+            for q_idx in range(q_count):
+                members = np.flatnonzero(q_valid == q_idx)
+                if not len(members):
+                    continue
+                row_pos = vpos[members]
+                rows.append({
+                    "quantile": q_idx,
+                    "mean": float(lv[members].mean()),
+                    "count": int(len(members)),
+                    "datetime": dt_value,
+                    "instruments": (
+                        instruments[row_pos].tolist() if need_instruments else None
+                    ),
+                })
+        if not rows:
+            return pd.DataFrame(columns=["datetime", "quantile", "mean", "count"])
+        return pd.DataFrame(rows)[
+            ["quantile", "mean", "count", "datetime", "instruments"]
+        ]
+
     rows = []
     for dt, grp in df.groupby("datetime"):
         f = grp[factor_col]

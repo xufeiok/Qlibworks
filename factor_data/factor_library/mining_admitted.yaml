@@ -1,78 +1,893 @@
 strategy_name: mining_admitted
 factors:
-- name: M_D9D1045C
-  version: 0.1-auto
-  category: 自动挖掘-risk
-  sub_category: mining_mining_random
+- category: 自动挖掘-risk
+  data_source: qlib
   expression:
     qlib: Corr((Slope($amount, 5) + ($high * $volume)), $total_mv, 10)
   logic:
+    expected_direction: negative
     return_source: amount
     theory: 自动挖掘候选（mining_random 生成，待人工补经济含义）
-    expected_direction: negative
-  parameters:
-    lookback: 10
-    freq: daily
-  data_source: qlib
   meaning: 自动生成表达式：Corr((Slope($amount, 5) + ($high * $volume)), $total_mv, 10)
-  ref: auto-mining
   mining_meta:
-    fingerprint: d9d1045c1b83f266
-    engine: mining_random
-    family_inferred: risk
-    depth: 4
-    nodes: 10
-    fast_ic: -0.03804
-    fast_icir: -5.7018
-    fast_win_rate: 0.5
-    fast_coverage: 1.0
     deep_evidence:
-      tier: satellite
+      admitted_at: '2026-12-15T23:51:17'
+      bonferroni_t_crit: 3.27
       direction: negative
       ic_mean: -0.038036
       icir_nw: -5.7018
-      admitted_at: '2026-12-15T23:51:17'
       recovered_from: candidate_pool.json
-      bonferroni_t_crit: 3.27
-    label_horizon: 5
+      risk_isolation: 2026-12-19 已从 alpha 候选池迁出，转入 mining_risk_candidates.json；不参与
+        alpha 池配权
+      tier: satellite
+    depth: 4
+    engine: mining_random
+    family_inferred: risk
+    fast_coverage: 1.0
+    fast_ic: -0.03804
     fast_ic_5d: null
-  status: admitted
-- name: M_52ECEE13
-  version: 0.1-auto
-  category: 自动挖掘-risk
+    fast_icir: -5.7018
+    fast_win_rate: 0.5
+    fingerprint: d9d1045c1b83f266
+    label_horizon: 5
+    nodes: 10
+  name: M_D9D1045C
+  parameters:
+    freq: daily
+    lookback: 10
+  ref: auto-mining
+  status: retired
   sub_category: mining_mining_random
+  version: 0.1-auto
+- category: 自动挖掘-risk
+  data_source: qlib
   expression:
     qlib: Log(Std($high, 5))
   logic:
+    expected_direction: positive
     return_source: high
     theory: 自动挖掘候选（mining_random 生成，待人工补经济含义）
-    expected_direction: positive
-  parameters:
-    lookback: 5
-    freq: daily
-  data_source: qlib
   meaning: 自动生成表达式：Log(Std($high, 5))
-  ref: auto-mining
   mining_meta:
-    fingerprint: 52ecee132d7a0937
-    engine: mining_random
-    family_inferred: risk
-    depth: 3
-    nodes: 4
-    fast_ic: null
-    fast_icir: null
-    fast_win_rate: 0.5
-    fast_coverage: 1.0
     deep_evidence:
-      tier: satellite
+      admitted_at: null
+      align_note: 2026-12-17 状态对齐：候选池为 watchlist（边际贡献检验未过，admitted=false）， 且 risk
+        家族按 P0-2 不进 alpha 池，故存档 status 由 admitted 改为 retired，保留定义备查
       direction: null
       ic_mean: null
       icir_nw: null
-      admitted_at: null
       recovered_from: candidate_pool.json
-      align_note: '2026-12-17 状态对齐：候选池为 watchlist（边际贡献检验未过，admitted=false），
-        且 risk 家族按 P0-2 不进 alpha 池，故存档 status 由 admitted 改为 retired，保留定义备查'
+      tier: satellite
+    depth: 3
+    engine: mining_random
+    family_inferred: risk
+    fast_coverage: 1.0
+    fast_ic: null
+    fast_icir: null
+    fast_win_rate: 0.5
+    fingerprint: 52ecee132d7a0937
+    nodes: 4
+  name: M_52ECEE13
+  parameters:
+    freq: daily
+    lookback: 5
+  ref: auto-mining
   status: retired
+  sub_category: mining_mining_random
+  version: 0.1-auto
+- category: 自动挖掘-value
+  data_source: qlib
+  expression:
+    qlib: Rank($pe_ttm, 250)
+  logic:
+    expected_direction: negative
+    return_source: pe_ttm
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：Rank($pe_ttm, 250)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T01:05:42'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.045575
+      icir_nw: -3.5954
+      tier: satellite
+    depth: 2
+    engine: promote
+    family_inferred: value
+    fast_coverage: 1.0
+    fast_ic: -0.04557
+    fast_ic_5d: null
+    fast_icir: -3.5954
+    fast_win_rate: 0.5
+    fingerprint: f60b8f5fd2af1ab9
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.037824
+        icir_nw: -5.333
+        n_independent_periods: 243.0
+        n_obs: 1215
+        positive_ic_ratio: 0.2444
+        status: ok
+      - horizon: 10
+        ic_mean: -0.044897
+        icir_nw: -4.9484
+        n_independent_periods: 121.5
+        n_obs: 1215
+        positive_ic_ratio: 0.2165
+        status: ok
+      - horizon: 20
+        ic_mean: -0.052911
+        icir_nw: -4.5794
+        n_independent_periods: 60.8
+        n_obs: 1215
+        positive_ic_ratio: 0.1638
+        status: ok
+      - horizon: 40
+        ic_mean: -0.054869
+        icir_nw: -4.2876
+        n_independent_periods: 30.4
+        n_obs: 1215
+        positive_ic_ratio: 0.1202
+        status: ok
+      - horizon: 60
+        ic_mean: -0.049275
+        icir_nw: -3.8685
+        n_independent_periods: 20.2
+        n_obs: 1215
+        positive_ic_ratio: 0.1531
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 20
+    nodes: 3
+    suggested_rebalance_days: 5
+  name: M_F60B8F5F
+  parameters:
+    freq: daily
+    label_horizon: 20
+    lookback: 250
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-value
+  data_source: qlib
+  expression:
+    qlib: ($circ_mv / $volume)
+  logic:
+    expected_direction: positive
+    return_source: volume
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：($circ_mv / $volume)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T01:18:55'
+      bonferroni_t_crit: 3.293
+      ic_mean: 0.057044
+      icir_nw: 2.2729
+      tier: satellite
+    depth: 2
+    engine: promote
+    family_inferred: value
+    fast_coverage: 1.0
+    fast_ic: 0.05704
+    fast_ic_5d: null
+    fast_icir: 2.2729
+    fast_win_rate: 0.5
+    fingerprint: 476da4faf670375e
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: 0.053035
+        icir_nw: 4.3574
+        n_independent_periods: 243.0
+        n_obs: 1215
+        positive_ic_ratio: 0.7325
+        status: ok
+      - horizon: 10
+        ic_mean: 0.065693
+        icir_nw: 4.0933
+        n_independent_periods: 121.5
+        n_obs: 1215
+        positive_ic_ratio: 0.7663
+        status: ok
+      - horizon: 20
+        ic_mean: 0.07809
+        icir_nw: 3.6641
+        n_independent_periods: 60.8
+        n_obs: 1215
+        positive_ic_ratio: 0.8091
+        status: ok
+      - horizon: 40
+        ic_mean: 0.088272
+        icir_nw: 3.1485
+        n_independent_periods: 30.4
+        n_obs: 1215
+        positive_ic_ratio: 0.8519
+        status: ok
+      - horizon: 60
+        ic_mean: 0.094566
+        icir_nw: 2.95
+        n_independent_periods: 20.2
+        n_obs: 1215
+        positive_ic_ratio: 0.8543
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 20
+    nodes: 3
+    suggested_rebalance_days: 5
+  name: M_476DA4FA
+  parameters:
+    freq: daily
+    label_horizon: 20
+    lookback: 1
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-value
+  data_source: qlib
+  expression:
+    qlib: EMA($dv_ttm, 120)
+  logic:
+    expected_direction: positive
+    return_source: dv_ttm
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：EMA($dv_ttm, 120)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T02:30:28'
+      bonferroni_t_crit: 3.293
+      ic_mean: 0.040879
+      icir_nw: 2.5593
+      tier: satellite
+    depth: 2
+    engine: promote
+    family_inferred: value
+    fast_coverage: 1.0
+    fast_ic: 0.04088
+    fast_ic_5d: null
+    fast_icir: 2.5593
+    fast_win_rate: 0.5
+    fingerprint: 6a9953e720642650
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: 0.029544
+        icir_nw: 3.9399
+        n_independent_periods: 243.0
+        n_obs: 1215
+        positive_ic_ratio: 0.7062
+        status: ok
+      - horizon: 10
+        ic_mean: 0.038459
+        icir_nw: 3.7789
+        n_independent_periods: 121.5
+        n_obs: 1215
+        positive_ic_ratio: 0.7399
+        status: ok
+      - horizon: 20
+        ic_mean: 0.048749
+        icir_nw: 3.5942
+        n_independent_periods: 60.8
+        n_obs: 1215
+        positive_ic_ratio: 0.7975
+        status: ok
+      - horizon: 40
+        ic_mean: 0.061387
+        icir_nw: 3.5916
+        n_independent_periods: 30.4
+        n_obs: 1215
+        positive_ic_ratio: 0.8469
+        status: ok
+      - horizon: 60
+        ic_mean: 0.072524
+        icir_nw: 3.5442
+        n_independent_periods: 20.2
+        n_obs: 1215
+        positive_ic_ratio: 0.8914
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 20
+    nodes: 3
+    suggested_rebalance_days: 5
+  name: M_6A9953E7
+  parameters:
+    freq: daily
+    label_horizon: 20
+    lookback: 120
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: ($circ_mv / Min($circ_mv, 5))
+  logic:
+    expected_direction: negative
+    return_source: circ_mv
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：($circ_mv / Min($circ_mv, 5))
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T16:37:24'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.042667
+      icir_nw: -5.6165
+      tier: satellite
+    depth: 3
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.04267
+    fast_ic_5d: null
+    fast_icir: -5.6165
+    fast_win_rate: 0.5
+    fingerprint: 628d1775fe46f609
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.049665
+        icir_nw: -7.9946
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.2115
+        status: ok
+      - horizon: 10
+        ic_mean: -0.047643
+        icir_nw: -6.9245
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.2198
+        status: ok
+      - horizon: 20
+        ic_mean: -0.049727
+        icir_nw: -5.6459
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.2005
+        status: ok
+      - horizon: 40
+        ic_mean: -0.054913
+        icir_nw: -4.4556
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.1827
+        status: ok
+      - horizon: 60
+        ic_mean: -0.05273
+        icir_nw: -4.2868
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.1676
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 5
+    suggested_rebalance_days: 5
+  name: M_628D1775
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 5
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: ($amount / Min($circ_mv, 20))
+  logic:
+    expected_direction: negative
+    return_source: amount
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：($amount / Min($circ_mv, 20))
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T16:38:57'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.059494
+      icir_nw: -5.012
+      tier: satellite
+    depth: 3
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.05949
+    fast_ic_5d: null
+    fast_icir: -5.012
+    fast_win_rate: 0.5
+    fingerprint: 1b93b642c5efb35a
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.07055
+        icir_nw: -6.3516
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.2239
+        status: ok
+      - horizon: 10
+        ic_mean: -0.086193
+        icir_nw: -6.0761
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.169
+        status: ok
+      - horizon: 20
+        ic_mean: -0.103965
+        icir_nw: -5.2406
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.1058
+        status: ok
+      - horizon: 40
+        ic_mean: -0.124499
+        icir_nw: -4.9748
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.0687
+        status: ok
+      - horizon: 60
+        ic_mean: -0.133741
+        icir_nw: -4.9373
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.044
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 5
+    suggested_rebalance_days: 5
+  name: M_1B93B642
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 20
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: Std(($low / $high), 10)
+  logic:
+    expected_direction: negative
+    return_source: low
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：Std(($low / $high), 10)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T17:03:47'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.05681
+      icir_nw: -5.834
+      tier: satellite
+    depth: 3
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.05681
+    fast_ic_5d: null
+    fast_icir: -5.834
+    fast_win_rate: 0.5
+    fingerprint: 142835c4d24657c8
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.06374
+        icir_nw: -7.1336
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.1896
+        status: ok
+      - horizon: 10
+        ic_mean: -0.074311
+        icir_nw: -6.5216
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.1429
+        status: ok
+      - horizon: 20
+        ic_mean: -0.084274
+        icir_nw: -5.0302
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.1126
+        status: ok
+      - horizon: 40
+        ic_mean: -0.100018
+        icir_nw: -4.6317
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.0865
+        status: ok
+      - horizon: 60
+        ic_mean: -0.104523
+        icir_nw: -4.7058
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.0742
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 5
+    suggested_rebalance_days: 5
+  name: M_142835C4
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 10
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: ($close - $low)
+  logic:
+    expected_direction: negative
+    return_source: close
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：($close - $low)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T17:05:26'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.048388
+      icir_nw: -3.7667
+      tier: satellite
+    depth: 2
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.04839
+    fast_ic_5d: null
+    fast_icir: -3.7667
+    fast_win_rate: 0.5
+    fingerprint: 4be77079c7f87515
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.055077
+        icir_nw: -5.3534
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.2761
+        status: ok
+      - horizon: 10
+        ic_mean: -0.059758
+        icir_nw: -4.3513
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.2624
+        status: ok
+      - horizon: 20
+        ic_mean: -0.067846
+        icir_nw: -3.407
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.2445
+        status: ok
+      - horizon: 40
+        ic_mean: -0.079842
+        icir_nw: -3.0361
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.1868
+        status: ok
+      - horizon: 60
+        ic_mean: -0.084949
+        icir_nw: -2.9808
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.1374
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 3
+    suggested_rebalance_days: 5
+  name: M_4BE77079
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 1
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: (Log($amount) + Abs(Log($amount)))
+  logic:
+    expected_direction: negative
+    return_source: amount
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：(Log($amount) + Abs(Log($amount)))
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T17:19:11'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.063179
+      icir_nw: -4.9673
+      tier: satellite
+    depth: 4
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.06318
+    fast_ic_5d: null
+    fast_icir: -4.9673
+    fast_win_rate: 0.5
+    fingerprint: 430d2bc51095c230
+    horizon_profile:
+      best_horizon: 40
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.041588
+        icir_nw: -5.1664
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.2747
+        status: ok
+      - horizon: 10
+        ic_mean: -0.053184
+        icir_nw: -5.4409
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.1978
+        status: ok
+      - horizon: 20
+        ic_mean: -0.066321
+        icir_nw: -5.2994
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.1126
+        status: ok
+      - horizon: 40
+        ic_mean: -0.082267
+        icir_nw: -5.6066
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.0522
+        status: ok
+      - horizon: 60
+        ic_mean: -0.088809
+        icir_nw: -5.6015
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.0151
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 40
+      suggested_rebalance_days: 40
+    label_horizon: 5
+    nodes: 6
+    suggested_rebalance_days: 40
+  name: M_430D2BC5
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 1
+    suggested_rebalance_days: 40
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: Log(Min(($low / $close), 60))
+  logic:
+    expected_direction: positive
+    return_source: close
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：Log(Min(($low / $close), 60))
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T17:42:50'
+      bonferroni_t_crit: 3.293
+      ic_mean: 0.053589
+      icir_nw: 4.6512
+      tier: satellite
+    depth: 4
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: 0.05359
+    fast_ic_5d: null
+    fast_icir: 4.6512
+    fast_win_rate: 0.5
+    fingerprint: 9cdb87ca76344bd4
+    horizon_profile:
+      best_horizon: 5
+      evaluated:
+      - horizon: 5
+        ic_mean: 0.059781
+        icir_nw: 5.6051
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.7527
+        status: ok
+      - horizon: 10
+        ic_mean: 0.072871
+        icir_nw: 5.3015
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.8008
+        status: ok
+      - horizon: 20
+        ic_mean: 0.086575
+        icir_nw: 4.6774
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.853
+        status: ok
+      - horizon: 40
+        ic_mean: 0.103512
+        icir_nw: 4.9169
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.9286
+        status: ok
+      - horizon: 60
+        ic_mean: 0.11146
+        icir_nw: 5.2116
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.9588
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 5
+      suggested_rebalance_days: 5
+    label_horizon: 5
+    nodes: 6
+    suggested_rebalance_days: 5
+  name: M_9CDB87CA
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 60
+    suggested_rebalance_days: 5
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
+- category: 自动挖掘-momentum_price
+  data_source: qlib
+  expression:
+    qlib: Ref(Mean(($amount / $circ_mv), 250), 10)
+  logic:
+    expected_direction: negative
+    return_source: amount
+    theory: 自动挖掘候选（promote 生成，待人工补经济含义）
+  meaning: 自动生成表达式：Ref(Mean(($amount / $circ_mv), 250), 10)
+  mining_meta:
+    deep_evidence:
+      admitted_at: '2026-12-20T17:55:19'
+      bonferroni_t_crit: 3.293
+      ic_mean: -0.031828
+      icir_nw: -2.7945
+      tier: satellite
+    depth: 4
+    engine: promote
+    family_inferred: momentum_price
+    fast_coverage: 1.0
+    fast_ic: -0.03183
+    fast_ic_5d: null
+    fast_icir: -2.7945
+    fast_win_rate: 0.5
+    fingerprint: c01e620ba388a492
+    horizon_profile:
+      best_horizon: 60
+      evaluated:
+      - horizon: 5
+        ic_mean: -0.041654
+        icir_nw: -3.9979
+        n_independent_periods: 145.6
+        n_obs: 728
+        positive_ic_ratio: 0.3173
+        status: ok
+      - horizon: 10
+        ic_mean: -0.054753
+        icir_nw: -4.0388
+        n_independent_periods: 72.8
+        n_obs: 728
+        positive_ic_ratio: 0.2541
+        status: ok
+      - horizon: 20
+        ic_mean: -0.070906
+        icir_nw: -3.8333
+        n_independent_periods: 36.4
+        n_obs: 728
+        positive_ic_ratio: 0.2088
+        status: ok
+      - horizon: 40
+        ic_mean: -0.093133
+        icir_nw: -3.8192
+        n_independent_periods: 18.2
+        n_obs: 728
+        positive_ic_ratio: 0.1332
+        status: ok
+      - horizon: 60
+        ic_mean: -0.109328
+        icir_nw: -4.1177
+        n_independent_periods: 12.1
+        n_obs: 728
+        positive_ic_ratio: 0.0618
+        status: ok
+      note: 周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差
+      selection_method: diagnostic_profile
+      status: ok
+      suggested_holding_days: 60
+      suggested_rebalance_days: 60
+    label_horizon: 5
+    nodes: 7
+    suggested_rebalance_days: 60
+  name: M_C01E620B
+  parameters:
+    freq: daily
+    label_horizon: 5
+    lookback: 250
+    suggested_rebalance_days: 60
+  ref: auto-mining
+  status: admitted
+  sub_category: mining_promote
+  version: 0.1-auto
 strategy_name_cn: 自动挖掘已入池因子存档
-description: 已通过深评的挖掘因子权威定义源，只增不删；退役用 status 标记。
-note: 由 src/qlworks/mining/bridge.upsert_admitted 维护，请勿手工整批覆盖。
+description: 【归档兼容投影】由统一因子资产目录 factor_data/mining/trials.db 生成，含 admitted 与 retired（status
+  标记）全部定义，用于定义/血缘追溯，不是训练输入清单。
+note: 训练与下游一律读干净清单 factor_data/factor_sets/mining_admitted_h<horizon>.json（仅 admitted
+  且通过 2023 前审计）；本 YAML 可由 scripts/mining/sync_asset_catalog.py --sync-projections
+  重建，需要仅含 admitted 的投影时用 scripts/mining/export_admitted_factor_set.py --active-archive。

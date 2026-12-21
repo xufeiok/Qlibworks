@@ -7,11 +7,20 @@
 """
 
 import logging
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+_CLEANING_MODULE = Path(__file__).resolve().parents[1] / "data" / "cleaning"
+_winsorize_by_mad = None
+if (_CLEANING_MODULE / "__init__.py").exists() or _CLEANING_MODULE.with_suffix(".py").exists():
+    try:
+        from qlworks.data.cleaning import winsorize_by_mad as _winsorize_by_mad
+    except Exception:
+        _winsorize_by_mad = None
 
 
 def winsorize(
@@ -25,13 +34,12 @@ def winsorize(
     if valid.sum() < 10:
         return s
 
-    if method == "mad":
+    if method == "mad" and _winsorize_by_mad is not None:
         try:
-            from qlworks.data.cleaning import winsorize_by_mad
             df = s.to_frame("value")
-            trimmed = winsorize_by_mad(df, columns=["value"], n_threshold=threshold)
+            trimmed = _winsorize_by_mad(df, columns=["value"], n_threshold=threshold)
             return trimmed["value"]
-        except (ImportError, Exception):
+        except Exception:
             pass
 
     vals = s[valid]
@@ -96,36 +104,46 @@ def neutralize(
     if method == "none":
         return factor_series
 
-    df = pd.DataFrame({"factor": factor_series})
-    dummies = []
+    x_parts = []
 
     use_industry = method in ("industry", "both", "industry_market")
     use_market = method in ("market", "both", "industry_market")
 
     if use_industry and industry_series is not None:
         ind_dummies = pd.get_dummies(industry_series.astype(str), prefix="ind", drop_first=False)
-        dummies.append(ind_dummies)
+        x_parts.append(ind_dummies.to_numpy(dtype=float))
 
     if use_market and mkt_cap is not None:
         mc = pd.to_numeric(mkt_cap, errors="coerce")
-        df["log_mkt"] = np.log(mc.where(mc > 0))  # 市值取对数，非正值置 NaN
-        dummies.append(df[["log_mkt"]])
+        log_mkt = np.log(mc.where(mc > 0)).to_numpy(dtype=float)
+        x_parts.append(log_mkt.reshape(-1, 1))
 
-    if not dummies:
+    if not x_parts:
         return factor_series
 
-    X = pd.concat(dummies, axis=1)
-    y = df["factor"]
-
-    valid = y.notna() & X.notna().all(axis=1)
-    if valid.sum() < 20:
+    x = np.hstack(x_parts).astype(float, copy=False)
+    y = factor_series.to_numpy(dtype=float)
+    valid = ~np.isnan(y) & np.isfinite(x).all(axis=1)
+    if int(valid.sum()) < 20:
         return factor_series
 
-    from sklearn.linear_model import Ridge
-    reg = Ridge(alpha=1e-5, fit_intercept=True)
-    reg.fit(X[valid], y[valid])
-    resid = pd.Series(np.nan, index=y.index)
-    resid[valid] = y[valid] - reg.predict(X[valid])
+    x_valid = x[valid]
+    y_valid = y[valid]
+    x_mean = x_valid.mean(axis=0)
+    y_mean = float(y_valid.mean())
+    xc = x_valid - x_mean
+    yc = y_valid - y_mean
+    gram = xc.T @ xc
+    gram.flat[:: gram.shape[0] + 1] += 1e-5
+    rhs = xc.T @ yc
+    try:
+        coef = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+    resid_valid = yc - xc @ coef
+
+    resid = pd.Series(np.nan, index=factor_series.index, dtype=float)
+    resid.iloc[np.flatnonzero(valid)] = resid_valid
     return resid
 
 

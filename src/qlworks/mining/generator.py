@@ -30,8 +30,9 @@ from qlworks.mining import grammar as G
 # 生成时优先使用的时序算子（Ref 偏移与窗口共用同一允许集合）
 # 注意：这里必须与 grammar 的算子白名单同步。2026-12-14 发现 Rank 已进 grammar
 # 的 TS_WINDOW_OPS，但生成器漏了它，导致 600 条批次里 Rank 出现 0 次。
-_TS_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Rank", "Corr", "Slope",
-           "EMA", "IdxMax", "IdxMin")
+_TS_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Rank", "Skew", "Kurt",
+           "Corr", "Cov", "Slope", "EMA", "IdxMax", "IdxMin")
+_PAIR_OPS = ("Corr", "Cov")
 _ARITH = ("+", "-", "*", "/")
 
 
@@ -83,11 +84,12 @@ class Generator:
         )[0]
 
         if kind == "ts1":
-            op = rng.choice([o for o in _TS_OPS if o not in ("Corr", "Slope")])
+            op = rng.choice([o for o in _TS_OPS if o not in set(_PAIR_OPS) | {"Slope"}])
             return G.op_node(op, self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
         if kind == "ts2":
             if rng.random() < 0.7:
-                return G.op_node("Corr", self._make(rng, depth + 1), self._make(rng, depth + 1),
+                return G.op_node(rng.choice(_PAIR_OPS), self._make(rng, depth + 1),
+                                 self._make(rng, depth + 1),
                                  G.const_node(rng.choice(self.windows)))
             return G.op_node("Slope", self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
         if kind == "arith":
@@ -163,7 +165,7 @@ class Generator:
         for f in self.fields:
             base = G.field_node(f)
             for op in _TS_OPS:
-                if op in ("Corr", "Slope"):
+                if op in set(_PAIR_OPS) | {"Slope"}:
                     continue
                 for w in self.windows:
                     out.append(G.op_node(op, base, G.const_node(w)))
@@ -188,7 +190,7 @@ class Generator:
         arith = pairs * 2 + neq * 2
         n_long_w = sum(1 for w in self.windows if w >= G._COMPARE_ACCUM_MIN_WINDOW)
         cmp_n = neq * 2 * n_long_w
-        corr = neq * len(self.windows)
+        corr = neq * len(self.windows) * len(_PAIR_OPS)
         slope = lv1 * len(self.windows)
         total = lv1 + arith + cmp_n + corr + slope
         return {"level1": lv1, "arith": arith, "cmp": cmp_n, "corr": corr,

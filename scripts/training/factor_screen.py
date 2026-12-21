@@ -63,13 +63,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # 只作用于 M_ 前缀的挖掘因子：它们的"选择过程"经历过账本里数千次试次，
 # 正式因子不是在这批假设里选出来的，不应被同一基数惩罚。
 _MINING_T_CRIT = 0.0
+_MINING_T_CRIT_BY_HORIZON: dict[int, float] = {}
+_CATALOG_RUN_ID = ""
 
 # [P0-2] 深评准入主路径的多重检验门参数。
 # 年化 ICIR 与 t 值差 sqrt(n/252) 倍，必须换算后再与 _MINING_T_CRIT 比较；
 # 直接拿 icir_nw 比 3.27 会把 t≈7 的因子误判成不合格。
 _IC_ANNUAL_FACTOR = 252.0
 _MINING_T_FLOOR = 2.0      # 账本未接入时的兜底 |t| 下限（HLZ 常规双尾 5% 量级）
-_MINING_T_DEFAULT_N = 1455  # --admit-only 无 IC 序列时，按 2020-2025 日频期数的保守缺省
+_MINING_T_DEFAULT_N = 729   # 准入窗 2020-2022 约 3 年交易日，避免按测试期长度放宽 t 门槛
 
 os.environ['MLFLOW_ALLOW_FILE_STORE'] = 'true'
 
@@ -101,7 +103,9 @@ from qlworks.config import QLIB_DATA_DIR
 from qlworks.pipeline_config import (
     LABEL_EXPR, LABEL_NAME, INSTRUMENTS, START_TIME, END_TIME,
     ICIR_WINDOW, FILTER_ST, FILTER_NEW_STOCKS,
-    ADMISSION_CUTOFF_DATE, ADMISSION_WINDOW_YEARS,
+    ADMISSION_CUTOFF_DATE, ADMISSION_WINDOW_YEARS, resolve_admission_eval_window,
+    FAMILY_CORE_THRESHOLDS, FAMILY_DEFAULT_HORIZON, HORIZON_SCAN,
+    admission_window_years_for_horizon,
     FILTER_LIMIT_UPDOWN, FILTER_SUSPENDED,
 )
 # [单脚本化 2026-10-12] 深评 + 准入（模块 B/C）——唯一评测脚本 = 本文件。
@@ -112,6 +116,9 @@ from qlworks.evaluation.factor_stats import (
     load_candidate_pool as _load_candidate_pool,
     load_label_frame as _fs_load_label_frame,
     normalize_factor_family as _normalize_factor_family,
+    build_admission_window as _build_admission_window,
+    build_factor_horizon_profile as _build_factor_horizon_profile,
+    prime_series_cache_from_frame as _fs_prime_series_cache,
 )
 from qlworks.evaluation import deep_eval as _deep_eval
 from qlworks.evaluation import FactorStore as _FactorStore
@@ -142,9 +149,7 @@ from qlworks.evaluation._legacy.select_momentum_price import (
 FAMILY_DEFS = {
     "quality": {
         "label": "Quality 质量基本面",
-        "ic_min": 0.015,          # 周频 IC 均值门槛（允许偏低但求稳）
-        "icir_min": 0.30,         # 周频 ICIR 门槛（[P0-核实] 0.35→0.30：慢变量口径，QMJ 美国 Sharpe 仅 0.40）
-        "win_rate_min": 0.52,     # 正 IC 占比（稳定性代理）
+        **FAMILY_CORE_THRESHOLDS["quality"],
         "special": {
             "cross_regime": True,   # 跨牛熊分段：分年度 IC 同号占比 >= regime_min_same_ratio
             "crowding": True,       # [P0-核实] False→True：QMJ Table VIII 质量价格负向预测未来 QMJ 收益
@@ -168,9 +173,7 @@ FAMILY_DEFS = {
     },
     "value": {
         "label": "Value 价值估值",
-        "ic_min": 0.025,          # [P0-核实] 0.015→0.025：对齐中证月度 RankIC 0.059-0.072 的周频折算
-        "icir_min": 0.50,         # [P0-核实] 0.35→0.50：AQR 单资产 Sharpe 0.29-0.57 对应 ICIR 量级
-        "win_rate_min": 0.53,     # [P0-核实] 0.52→0.53：对应中证月度胜率 61-65%
+        **FAMILY_CORE_THRESHOLDS["value"],
         "special": {
             "cross_regime": True,
             "crowding": False,
@@ -196,9 +199,7 @@ FAMILY_DEFS = {
     },
     "momentum_price": {
         "label": "Momentum&Price 量价趋势",
-        "ic_min": 0.020,          # 量价信号快，门槛最高
-        "icir_min": 0.40,
-        "win_rate_min": 0.54,
+        **FAMILY_CORE_THRESHOLDS["momentum_price"],
         "special": {
             "cross_regime": False,   # 量价半衰期短，分年度一致性要求放宽
             "crowding": True,        # 额外拥挤度检测（同家族平均相关上限）
@@ -229,9 +230,7 @@ FAMILY_DEFS = {
     },
     "sentiment": {
         "label": "Sentiment 预期情绪",
-        "ic_min": 0.012,          # [P0-核实] 0.018→0.012：文本/修正类 IC 普遍 0.01-0.03（Tetlock/LM/CJL）
-        "icir_min": 0.40,         # [P0-核实] 0.38→0.40：用稳定性补偿低 IC
-        "win_rate_min": 0.52,     # [P0-核实] 0.53→0.52
+        **FAMILY_CORE_THRESHOLDS["sentiment"],
         "special": {
             "cross_regime": False,  # [P0-核实] True→False：SYU 2012 证明情绪利润 70-80% 集中高情绪期，
                                     # 要求年度同号>=0.60 与理论冲突（即家族=0 的主因）；
@@ -252,9 +251,7 @@ FAMILY_DEFS = {
     },
     "risk": {
         "label": "Risk 风险流动性",
-        "ic_min": None,           # 不做 IC 强制要求
-        "icir_min": None,
-        "win_rate_min": None,
+        **FAMILY_CORE_THRESHOLDS["risk"],
         "special": {
             "cross_regime": False,
             "crowding": False,
@@ -1226,7 +1223,7 @@ def _screen_family_in_window(fam, fs, feature_cache, name_expr_map, label_series
 # [单脚本化 2026-10-12] 模块 B/C：深评 + 三关准入（唯一评测脚本模式）
 # ==============================================================================
 
-def _find_factor_in_library(m, name):
+def _find_factor_in_library(m, name, mining_dir=None):
     """在因子库全部策略中查找因子定义（含 duckdb_expr 自动计算字段）。"""
     for s in [s for s in m.list_strategies() if "dictionary" not in s]:
         try:
@@ -1244,35 +1241,18 @@ def _find_factor_in_library(m, name):
                             "_item_category": fd.get("category", ""),
                             "sub_category": fd.get("sub_category", ""),
                             "meaning": fd.get("meaning", ""),
-                            "_source_file": fd.get("_source_file", "")}
+                            "_source_file": fd.get("_source_file", ""),
+                            "mining_meta": fd.get("mining_meta") or {},
+                            "parameters": fd.get("parameters") or {},
+                            "label_horizon": _deep_eval.factor_label_horizon(fd)}
         except Exception:
             pass
-    # [2026-12-17 P1-5] mining_queue / mining_pending 已移出 factor_library
-    # （避免被 batch_compute --all 等全量扫描当正式因子），此处按同结构补查，
-    # 保证 --factor-list 深评仍能查到队列/待评因子定义。
-    import yaml as _yaml
-    _ext_dir = Path(__file__).resolve().parents[2] / "factor_data" / "mining"
-    for _fn, _sname in (("mining_queue.yaml", "mining_queue"),
-                        ("mining_pending.yaml", "mining_pending")):
-        _p = _ext_dir / _fn
-        if not _p.exists():
-            continue
-        try:
-            _cfg = _yaml.safe_load(_p.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        for fd in _cfg.get("factors", []) or []:
-            if fd.get("name") != name:
-                continue
-            expr = fd.get("expression", "")
-            duckdb_expr = ""
-            if isinstance(expr, dict):
-                duckdb_expr = str(expr.get("duckdb", ""))
-                expr = str(expr.get("qlib", str(expr)))
-            return {"name": name, "expr": str(expr), "duckdb_expr": duckdb_expr,
-                    "category": _sname, "_item_category": fd.get("category", ""),
-                    "sub_category": fd.get("sub_category", ""),
-                    "meaning": fd.get("meaning", ""), "_source_file": ""}
+    # mining_queue / mining_pending 已移出 factor_library，避免被全量扫描当正式因子；
+    # 通过 bridge 统一读取，确保 label_horizon 与 mining_meta 不丢失。
+    from qlworks.mining import bridge as _bridge
+    queued = _bridge.load_queue_factor(name, mining_dir=mining_dir)
+    if queued is not None:
+        return queued
     return None
 
 
@@ -1433,6 +1413,32 @@ def _run_deep_eval_mode(args, cfg):
         print("         处理方式：在 qlworks/evaluation/factor_stats.py 的 "
               "_FAMILY_KEYWORDS 补对应中文关键词，或修正 YAML 的 category 字段。")
 
+    eval_start, eval_end = resolve_admission_eval_window(
+        cfg["start_time"],
+        cfg["end_time"],
+        has_mining_candidate=any(str(f.get("name", "")).startswith("M_") for f in factors),
+        admit=bool(args.admit or args.admit_only),
+    )
+    _requested_start = str(cfg["start_time"])[:10]
+    _windows_by_horizon: dict[int, dict] = {}
+
+    def _admission_window_for(horizon: int) -> dict:
+        """按 horizon 返回研究窗口：慢周期使用更长前置样本，截止日不变。"""
+        h = max(int(horizon or 5), 1)
+        if h not in _windows_by_horizon:
+            years = admission_window_years_for_horizon(
+                h, ADMISSION_WINDOW_YEARS
+            )
+            _windows_by_horizon[h] = _build_admission_window(
+                ADMISSION_CUTOFF_DATE, years
+            )
+        return _windows_by_horizon[h]
+
+    if (eval_start, eval_end) != (cfg["start_time"], cfg["end_time"]):
+        print(f"  [时间隔离] 深评/准入窗口截断为 {eval_start} ~ {eval_end}"
+              f"（严格早于测试期 {ADMISSION_CUTOFF_DATE}）")
+    cfg["start_time"], cfg["end_time"] = eval_start, eval_end
+
     _tm = time.monotonic()
     print("=" * 66)
     print("  单因子评测（深评 + 三关准入）· 唯一评测脚本 factor_screen.py")
@@ -1446,18 +1452,52 @@ def _run_deep_eval_mode(args, cfg):
 
     qlib.init(provider_uri=str(QLIB_DATA_DIR), region="cn", joblib_backend="threading")
 
+    global _CATALOG_RUN_ID
+    _CATALOG_RUN_ID = ""
+    try:
+        from qlworks.asset_catalog import FactorAssetCatalog
+        from qlworks.runtime_manifest import collect_runtime_manifest
+
+        with FactorAssetCatalog(root=PROJECT_ROOT) as _catalog:
+            _CATALOG_RUN_ID = _catalog.record_run(
+                "factor_screen",
+                manifest=collect_runtime_manifest(data_cutoff=eval_end),
+                inputs={
+                    "factors": [f.get("name") for f in factors],
+                    "admit": bool(args.admit or args.admit_only),
+                    "walk_forward": bool(args.walk_forward),
+                    "window": {"start": eval_start, "end": eval_end},
+                },
+                status="running",
+            )
+    except Exception as _catalog_exc:
+        print(f"  [资产目录] 运行血缘登记跳过（{_catalog_exc}）")
+
     # [mining-ledger] 取挖掘账本的 Bonferroni 临界 |t|，用于 M_ 因子加严
     global _MINING_T_CRIT
+    global _MINING_T_CRIT_BY_HORIZON
     try:
         from qlworks.mining.ledger import Ledger as _MiningLedger
         _ml = _MiningLedger()
         _mc = _ml.correction_level()
         _MINING_T_CRIT = float(_mc.get("t_crit") or 0.0)
+        _MINING_T_CRIT_BY_HORIZON = {}
+        for _h in (5, 20):
+            _hc = _ml.correction_level(horizon=_h)
+            _MINING_T_CRIT_BY_HORIZON[_h] = max(
+                float(_MINING_T_FLOOR),
+                float(_hc.get("t_crit") or 0.0),
+            )
+        _h_text = " / ".join(
+            f"{_h}d={_MINING_T_CRIT_BY_HORIZON[_h]:.2f}"
+            for _h in sorted(_MINING_T_CRIT_BY_HORIZON)
+        )
         print(f"  [挖掘账本] N_eff={_mc.get('n_eff'):.1f}  Bonferroni 临界 |t|={_MINING_T_CRIT:.2f}"
-              f"（仅对 M_ 因子生效）")
+              f"（分周期: {_h_text}；仅对 M_ 因子生效）")
         _ml.close()
     except Exception as _exc:
         _MINING_T_CRIT = 0.0
+        _MINING_T_CRIT_BY_HORIZON = {}
         print(f"  [挖掘账本] 未接入（{_exc}）")
 
     # ── 模块 B：深评（仅统计，不建任何树模型；机构：单因子评测阶段无模型）──
@@ -1467,19 +1507,38 @@ def _run_deep_eval_mode(args, cfg):
         for f in factors:
             results.append({"name": f["name"], "factor_info": f,
                             "tier": args.tier or "satellite",
-                            "ic_mean": None, "icir_nw": None, "result": None})
+                            "ic_mean": None, "icir_nw": None, "result": None,
+                            "label_horizon": _deep_eval.factor_label_horizon(f)})
     else:
         print("\n[深评] 开始完整深评（仅统计，不建任何树模型；机构：单因子评测阶段无模型）...")
-        results = _deep_eval.evaluate_factor_list(
-            factors,
-            start_time=cfg["start_time"], end_time=cfg["end_time"],
-            pool=args.pool or cfg["instruments"],
-            recompute=args.recompute,
-            walk_forward=args.walk_forward,
-            qlib_data_dir=QLIB_DATA_DIR,
-            instruments_dir=QLIB_DATA_DIR / "instruments",
-            log=log,
+        groups: dict[int, list[dict]] = {}
+        for f in factors:
+            h = _deep_eval.factor_label_horizon(f)
+            groups.setdefault(h, []).append(f)
+        _want_precutoff = bool(
+            any(str(f.get("name", "")).startswith("M_") for f in factors)
+            or args.admit or args.admit_only
         )
+        _default_start = str(CONFIG["start_time"])[:10]
+        results = []
+        for h, group in sorted(groups.items()):
+            group_start = eval_start
+            if _want_precutoff and _requested_start == _default_start:
+                group_start = min(eval_start, _admission_window_for(h)["corr_start"])
+            print(f"  [深评窗口] {h}日因子: {group_start} ~ {eval_end}")
+            results.extend(_deep_eval.evaluate_factor_list(
+                group,
+                start_time=group_start, end_time=eval_end,
+                pool=args.pool or cfg["instruments"],
+                recompute=args.recompute,
+                walk_forward=args.walk_forward,
+                report_extras=not bool(args.admit),
+                qlib_data_dir=QLIB_DATA_DIR,
+                instruments_dir=QLIB_DATA_DIR / "instruments",
+                log=log,
+            ))
+        _order = {f["name"]: i for i, f in enumerate(factors)}
+        results.sort(key=lambda r: _order.get(r.get("name"), 10**9))
         print(f"[深评] 完成（{time.monotonic() - _tm:.1f}s）")
         _sync_mining_ledger(results, "computed")
 
@@ -1496,26 +1555,71 @@ def _run_deep_eval_mode(args, cfg):
         _fd_root = Path(__file__).resolve().parents[2] / "factor_data"
         pool_path = _fd_root / "registry" / "candidate_pool.json"
         warehouse_root = _fd_root / "warehouse"
-        # 准入窗口标签（严格早于 ADMISSION_CUTOFF_DATE；window 由 factor_stats 内部按年切片）
-        from qlworks.evaluation.factor_stats import build_admission_window as _build_win
-        _win = _build_win(thresholds["admission_cutoff_date"], thresholds["admission_window_years"])
-        label_frame = _fs_load_label_frame(
-            cfg["label_expr"], cfg["label_name"], cfg["instruments"],
-            QLIB_DATA_DIR, _win["corr_start"], _win["corr_end"],
-        )
+        # 准入窗口标签（严格早于 ADMISSION_CUTOFF_DATE；20 日等慢周期使用更长前置窗口）
+        label_frames: dict[tuple[int, str, str], object] = {}
+        warehouse_series_cache: dict = {}
+        admission_store = _FactorStore(_DEFAULT_CONFIG)
+
+        def _prime_scratch_admission_cache(record: dict, name: str, horizon: int) -> None:
+            """把尚未入正式仓库的深评 scratch 序列注入准入序列缓存。
+
+            正式 warehouse 已存在时不覆盖；仅在本次深评走 scratch 或仓库缺失时注入。
+            """
+            win = _admission_window_for(horizon)
+            start, end = win["corr_start"], win["corr_end"]
+            is_scratch = str(record.get("storage_source") or "") == "scratch"
+            if not is_scratch and admission_store.has_warehouse_data(name, start, end):
+                return
+            if not admission_store.get_scratch_data_path(name).exists():
+                return
+            frame = admission_store.load_from_scratch(name, start, end)
+            if frame is None or frame.empty:
+                return
+            series = _fs_prime_series_cache(
+                warehouse_root, name, start, end, frame, warehouse_series_cache
+            )
+            if series is not None:
+                print(
+                    f"  [准入数据] {name}: 使用 scratch 序列 "
+                    f"({start} ~ {end})"
+                )
+
+        def _admission_label_frame(horizon: int, window: dict | None = None):
+            """按因子持有期加载准入窗口标签，避免 20 日因子误用 5 日标签。"""
+            h = max(int(horizon or 5), 1)
+            win = window or _admission_window_for(h)
+            key = (h, str(win["corr_start"])[:10], str(win["corr_end"])[:10])
+            if key not in label_frames:
+                lexpr, lname = _deep_eval.build_label_spec(h)
+                label_frames[key] = _fs_load_label_frame(
+                    lexpr, lname, cfg["instruments"],
+                    QLIB_DATA_DIR, win["corr_start"], win["corr_end"],
+                    horizon=h,
+                )
+            return label_frames[key]
 
         # ── [seed-quota] 首批建池种子配额（机构 seed alpha 策略）──
         # 仅当候选池为空（种子阶段）且启用配额时生效：每家族最多 N 个、按 |ICIR_NW| 降序截断，
         # 防止首批因子全堆一族；池非空后走正常增量三关（增量边际检验自然接管）。
         _pool_now = _load_candidate_pool(pool_path, thresholds)
         _admit_queue = list(results)
+        # risk 家族不是 alpha，先于 seed-quota、Bonferroni 与 tier 判断分流。
+        _risk_records = []
+        _alpha_queue = []
+        for _r in _admit_queue:
+            _fi = _r.get("factor_info") or {}
+            if str(_r.get("name") or "").startswith("M_") and _fi.get("category") == "risk":
+                _risk_records.append(_r)
+            else:
+                _alpha_queue.append(_r)
+        _admit_queue = _alpha_queue
         if args.seed_quota and args.seed_quota > 0 and not _pool_now.get("factors"):
             # 先补全每个候选的 ICIR_NW（admit_only 从 registry 读）
             _ranked = []
-            for r in results:
+            for r in _admit_queue:
                 if args.admit_only:
                     _im, _inw = _read_registry_metrics(r["name"])
-                    r = dict(r, ic_mean=_im, icir_nw=_inw)
+                    r["ic_mean"], r["icir_nw"] = _im, _inw
                 _ranked.append(r)
             # 按家族分组 → |ICIR_NW| 降序 → 每家族取前 N
             from collections import defaultdict
@@ -1535,6 +1639,11 @@ def _run_deep_eval_mode(args, cfg):
                          + ("..." if len(_grp) - len(_cut) > 5 else "")
                          if len(_grp) - len(_cut) > 0 else ""))
             _admit_queue = _keep
+            _keep_names = {x.get("name") for x in _keep}
+            _risk_ids = {id(x) for x in _risk_records}
+            for _r in results:
+                if id(_r) not in _risk_ids and _r.get("name") not in _keep_names:
+                    _r["_pre_admit_skip"] = "seed_quota_skipped"
         elif args.seed_quota and args.seed_quota > 0:
             print(f"  [seed-quota] 候选池非空（{len(_pool_now.get('factors', []))} 个），种子配额不生效，走正常增量三关")
 
@@ -1546,24 +1655,114 @@ def _run_deep_eval_mode(args, cfg):
                 if _r.get("icir_nw") is None:
                     _im, _inw = _read_registry_metrics(_r["name"])
                     _r["ic_mean"], _r["icir_nw"] = _im, _inw
+            for _r in _risk_records:
+                if _r.get("icir_nw") is None:
+                    _im, _inw = _read_registry_metrics(_r["name"])
+                    _r["ic_mean"], _r["icir_nw"] = _im, _inw
+
+        if _risk_records:
+            for _r in _risk_records:
+                _h = _deep_eval.factor_label_horizon(_r.get("factor_info") or {})
+                _tc = float(_MINING_T_CRIT_BY_HORIZON.get(_h, _MINING_T_CRIT) or 0.0)
+                _, _t_val, _ = _mining_t_gate(_r, _tc)
+                _stash_risk_candidate(_r, _t_val, _tc)
+                _sync_mining_ledger([_r], "risk_stash")
+
         _m_tinfo = {}
-        if _MINING_T_CRIT > 0:
+        if any(str(_r.get("name") or "").startswith("M_") for _r in _admit_queue):
             _kept, _dropped = [], []
             for _r in _admit_queue:
-                _ok, _t, _n = _mining_t_gate(_r, _MINING_T_CRIT)
-                _m_tinfo[_r.get("name")] = (_t, _n)
-                (_kept if _ok else _dropped).append(_r)
+                _h = _deep_eval.factor_label_horizon(_r.get("factor_info") or {})
+                _tc = float(_MINING_T_CRIT_BY_HORIZON.get(_h, _MINING_T_CRIT) or 0.0)
+                _ok, _t, _n = _mining_t_gate(_r, _tc)
+                _m_tinfo[_r.get("name")] = (_t, _n, _tc)
+                if _ok:
+                    _kept.append(_r)
+                else:
+                    _r["_pre_admit_skip"] = "bonferroni_t_gate_fail"
+                    _dropped.append(_r)
             if _dropped:
-                print(f"  [多重检验门] Bonferroni |t|≥{max(_MINING_T_FLOOR, _MINING_T_CRIT):.2f} "
-                      f"拦下 {len(_dropped)} 个挖掘因子（t=年化ICIR×√(n/252)）：")
+                print(f"  [多重检验门] 按 horizon 的 Bonferroni 门槛拦下 "
+                      f"{len(_dropped)} 个挖掘因子（t=年化ICIR×√(n/252)）：")
                 for _r in _dropped:
-                    _t, _n = _m_tinfo.get(_r.get("name"), (float("nan"), 0))
+                    _t, _n, _tc = _m_tinfo.get(
+                        _r.get("name"), (float("nan"), 0, _MINING_T_CRIT)
+                    )
                     print(f"    - {_r.get('name')}: icir_nw={(_r.get('icir_nw') or 0):+.3f} "
-                          f"n={_n} → |t|={abs(_t):.2f}")
+                          f"n={_n} → |t|={abs(_t):.2f} < {max(_MINING_T_FLOOR, _tc):.2f}")
             else:
                 print(f"  [多重检验门] {len(_kept)} 个挖掘因子全部通过 "
-                      f"（|t|≥{max(_MINING_T_FLOOR, _MINING_T_CRIT):.2f}）")
+                      f"（按 horizon 门槛）")
             _admit_queue = _kept
+
+        # ── [P2 审计前移] 准入前价格暴露/同质门校验（默认开，可用 --no-pre-admit-audit 关闭）──
+        # 复用 audit_admitted_factors 同一套阈值与实现（LiteEval 800 股面板 +
+        # compute_correlation_matrix），不新增算法；未过门因子在入池前拦下，
+        # 避免"先入池再靠复核审计剔除"的返工。
+        # [DSHPro 裁决 2026-12-21] 经二轮复核后设为默认开启；显式 --no-pre-admit-audit 关闭时
+        # 完全不跑这道门，准入退回原三关口径。
+        # 单一开关：显式关闭时整段不执行（不导入、不加载面板、不算同质），
+        # 准入队列原样进入后续三关；apply_pre_admit_gate 的 enabled 再兜一层。
+        _pre_admit_on = getattr(args, "pre_admit_audit", True)
+        if _pre_admit_on and _admit_queue:
+            try:
+                from qlworks.evaluation.pre_admit_audit import (
+                    apply_pre_admit_gate as _apply_pre_admit,
+                )
+                from qlworks.evaluation.factor_stats import (
+                    compute_correlation_matrix as _ccm,
+                )
+
+                # 实际股票池：--pool 显式指定优先，否则用配置默认（与深评/准入同一口径）
+                _pre_admit_pool = str(args.pool or cfg["instruments"])
+                _cache_dir = Path(args.pre_admit_cache_dir) if args.pre_admit_cache_dir else (
+                    _fd_root / "mining" / "cache" / "pre_admit"
+                )
+                _cands = []
+                for _r in _admit_queue:
+                    _fi = dict(_r.get("factor_info") or {})
+                    _expr = _fi.get("expression")
+                    if isinstance(_expr, dict):
+                        _expr = _expr.get("qlib") or ""
+                    _cands.append({
+                        "name": _r.get("name"),
+                        "expression": _expr or "",
+                        "horizon": _deep_eval.factor_label_horizon(_fi),
+                        "family": str(_fi.get("category") or ""),
+                    })
+
+                def _homogeneity_fn(names, horizon, _ccm=_ccm):
+                    """同周期组内最大 |corr|：与准入第一关同一实现（RankIC 相关矩阵）。"""
+                    _win = _admission_window_for(horizon)
+                    _mat = _ccm(
+                        warehouse_root, list(names),
+                        _win["corr_start"], _win["corr_end"],
+                        series_cache=warehouse_series_cache,
+                    )
+                    if _mat is None or _mat.empty:
+                        return {}
+                    _arr = _mat.abs().to_numpy(dtype="float64")
+                    np.fill_diagonal(_arr, np.nan)
+                    return {
+                        nm: (None if not np.isfinite(v) else float(v))
+                        for nm, v in zip(_mat.index, np.nanmax(_arr, axis=1))
+                    }
+
+                _passed, _blocked = _apply_pre_admit(
+                    _cands, enabled=_pre_admit_on, cache_dir=_cache_dir,
+                    homogeneity_fn=_homogeneity_fn,
+                    instruments=_pre_admit_pool, qlib_data_dir=QLIB_DATA_DIR,
+                )
+                if _blocked:
+                    _skip_of = {c["name"]: c["_pre_admit_skip"] for c in _blocked}
+                    for _r in _admit_queue:
+                        if _r.get("name") in _skip_of:
+                            _r["_pre_admit_skip"] = _skip_of[_r["name"]]
+                    _admit_queue = [_r for _r in _admit_queue
+                                    if _r.get("name") not in _skip_of]
+            except Exception as _exc:  # noqa: BLE001
+                # 前移校验是附加门，失败不阻断准入主流程（保持原口径继续）
+                print(f"  [准入前审计] 跳过（{_exc}），按原口径继续准入")
 
         admitted = 0
         for i, r in enumerate(_admit_queue, 1):
@@ -1571,20 +1770,14 @@ def _run_deep_eval_mode(args, cfg):
             tier = args.tier or r.get("tier") or "satellite"
             print(f"  [admit {i}/{len(_admit_queue)}] {name} (tier={tier}) ...")
             if tier not in ("core", "satellite"):
+                r["_pre_admit_skip"] = f"tier_{tier}_not_admittable"
                 print(f"  [admit] {name}: 评测档位={tier}（非 core/satellite），不入候选池"
                       f"——先调因子再评测（机构范式：reject 不进 Alpha Book）")
-                continue
-            # [P0-2] 风控家族隔离：挖掘出的 risk 因子不进 alpha 候选池
-            if name.startswith("M_") and (r.get("factor_info") or {}).get("category") == "risk":
-                _t, _n = _m_tinfo.get(name, (float("nan"), 0))
-                _stash_risk_candidate(r, _t, _MINING_T_CRIT)
-                # [2026-12-17] risk 留档后回写账本：否则该条永远停在 computed，
-                # 账本分不清"深评完成"与"已转风控备选池"
-                _sync_mining_ledger([r], "risk_stash")
                 continue
             if args.admit_only:
                 ic_mean, icir_nw = _read_registry_metrics(name)
                 if ic_mean is None:
+                    r["_pre_admit_skip"] = "missing_registry_metrics"
                     print(f"  [跳过] {name}: registry 无 IC 指标——请用 `--deep-eval --admit` 评测即入库（机构范式主路径）")
                     continue
             else:
@@ -1592,15 +1785,67 @@ def _run_deep_eval_mode(args, cfg):
                 icir_nw = r.get("icir_nw")
             # [2026-11-20] 提取深评环境/时效标签，写入候选池条目供训练按环境选用
             eval_tags = _extract_eval_tags(r.get("result"))
+            factor_horizon = (
+                r.get("label_horizon")
+                or _deep_eval.factor_label_horizon(r.get("factor_info") or {})
+            )
+            profile_win = _admission_window_for(factor_horizon)
+            factor_info = dict(r.get("factor_info") or {})
+            r["factor_info"] = factor_info
+
+            def _build_profile_for_admit(
+                _record=r,
+                _factor_name=name,
+                _factor_horizon=factor_horizon,
+                _profile_win=profile_win,
+                _ic_mean=ic_mean,
+            ) -> dict:
+                """仅在四关通过后计算多周期画像，避免拒绝候选加载五套标签。"""
+                try:
+                    profile_labels = {
+                        h: _admission_label_frame(h, _profile_win)
+                        for h in HORIZON_SCAN
+                    }
+                    profile = _build_factor_horizon_profile(
+                        warehouse_root,
+                        _factor_name,
+                        profile_labels,
+                        horizons=HORIZON_SCAN,
+                        start=_profile_win["corr_start"],
+                        end=_profile_win["corr_end"],
+                        direction="positive" if (_ic_mean or 0) >= 0 else "negative",
+                        series_cache=warehouse_series_cache,
+                    )
+                except Exception as exc:
+                    profile = {
+                        "status": "error",
+                        "error": str(exc),
+                        "selection_method": "diagnostic_profile",
+                    }
+                _record["horizon_profile"] = profile
+                if profile.get("best_horizon"):
+                    print(f"    [周期画像] 建议调仓周期={profile['best_horizon']}日"
+                          f"（准入周期={_factor_horizon}日，仅作诊断建议）")
+                return profile
+
+            _prime_scratch_admission_cache(r, name, factor_horizon)
             ok = _run_admit_decision(
                 pool_path, thresholds, warehouse_root,
-                name, r.get("factor_info") or {}, tier, ic_mean, icir_nw,
-                label_frame=label_frame, eval_tags=eval_tags,
+                name, factor_info, tier, ic_mean, icir_nw,
+                label_frame=_admission_label_frame(factor_horizon), eval_tags=eval_tags,
+                label_horizon=factor_horizon,
+                admission_window=_admission_window_for(factor_horizon),
+                series_cache=warehouse_series_cache,
+                horizon_profile_builder=_build_profile_for_admit,
+                catalog_run_id=_CATALOG_RUN_ID,
             )
             if ok:
                 admitted += 1
+                _materialize_factor_warehouse(r, name)
                 # [P0-1] 入池即存档：pending 每批整批覆盖，已入池因子的定义必须落 admitted
                 _archive_admitted(r, name)
+            else:
+                r["_three_gate_rejected"] = True
         print(f"\n[准入汇总] {admitted}/{len(_admit_queue)} 个因子进入候选池"
               + (f"（seed-quota 每家族 {args.seed_quota} 个）" if args.seed_quota else ""))
     else:
@@ -1609,6 +1854,35 @@ def _run_deep_eval_mode(args, cfg):
     # [账本回写] 准入段结束 → 按候选池现状给挖掘因子补 admit
     if (args.admit or args.admit_only) and results:
         _sync_mining_ledger(results, "pool")
+
+    if _CATALOG_RUN_ID:
+        try:
+            from qlworks.asset_catalog import FactorAssetCatalog
+            from qlworks.runtime_manifest import collect_runtime_manifest
+
+            with FactorAssetCatalog(root=PROJECT_ROOT) as _catalog:
+                _catalog.record_run(
+                    "factor_screen",
+                    run_id=_CATALOG_RUN_ID,
+                    manifest=collect_runtime_manifest(data_cutoff=eval_end),
+                    inputs={
+                        "factors": [f.get("name") for f in factors],
+                        "admit": bool(args.admit or args.admit_only),
+                        "walk_forward": bool(args.walk_forward),
+                        "window": {"start": eval_start, "end": eval_end},
+                    },
+                    outputs={
+                        "results": [
+                            {"name": r.get("name"), "tier": r.get("tier"),
+                             "ic_mean": r.get("ic_mean"), "icir_nw": r.get("icir_nw")}
+                            for r in results
+                        ],
+                        "admitted": int(admitted) if "admitted" in locals() else 0,
+                    },
+                    status="completed",
+                )
+        except Exception as _catalog_exc:
+            print(f"  [资产目录] 运行完成态登记跳过（{_catalog_exc}）")
 
     print(f"\n[完成] 深评模式结束，总耗时 {time.monotonic() - _tm:.1f}s | 运行日志: {_RUN_LOG_PATH}")
     return 0
@@ -1697,6 +1971,60 @@ def _mining_t_gate(rec, t_crit: float, default_n: int = _MINING_T_DEFAULT_N):
     return passed, t, n
 
 
+def _materialize_factor_warehouse(rec, name: str) -> None:
+    """把准入/风控因子从 scratch 物化到正式仓库，并扩展到完整训练区间。"""
+    try:
+        from dataclasses import replace as _replace
+
+        from qlworks.evaluation import DEFAULT_CONFIG as _EvalConfig
+        from qlworks.mining import bridge as _bridge
+
+        info = rec.get("factor_info") or {}
+        expr = _bridge.extract_factor_expression(info)
+        if not expr:
+            print(f"  [仓库物化] {name} 缺少表达式，跳过")
+            return
+        full_start, full_end = START_TIME, END_TIME
+        try:
+            calendar = Path(QLIB_DATA_DIR) / "calendars" / "day.txt"
+            lines = [
+                line.strip() for line in calendar.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if lines and lines[-1][:10] > str(full_end)[:10]:
+                full_end = lines[-1][:10]
+        except Exception:
+            pass
+        _base = PROJECT_ROOT / "factor_data"
+        store = _FactorStore(_replace(
+            _EvalConfig,
+            warehouse_dir=str(_base / "warehouse"),
+            factors_dir=str(_base / "qualified_factors"),
+            cache_dir=str(_base / "cache"),
+            registry_dir=str(_base / "registry"),
+            report_dir=str(_base / "reports"),
+        ))
+        if rec.get("storage_source") == "scratch" or store._scratch_data_path(name).exists():
+            result = store.materialize_from_scratch(
+                name,
+                expr,
+                full_start=full_start,
+                full_end=full_end,
+                semantic_meta=info,
+            )
+            print(f"  [仓库物化] {name}: scratch → warehouse "
+                  f"({result.get('materialized_rows', 0):,} 行，"
+                  f"扩展至 {full_start} ~ {full_end})")
+        elif store._warehouse_data_path(name).exists():
+            store.ensure_warehouse_range(
+                name, expr, full_start, full_end, semantic_meta=info
+            )
+        else:
+            print(f"  [仓库物化] {name} 无 scratch 或正式数据，跳过重算")
+    except Exception as exc:
+        print(f"  [仓库物化] {name} 失败（{exc}），不影响已写入的准入记录")
+
+
 def _stash_risk_candidate(rec, t_val: float, t_crit: float, extra: dict = None) -> None:
     """把挖掘出的 risk 家族因子写入风控备选池（不进 alpha 候选池）。
 
@@ -1711,30 +2039,39 @@ def _stash_risk_candidate(rec, t_val: float, t_crit: float, extra: dict = None) 
         失败只打印一行，不阻断准入主流程。
     """
     try:
+        from qlworks.mining import bridge as _bridge
+        from qlworks.asset_catalog import FactorAssetCatalog
+
         p = PROJECT_ROOT / "factor_data" / "registry" / "mining_risk_candidates.json"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        data = {"updated_at": datetime.now().isoformat(timespec="seconds"), "factors": []}
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8")) or data
-            except Exception:
-                pass
-        items = {f.get("name"): f for f in (data.get("factors") or []) if isinstance(f, dict)}
-        items[rec.get("name")] = {
+        now = datetime.now().isoformat(timespec="seconds")
+        info = rec.get("factor_info") or {}
+        entry = {
             "name": rec.get("name"),
-            "expression": ((rec.get("factor_info") or {}).get("expression") or {}).get("qlib"),
+            "expression": _bridge.extract_factor_expression(info),
             "family": "risk",
+            "label_horizon": _deep_eval.factor_label_horizon(info),
             "ic_mean": rec.get("ic_mean"),
             "icir_nw": rec.get("icir_nw"),
             "t_stat": None if t_val != t_val else round(float(t_val), 3),
             "bonferroni_t_crit": round(float(t_crit or 0.0), 3),
             "note": "风控备选：risk 家族挖掘因子，不参与 alpha 候选池配权",
-            "stashed_at": datetime.now().isoformat(timespec="seconds"),
+            "stashed_at": now,
         }
         if extra:
-            items[rec.get("name")].update(extra)
-        data["factors"] = list(items.values())
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            entry.update(extra)
+        with FactorAssetCatalog(root=PROJECT_ROOT) as catalog:
+            catalog.ensure_bootstrapped(PROJECT_ROOT)
+            catalog.sync_risk_candidates(
+                {"updated_at": now, "factors": [entry]},
+                change_reason="risk_stash",
+                run_id=_CATALOG_RUN_ID,
+            )
+            projected = catalog.export_risk_candidates()
+            _bridge._atomic_write_text(
+                p, json.dumps(projected, ensure_ascii=False, indent=2)
+            )
+            catalog.record_projection("risk_candidates", p)
+        _materialize_factor_warehouse(rec, str(rec.get("name") or ""))
         print(f"  [风控隔离] {rec.get('name')} → {p.name}（risk 家族不进 alpha 池）")
     except Exception as exc:
         print(f"  [风控隔离] {rec.get('name')} 留档失败（{exc}），已跳过入池")
@@ -1756,7 +2093,7 @@ def _archive_admitted(rec, name: str) -> None:
         from qlworks.mining import grammar as _G
 
         info = rec.get("factor_info") or {}
-        expr = (info.get("expression") or {}).get("qlib")
+        expr = _bridge.extract_factor_expression(info)
         if not expr:
             print(f"  [入池存档] {name} 无 expression.qlib，跳过存档")
             return
@@ -1765,18 +2102,27 @@ def _archive_admitted(rec, name: str) -> None:
         if _bridge.name_for(fp) != name:
             print(f"  [入池存档] {name} 指纹不符（{_bridge.name_for(fp)}），疑似定义漂移，跳过")
             return
+        horizon = _deep_eval.factor_label_horizon(info)
+        horizon_profile = info.get("horizon_profile") or rec.get("horizon_profile") or {}
+        ic_mean = float(rec.get("ic_mean")) if rec.get("ic_mean") is not None else None
+        icir_nw = float(rec.get("icir_nw")) if rec.get("icir_nw") is not None else None
         items = [{"fingerprint": fp, "node": node,
-                  "ic": rec.get("ic_mean"), "icir": rec.get("icir_nw"),
-                  "coverage": 1.0, "win_rate": 0.5}]
-        entries = _bridge.build_entries(items, family=info.get("category"), engine="mining_random")
+                  "ic": ic_mean, "icir": icir_nw,
+                  "coverage": 1.0, "win_rate": 0.5,
+                  "horizon": horizon,
+                  "horizon_profile": horizon_profile}]
+        engine = (info.get("mining_meta") or {}).get("engine") or "mining_random"
+        entries = _bridge.build_entries(items, family=info.get("category"), engine=engine)
         evidence = {fp: {
             "tier": rec.get("tier"),
-            "ic_mean": rec.get("ic_mean"),
-            "icir_nw": rec.get("icir_nw"),
+            "ic_mean": ic_mean,
+            "icir_nw": icir_nw,
             "bonferroni_t_crit": round(float(_MINING_T_CRIT or 0.0), 3),
             "admitted_at": datetime.now().isoformat(timespec="seconds"),
         }}
-        _bridge.upsert_admitted(entries, evidence=evidence)
+        _bridge.upsert_admitted(
+            entries, evidence=evidence, run_id=_CATALOG_RUN_ID
+        )
     except Exception as exc:
         print(f"  [入池存档] {name} 失败（{exc}），候选池写入不受影响")
 
@@ -1787,7 +2133,7 @@ def _sync_mining_ledger(results, stage: str) -> None:
     入参:
         results: 深评结果列表，元素含 name / ic_mean / icir_nw / tier
         stage: "computed"=深评完成；"risk_stash"=risk 家族转入风控备选池；
-               "pool"=按候选池现状回填 admit
+               "pool"=按候选池现状回填 admit / watchlist / reject
     说明:
         账本的状态机只有接上下游才能算出"挖了多少、活了多少"，
         否则 N_eff 与边际发现率永远是半截数据。
@@ -1803,23 +2149,30 @@ def _sync_mining_ledger(results, stage: str) -> None:
         return
 
     pool_names = set()
+    watch_names = set()
     if stage == "pool":
         p = PROJECT_ROOT / "factor_data" / "registry" / "candidate_pool.json"
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                for f in (data.get("factors") or []):
-                    if isinstance(f, dict) and f.get("name"):
-                        pool_names.add(str(f["name"]))
-            except Exception:
-                pass
+        try:
+            data = _load_candidate_pool(p, {})
+            for f in (data.get("factors") or []):
+                if isinstance(f, dict) and f.get("name"):
+                    pool_names.add(str(f["name"]))
+            for f in (data.get("watchlist") or []):
+                if isinstance(f, dict) and f.get("name"):
+                    watch_names.add(str(f["name"]))
+        except Exception as exc:
+            print(f"  [账本回写] 资产目录/候选池读取失败（{exc}），中止回写以避免误标 reject")
+            led.close()
+            return
 
     try:
         # 全表建 名称→指纹 映射：早期批次的 to_warehouse 曾因未提交丢失，
         # 这些因子在账本里仍是 deferred，按状态过滤会漏掉它们。
-        rows = led.conn.execute("SELECT fingerprint FROM trials").fetchall()
+        rows = led.conn.execute("SELECT fingerprint, verdict FROM trials").fetchall()
         fp_of = {name_for(r["fingerprint"]): r["fingerprint"] for r in rows}
+        cur_verdict = {r["fingerprint"]: r["verdict"] for r in rows}
         n = 0
+        meta_updates = []
         for r in results:
             name = str(r.get("name") or "")
             fp = fp_of.get(name)
@@ -1828,20 +2181,64 @@ def _sync_mining_ledger(results, stage: str) -> None:
             if stage == "computed":
                 led.mark_verdict(fp, "computed", commit=False,
                                  deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
-                                 deep_tier=r.get("tier"))
+                                 deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"))
                 n += 1
+                meta_updates.append((name, "computed", r.get("tier")))
             elif stage == "risk_stash":
                 led.mark_verdict(fp, "risk_stash", commit=False,
                                  deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
                                  deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"),
                                  risk_stash_file="mining_risk_candidates.json")
                 n += 1
+                meta_updates.append((name, "risk_stash", r.get("tier")))
+            elif stage == "pool" and cur_verdict.get(fp) == "risk_stash":
+                continue
             elif name in pool_names:
                 led.mark_verdict(fp, "admit", commit=False,
                                  deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
-                                 deep_tier=r.get("tier"))
+                                 deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"))
                 n += 1
+                meta_updates.append((name, "admit", r.get("tier")))
+            elif stage == "pool" and r.get("_pre_admit_skip"):
+                led.mark_verdict(fp, "computed", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"),
+                                 deep_skip=str(r.get("_pre_admit_skip")))
+                n += 1
+                meta_updates.append((name, "computed", r.get("tier")))
+            elif stage == "pool" and name in watch_names:
+                led.mark_verdict(fp, "computed", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"),
+                                 deep_watchlist=True)
+                n += 1
+                meta_updates.append((name, "computed", r.get("tier")))
+            elif stage == "pool" and r.get("_three_gate_rejected"):
+                led.mark_verdict(fp, "reject", commit=False,
+                                 deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
+                                 deep_tier=r.get("tier"),
+                                 deep_horizon=r.get("label_horizon"),
+                                 deep_reject="three_gate_reject")
+                n += 1
+                meta_updates.append((name, "reject", r.get("tier")))
         led.flush()
+        if meta_updates:
+            try:
+                from qlworks.evaluation.factor_store import FactorStore
+
+                store = FactorStore()
+                for name, verdict, tier in meta_updates:
+                    store.inject_warehouse_meta(
+                        name,
+                        {"verdict": verdict, "evaluation_tier": tier or ""},
+                    )
+            except Exception as meta_exc:
+                print(f"  [账本回写] warehouse 元数据同步跳过（{meta_exc}）")
         print(f"  [账本回写] {stage}: {n} 个挖掘因子已同步")
     except Exception as exc:
         print(f"  [账本回写] 失败（{exc}），不影响评测结果")
@@ -1898,6 +2295,14 @@ def main(argv=None):
     parser.add_argument("--seed-quota", type=int, default=0,
                         help="首批建池种子配额（每家族最多 N 个，按|ICIR_NW|降序；仅候选池为空时生效，"
                              "池非空走正常增量三关）。0=不启用（机构 seed alpha 策略：防首批全堆一族）")
+    parser.add_argument("--pre-admit-audit", dest="pre_admit_audit", action="store_true",
+                        default=True,
+                        help="准入前先跑价格暴露/同质门校验（表达式级缓存，约 10~20s/批），"
+                             "未过门因子在入池前拦下；默认开启（DSHPro 2026-12-21 裁决）")
+    parser.add_argument("--no-pre-admit-audit", dest="pre_admit_audit", action="store_false",
+                        help="显式关闭准入前审计门，准入退回原三关口径（不做暴露/同质前置校验）")
+    parser.add_argument("--pre-admit-cache-dir", default=None,
+                        help="准入前审计的暴露缓存目录（默认 factor_data/mining/cache/pre_admit）")
     args = parser.parse_args(argv)
 
     cfg = dict(CONFIG)
@@ -2132,8 +2537,10 @@ def main(argv=None):
         "global_dedup_removed": removed_global,
     }
     json_path = os.path.join(out_dir, f"family_candidates_{ts}.json")
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    from qlworks.mining.bridge import atomic_write_text as _atomic_write_text
+    _atomic_write_text(
+        Path(json_path), json.dumps(result, ensure_ascii=False, indent=2)
+    )
     print(f"  候选清单已保存: {json_path}")
 
     print("\n" + "=" * 66)

@@ -41,7 +41,9 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -50,20 +52,252 @@ import numpy as np
 import pandas as pd
 
 from qlworks.mining import grammar as G
+from qlworks.pipeline_config import INSTRUMENTS, MINING_START_DATE, MINING_END_DATE
 
 # 抽样与窗口默认值（冻结口径：定了之后不许改，否则历史 IC 不可比）
 DEFAULT_N = 500
-DEFAULT_START = "2010-01-01"
-DEFAULT_END = "2022-12-31"
+DEFAULT_START = MINING_START_DATE
+DEFAULT_END = MINING_END_DATE
 DEFAULT_SEED = 7
+SAMPLE_ALGO_VERSION = "pit_multi_snapshot_v2"
 
 # 辅助轴字段：必须进面板供中性化使用，但绝不能进 G.numeric_fields()
 # （那是生成器的算术原子池，行业编码参与加减乘除会产出无意义表达式）。
 AXIS_FIELDS = ("$sw_l1",)
 
 
+def cleanup_stale_cache(
+    cache_dir: Optional[str | Path] = None,
+    *,
+    dry_run: bool = True,
+    min_age_seconds: float = 0.0,
+) -> Dict:
+    """清理不匹配当前字段/股票池签名及旧命名格式的挖掘缓存。
+
+    入参:
+        cache_dir: 缓存目录；None 使用 factor_data/mining/cache。
+        dry_run: True 只统计不删除。
+        min_age_seconds: 仅清理修改时间超过该秒数的文件。
+    出参:
+        含 stale/deleted/freed_bytes/freed_mb/files/errors 的统计字典。
+    边界:
+        只处理 panel_/label/ref_ 前缀的已知缓存文件及超过 1 小时的孤儿 .tmp；
+        其他文件保持不动。当前签名的缓存不会被删除。
+    异常:
+        单个文件删除失败记录到 errors，不阻断其余清理。
+    """
+    cache = Path(cache_dir) if cache_dir is not None else (
+        _project_root() / "factor_data" / "mining" / "cache"
+    )
+    if not cache.exists():
+        return {
+            "cache_dir": str(cache), "dry_run": bool(dry_run),
+            "stale": 0, "deleted": 0, "freed_bytes": 0, "freed_mb": 0.0,
+            "files": [], "errors": [],
+        }
+    probe = LiteEval(
+        n_instruments=1, start=DEFAULT_START, end=DEFAULT_END, cache_dir=str(cache)
+    )
+    fields_sig = probe._fields_sig()
+    sample_sig = probe._sample_sig()
+    now = time.time()
+    stale = []
+    errors = []
+    for path in sorted(cache.iterdir()):
+        if not path.is_file():
+            continue
+        name = path.name
+        age = now - path.stat().st_mtime
+        if age < float(min_age_seconds or 0.0):
+            continue
+        is_panel = (
+            name.startswith("panel_")
+            and (
+                name.endswith(f"_{fields_sig}_{sample_sig}.parquet")
+                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.npz")
+                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.npy")
+                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.meta.json")
+            )
+        )
+        is_label = name.startswith("label") and (
+            name.endswith(f"_{sample_sig}.parquet")
+            or name.endswith(f"_{sample_sig}.wide.npy")
+            or name.endswith(f"_{sample_sig}.wide.meta.json")
+        )
+        is_ref = (
+            name.startswith("ref_v2_")
+            and name.endswith(f"_{sample_sig}_{fields_sig}.parquet")
+        )
+        is_known_cache = name.startswith(("panel_", "label", "ref_"))
+        is_orphan_tmp = name.endswith(".tmp") and age >= max(float(min_age_seconds or 0.0), 3600.0)
+        if (is_known_cache and not (is_panel or is_label or is_ref)) or is_orphan_tmp:
+            stale.append(path)
+
+    freed = 0
+    deleted = 0
+    for path in stale:
+        try:
+            size = path.stat().st_size
+            if not dry_run:
+                path.unlink()
+                deleted += 1
+            freed += size
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            errors.append(f"{path.name}: {exc}")
+    return {
+        "cache_dir": str(cache),
+        "dry_run": bool(dry_run),
+        "stale": len(stale),
+        "deleted": deleted,
+        "freed_bytes": freed,
+        "freed_mb": round(freed / 1024 ** 2, 1),
+        "files": [p.name for p in stale],
+        "errors": errors,
+    }
+
+
+def select_pit_sample(
+    periods: Sequence[Tuple[str, str, str]],
+    snapshots: Sequence[pd.Series],
+    n: int,
+    seed: int = 7,
+) -> List[str]:
+    """从多时点市值快照抽取 PIT 代表性样本。
+
+    入参:
+        periods: [(股票代码, 上市日期, 退市日期), ...]，日期为 ISO 字符串。
+        snapshots: 各快照日有效股票的流通市值 Series（index=股票代码）。
+        n: 目标股票数。
+        seed: 抽样随机种子。
+    出参:
+        去重后的股票代码列表；样本不足时返回全部可用代码。
+    说明:
+        先在每个快照内按市值三档分配名额，再从全 PIT 重叠池补齐。这样
+        不同上市/退市阶段的股票都有机会进入抽样，不会只留下某一年存活股票。
+    """
+    if n <= 0:
+        return []
+    universe = sorted({str(code).lower() for code, _s, _e in periods})
+    if len(universe) <= n:
+        return universe
+
+    rng = np.random.default_rng(int(seed))
+    picked: List[str] = []
+    seen: set[str] = set()
+    snaps = [s for s in snapshots if s is not None and not s.empty]
+    if snaps:
+        base = n // len(snaps)
+        rem = n % len(snaps)
+        for idx, series in enumerate(snaps):
+            target = base + (1 if idx < rem else 0)
+            if target <= 0:
+                continue
+            valid = series.dropna().sort_values()
+            codes = [str(c).lower() for c in valid.index]
+            if len(codes) <= target:
+                chosen = codes
+            else:
+                values = valid.to_numpy(dtype=float)
+                q1, q2 = np.quantile(values, [1 / 3, 2 / 3])
+                tiers = [
+                    [c for c, v in zip(codes, values) if v <= q1],
+                    [c for c, v in zip(codes, values) if q1 < v <= q2],
+                    [c for c, v in zip(codes, values) if v > q2],
+                ]
+                per_tier = [target // 3] * 3
+                for j in range(target % 3):
+                    per_tier[j] += 1
+                chosen: List[str] = []
+                for tier, k in zip(tiers, per_tier):
+                    if k <= 0 or not tier:
+                        continue
+                    chosen.extend(
+                        rng.choice(sorted(tier), size=min(k, len(tier)), replace=False).tolist()
+                    )
+                if len(chosen) < target:
+                    rest = [c for c in codes if c not in set(chosen)]
+                    if rest:
+                        chosen.extend(
+                            rng.choice(
+                                rest,
+                                size=min(target - len(chosen), len(rest)),
+                                replace=False,
+                            ).tolist()
+                        )
+            for code in chosen:
+                if code not in seen:
+                    seen.add(code)
+                    picked.append(code)
+                if len(picked) >= n:
+                    break
+            if len(picked) >= n:
+                break
+
+    if len(picked) < n:
+        rest = [code for code in universe if code not in seen]
+        if rest:
+            picked.extend(
+                rng.choice(rest, size=min(n - len(picked), len(rest)), replace=False).tolist()
+            )
+    return sorted(picked[:n])
+
+
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
+
+
+def _atomic_parquet(df: pd.DataFrame, path: Path) -> None:
+    """原子写 parquet 缓存，避免半截文件被后续批次命中。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.stem, suffix=".parquet", dir=str(path.parent))
+    os.close(fd)
+    try:
+        df.to_parquet(tmp)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def _atomic_savez(path: Path, **kwargs) -> None:
+    """原子写 npz 快路径缓存。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.stem, suffix=".npz", dir=str(path.parent))
+    os.close(fd)
+    try:
+        np.savez(tmp, **kwargs)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """原子写入小型元数据 JSON，供内存映射面板缓存使用。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=path.name, suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _init_qlib() -> None:
@@ -150,13 +384,29 @@ class LiteEval:
         self.cache_dir = Path(cache_dir) if cache_dir else (_project_root() / "factor_data" / "mining" / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.panel: Dict[str, pd.DataFrame] = {}
-        self.label: Optional[pd.Series] = None
+        self._label: Optional[pd.Series] = None
         self.instruments: List[str] = []
         self._prepared = False
         self._dates: Optional[pd.DatetimeIndex] = None
         # 按标签周期分桶的对照池周频 IC（5 日与 20 日标签不可混用）；
         # 键 = (horizon, 排序后的因子名单元组)，避免不同名单互相误命中
         self._ref_weekly_memo: Dict[tuple, pd.DataFrame] = {}
+
+    @property
+    def label(self) -> Optional[pd.Series]:
+        """5 日标签序列；缓存命中路径延迟读取，worker 只用宽表时不触发长表加载。"""
+        if self._label is None and self._prepared:
+            p = self._label_path(5)
+            if p.exists():
+                lab = pd.read_parquet(p).iloc[:, 0]
+                if lab.index.names != ["instrument", "datetime"]:
+                    lab = lab.swaplevel().sort_index()
+                self._label = lab.astype(float)
+        return self._label
+
+    @label.setter
+    def label(self, value: Optional[pd.Series]) -> None:
+        self._label = value
 
     # ── 缓存文件 ──
 
@@ -169,9 +419,26 @@ class LiteEval:
         all_fields = list(G.numeric_fields()) + list(AXIS_FIELDS)
         return hashlib.sha1("|".join(sorted(all_fields)).encode()).hexdigest()[:8]
 
+    def _sample_sig(self) -> str:
+        """股票池内容与抽样算法版本签名，防止池更新后误命中旧缓存。"""
+        import hashlib
+        from qlworks.config import QLIB_DATA_DIR
+
+        pool = Path(QLIB_DATA_DIR) / "instruments" / f"{INSTRUMENTS}.txt"
+        try:
+            raw = pool.read_bytes()
+        except Exception:
+            raw = str(pool).encode("utf-8")
+        h = hashlib.sha1()
+        h.update(SAMPLE_ALGO_VERSION.encode("ascii"))
+        h.update(b"|")
+        h.update(raw)
+        return h.hexdigest()[:8]
+
     def _panel_path(self) -> Path:
         return self.cache_dir / (
-            f"panel_{self.n}_{self.start}_{self.end}_s{self.seed}_{self._fields_sig()}.parquet")
+            f"panel_{self.n}_{self.start}_{self.end}_s{self.seed}_"
+            f"{self._fields_sig()}_{self._sample_sig()}.parquet")
 
     def _panel_fast_path(self) -> Path:
         """宽表面板快路径缓存（npz：arr + fields + dates + instruments）。
@@ -185,8 +452,40 @@ class LiteEval:
         p = self._panel_path()
         return p.with_name(p.stem + ".wide.npz")
 
+    def _panel_mmap_path(self) -> Path:
+        """宽表面板内存映射数组路径；多个 worker 可共享 OS page cache。"""
+        p = self._panel_fast_path()
+        return p.with_name(p.stem + ".npy")
+
+    def _panel_mmap_meta_path(self) -> Path:
+        """内存映射面板的字段/日期/股票元数据路径。"""
+        p = self._panel_fast_path()
+        return p.with_name(p.stem + ".meta.json")
+
     def _load_panel_fast(self) -> Optional[Dict[str, pd.DataFrame]]:
         """读取宽表快路径；文件缺失或损坏返回 None（调用方回退 parquet 慢路径）。"""
+        mmap_path = self._panel_mmap_path()
+        meta_path = self._panel_mmap_meta_path()
+        if mmap_path.exists() and meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                fields = [str(x) for x in meta["fields"]]
+                dates = pd.DatetimeIndex(
+                    np.asarray(meta["dates_ns"], dtype="datetime64[ns]")
+                )
+                inst = pd.Index([str(x) for x in meta["instruments"]])
+                arr = np.load(mmap_path, mmap_mode="r", allow_pickle=False)
+                if arr.ndim == 3 and arr.shape == (
+                    len(fields), len(dates), len(inst)
+                ):
+                    return {
+                        f: pd.DataFrame(
+                            arr[i], index=dates, columns=inst, copy=False
+                        )
+                        for i, f in enumerate(fields)
+                    }
+            except Exception:
+                pass
         p = self._panel_fast_path()
         if not p.exists():
             return None
@@ -210,21 +509,121 @@ class LiteEval:
         try:
             fields = list(panel.keys())
             first = panel[fields[0]]
-            arr = np.stack([panel[f].to_numpy(dtype=np.float32, copy=False) for f in fields],
-                           axis=0)
-            np.savez(self._panel_fast_path(), arr=arr,
-                     fields=np.array(fields, dtype="U64"),
-                     dates=np.asarray(first.index.asi8, dtype="int64"),
-                     instruments=np.array([str(c) for c in first.columns], dtype="U32"))
+            shape = (len(fields), len(first.index), len(first.columns))
+            mmap_path = self._panel_mmap_path()
+            mmap_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                prefix=mmap_path.stem, suffix=".npy", dir=str(mmap_path.parent)
+            )
+            os.close(fd)
+            try:
+                # 逐字段写入 memmap，避免 np.stack 再复制一整份面板造成内存峰值。
+                mem = np.lib.format.open_memmap(
+                    tmp, mode="w+", dtype=np.float32, shape=shape
+                )
+                for i, field in enumerate(fields):
+                    mem[i] = panel[field].to_numpy(dtype=np.float32, copy=False)
+                mem.flush()
+                del mem
+                os.replace(tmp, mmap_path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _atomic_write_json(self._panel_mmap_meta_path(), {
+                "fields": fields,
+                "dates_ns": np.asarray(first.index.asi8, dtype="int64").tolist(),
+                "instruments": [str(c) for c in first.columns],
+            })
         except Exception:
             pass
 
     def _label_path(self, horizon: int = 5) -> Path:
-        """标签缓存路径。5 日标签沿用历史文件名，避免已有缓存失效重算。"""
+        """标签缓存路径；包含股票池内容与抽样算法版本签名。"""
+        sig = self._sample_sig()
         if int(horizon) == 5:
-            return self.cache_dir / f"label_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet"
+            return self.cache_dir / (
+                f"label_{self.n}_{self.start}_{self.end}_s{self.seed}_{sig}.parquet")
         return self.cache_dir / (
-            f"label{int(horizon)}d_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet")
+            f"label{int(horizon)}d_{self.n}_{self.start}_{self.end}_s{self.seed}_{sig}.parquet")
+
+    def _label_mmap_path(self, horizon: int = 5) -> Path:
+        """标签宽表内存映射数组路径，供多个快筛 worker 共享页缓存。"""
+        p = self._label_path(horizon)
+        return p.with_name(p.stem + ".wide.npy")
+
+    def _label_mmap_meta_path(self, horizon: int = 5) -> Path:
+        """标签宽表元数据路径（日期、股票与数据类型）。"""
+        p = self._label_path(horizon)
+        return p.with_name(p.stem + ".wide.meta.json")
+
+    def _load_label_wide_fast(self, horizon: int = 5) -> Optional[pd.DataFrame]:
+        """读取标签宽表 memmap；缺失或损坏时返回 None。"""
+        mmap_path = self._label_mmap_path(horizon)
+        meta_path = self._label_mmap_meta_path(horizon)
+        if not (mmap_path.exists() and meta_path.exists()):
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            dates = pd.DatetimeIndex(
+                np.asarray(meta["dates_ns"], dtype="datetime64[ns]")
+            )
+            columns = pd.Index([str(x) for x in meta["columns"]])
+            dtype = np.dtype(meta.get("dtype", "float64"))
+            arr = np.load(mmap_path, mmap_mode="r", allow_pickle=False)
+            if arr.ndim != 2 or arr.shape != (len(dates), len(columns)):
+                return None
+            return pd.DataFrame(
+                np.asarray(arr, dtype=dtype), index=dates, columns=columns, copy=False
+            )
+        except Exception:
+            return None
+
+    def _save_label_wide_fast(self, wide: pd.DataFrame, horizon: int = 5) -> None:
+        """原子写入标签宽表 memmap；失败忽略，不影响统计结果。"""
+        if wide is None or wide.empty:
+            return
+        try:
+            mmap_path = self._label_mmap_path(horizon)
+            mmap_path.parent.mkdir(parents=True, exist_ok=True)
+            arr = wide.to_numpy(dtype=np.float64, copy=False)
+            fd, tmp = tempfile.mkstemp(
+                prefix=mmap_path.stem, suffix=".npy", dir=str(mmap_path.parent)
+            )
+            os.close(fd)
+            try:
+                mem = np.lib.format.open_memmap(
+                    tmp, mode="w+", dtype=np.float64, shape=arr.shape
+                )
+                mem[...] = arr
+                mem.flush()
+                del mem
+                os.replace(tmp, mmap_path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _atomic_write_json(self._label_mmap_meta_path(horizon), {
+                "dates_ns": np.asarray(wide.index.asi8, dtype="int64").tolist(),
+                "columns": [str(c) for c in wide.columns],
+                "dtype": "float64",
+            })
+        except Exception:
+            pass
+
+    def _read_label_series(self, horizon: int = 5) -> pd.Series:
+        """按周期读取长表标签；5 日与多周期缓存共享同一入口。"""
+        h = max(int(horizon or 5), 1)
+        if h == 5:
+            lab = self.label
+            if lab is None:
+                raise RuntimeError("5 日标签为空")
+            return lab
+        return self._build_label(h)
 
     # ── 抽样 ──
 
@@ -233,46 +632,68 @@ class LiteEval:
         return [c.upper() for c in self.instruments]
 
     def _stratified_sample(self) -> List[str]:
-        """按流通市值三档分层抽样，保证面板不被大盘股或微盘股单边主导。
+        """按多个时点的流通市值分层抽样，覆盖不同上市与退市阶段。
 
-        做法: 取窗口内某一年的流通市值快照 → 三档分位 → 各抽 n/3。
-        快照取不到时退化为等间距抽样（保证脚本可跑，不静默失败）。
+        入参: 无，使用实例的 start/end/n/seed 与全局股票池配置。
+        出参: 小写股票代码列表。
+        边界: 快照拉取失败时跳过该快照；若全部快照均不可用则抛异常，
+              避免静默退化为无市值分层的抽样。
         """
-        from qlworks.pipeline_config import resolve_instrument_codes, INSTRUMENTS
+        from qlworks.pipeline_config import load_instrument_periods
         from qlib.data import D
 
-        pool = resolve_instrument_codes(INSTRUMENTS)
-        pool = [c.lower() for c in pool]  # 对外统一小写，查询时再转大写
-        if len(pool) <= self.n:
-            return pool
-        rng = np.random.default_rng(self.seed)
-        snap_start = "2016-06-01"
-        snap_end = "2016-06-15"
-        try:
-            raw = D.features([c.upper() for c in pool], ["$circ_mv"], snap_start, snap_end)
+        periods = [
+            (code.lower(), start, end)
+            for code, start, end in load_instrument_periods(INSTRUMENTS)
+            if end >= self.start and start <= self.end
+        ]
+        if len(periods) <= self.n:
+            return sorted({code for code, _s, _e in periods})
+
+        start_ts = pd.Timestamp(self.start)
+        end_ts = pd.Timestamp(self.end)
+        span = max((end_ts - start_ts).days, 1)
+        fractions = (1 / 6, 1 / 2, 5 / 6)
+        snapshots: List[pd.Series] = []
+        for frac in fractions:
+            snap_ts = start_ts + pd.Timedelta(days=int(span * frac))
+            snap_start = snap_ts.strftime("%Y-%m-%d")
+            snap_end = min(snap_ts + pd.Timedelta(days=14), end_ts).strftime("%Y-%m-%d")
+            active = [
+                code for code, start, end in periods
+                if start <= snap_end and end >= snap_start
+            ]
+            if not active:
+                continue
+            parts = []
+            try:
+                for i in range(0, len(active), 1000):
+                    batch = [c.upper() for c in active[i:i + 1000]]
+                    raw = D.features(batch, ["$circ_mv"], snap_start, snap_end)
+                    if raw is not None and not raw.empty:
+                        parts.append(raw)
+            except Exception as exc:
+                print(f"  [抽样警告] 快照 {snap_start} 拉取失败: {exc}", file=sys.stderr)
+                continue
+            if not parts:
+                continue
+            raw = pd.concat(parts).sort_index()
             if isinstance(raw.columns, pd.MultiIndex):
                 raw.columns = [c[0] for c in raw.columns]
             s = raw.iloc[:, 0].groupby(level="instrument").median().dropna()
-            s = s.sort_values()
-            if len(s) >= self.n:
-                codes = s.index.to_numpy()
-                q1, q2 = np.quantile(s.to_numpy(), [1 / 3, 2 / 3])
-                tiers = [codes[s.to_numpy() <= q1], codes[(s.to_numpy() > q1) & (s.to_numpy() <= q2)],
-                         codes[s.to_numpy() > q2]]
-                per = self.n // 3
-                picked: List[str] = []
-                for t in tiers:
-                    k = min(per, len(t))
-                    picked.extend(rng.choice(t, size=k, replace=False).tolist())
-                # 余数从全池补齐
-                rest = [c for c in pool if c not in set(picked)]
-                if len(picked) < self.n:
-                    picked.extend(rng.choice(rest, size=self.n - len(picked), replace=False).tolist())
-                return [str(c).lower() for c in sorted(picked)]
-        except Exception:
-            pass
-        idx = np.linspace(0, len(pool) - 1, self.n).astype(int)
-        return [pool[i] for i in idx]
+            if not s.empty:
+                s.index = [str(c).lower() for c in s.index]
+                snapshots.append(s)
+
+        if not snapshots:
+            raise RuntimeError(
+                "PIT 市值快照全部不可用，停止抽样以避免静默退化为无分层抽样"
+            )
+        picked = select_pit_sample(periods, snapshots, self.n, self.seed)
+        if len(picked) < self.n:
+            print(f"  [抽样警告] 目标 {self.n} 只，仅得到 {len(picked)} 只；"
+                  f"请检查 PIT 股票池与 qlib 数据覆盖", file=sys.stderr)
+        return picked
 
     # ── 面板构建 ──
 
@@ -286,6 +707,7 @@ class LiteEval:
             return
         if not force and self._panel_path().exists() and self._label_path().exists():
             self._load_cache()
+            self._ensure_label_wide()
             return
 
         _init_qlib()
@@ -316,7 +738,7 @@ class LiteEval:
             long.index = long.index.set_levels(
                 [lv.str.lower() if lv.name == "instrument" else lv for lv in long.index.levels]
             )
-            long.to_parquet(self._panel_path())
+            _atomic_parquet(long, self._panel_path())
 
         self.panel = {}
         for col in long.columns:
@@ -341,16 +763,24 @@ class LiteEval:
                 raw.columns = raw.columns.droplevel(1)
             raw = raw.rename(columns={raw.columns[0]: LABEL_NAME})
             try:
-                filt = filter_untradeable_labels(raw, self._q(), self.start, self.end)
-                if filt is not None and not filt.empty:
-                    raw = filt
-            except Exception:
-                pass  # 过滤失败不阻断，标签口径退化但不影响排序一致性
+                filt = filter_untradeable_labels(
+                    raw, self._q(), self.start, self.end, horizon=5
+                )
+                if filt is None or filt.empty:
+                    raise RuntimeError("过滤结果为空")
+                raw = filt
+            except Exception as exc:
+                raise RuntimeError(
+                    f"5 日标签可交易性过滤失败，停止快筛以避免口径漂移: {exc}"
+                ) from exc
             raw = raw.reset_index()
             raw["instrument"] = raw["instrument"].str.lower()
             label = raw.set_index(["instrument", "datetime"])[LABEL_NAME].sort_index()
-            label = apply_dk_label_series(label, quantile_norm=True, fetch_exposures=True)
-            label.to_frame("label").to_parquet(self._label_path())
+            label = apply_dk_label_series(
+                label, quantile_norm=True, fetch_exposures=True,
+                strict_exposures=True,
+            )
+            _atomic_parquet(label.to_frame("label"), self._label_path())
 
         if label.index.names != ["instrument", "datetime"]:
             label = label.swaplevel().sort_index()
@@ -360,6 +790,7 @@ class LiteEval:
         self._active_horizon: int = 5
         self._label_wide_cache: Dict[int, pd.DataFrame] = {5: None}
         self._prepared = True
+        self._ensure_label_wide()
 
     # ── 多周期标签（quality/value 慢变量用 20 日）──
 
@@ -391,16 +822,24 @@ class LiteEval:
                 raw.columns = raw.columns.droplevel(1)
             raw = raw.rename(columns={raw.columns[0]: f"LABEL_{horizon}D"})
             try:
-                filt = filter_untradeable_labels(raw, self._q(), self.start, self.end)
-                if filt is not None and not filt.empty:
-                    raw = filt
-            except Exception:
-                pass
+                filt = filter_untradeable_labels(
+                    raw, self._q(), self.start, self.end, horizon=horizon
+                )
+                if filt is None or filt.empty:
+                    raise RuntimeError("过滤结果为空")
+                raw = filt
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{horizon} 日标签可交易性过滤失败，停止快筛以避免口径漂移: {exc}"
+                ) from exc
             raw = raw.reset_index()
             raw["instrument"] = raw["instrument"].str.lower()
             lab = raw.set_index(["instrument", "datetime"])[f"LABEL_{horizon}D"].sort_index()
-            lab = apply_dk_label_series(lab, quantile_norm=True, fetch_exposures=True)
-            lab.to_frame("label").to_parquet(p)
+            lab = apply_dk_label_series(
+                lab, quantile_norm=True, fetch_exposures=True,
+                strict_exposures=True,
+            )
+            _atomic_parquet(lab.to_frame("label"), p)
         if lab.index.names != ["instrument", "datetime"]:
             lab = lab.swaplevel().sort_index()
         return lab.astype(float)
@@ -417,17 +856,19 @@ class LiteEval:
         h = int(horizon)
         if getattr(self, "_active_horizon", None) == h and self._label_wide is not None:
             return
-        if h == 5:
-            lab = self.label
-        else:
-            lab = self._build_label(h)
         cache = self._label_wide_cache.setdefault(h, None)
         if cache is None:
+            cache = self._load_label_wide_fast(h)
+            if cache is not None:
+                self._label_wide_cache[h] = cache
+        if cache is None:
+            lab = self._read_label_series(h)
             if lab.index.names != ["instrument", "datetime"]:
                 lab = lab.swaplevel().sort_index()
             cache = lab.unstack("instrument").reindex(
                 index=self._dates, columns=sorted(lab.index.get_level_values("instrument").unique()))
             self._label_wide_cache[h] = cache
+            self._save_label_wide_fast(cache, h)
         self._label_wide = cache
         self._active_horizon = h
 
@@ -450,11 +891,20 @@ class LiteEval:
         self.instruments = [str(c) for c in self.panel["$close"].columns]
         self._dates = pd.DatetimeIndex(self.panel["$close"].index)
 
+        wide5 = self._load_label_wide_fast(5)
+        if wide5 is not None:
+            self.label = None
+            self._label_wide: Optional[pd.DataFrame] = wide5
+            self._active_horizon: int = 5
+            self._label_wide_cache: Dict[int, pd.DataFrame] = {5: wide5}
+            self._prepared = True
+            return
+
         label = pd.read_parquet(self._label_path()).iloc[:, 0]
         if label.index.names != ["instrument", "datetime"]:
             label = label.swaplevel().sort_index()
         self.label = label.astype(float)
-        self._label_wide: Optional[pd.DataFrame] = None
+        self._label_wide = None
         self._active_horizon: int = 5
         self._label_wide_cache: Dict[int, pd.DataFrame] = {5: None}
         self._prepared = True
@@ -465,12 +915,19 @@ class LiteEval:
         """构建标签宽表与逐日秩（一次性，供 _daily_ic_fast 复用）。"""
         if self._label_wide is not None:
             return
-        lab = self.label
-        if lab.index.names != ["instrument", "datetime"]:
-            lab = lab.swaplevel().sort_index()
-        wide = lab.unstack("instrument")
-        wide = wide.reindex(index=self._dates, columns=sorted(wide.columns))
-        self._label_wide = wide
+        h = int(getattr(self, "_active_horizon", 5) or 5)
+        cache = self._label_wide_cache.get(h)
+        if cache is None:
+            cache = self._load_label_wide_fast(h)
+        if cache is None:
+            lab = self._read_label_series(h)
+            if lab.index.names != ["instrument", "datetime"]:
+                lab = lab.swaplevel().sort_index()
+            cache = lab.unstack("instrument")
+            cache = cache.reindex(index=self._dates, columns=sorted(cache.columns))
+            self._save_label_wide_fast(cache, h)
+        self._label_wide_cache[h] = cache
+        self._label_wide = cache
 
     @staticmethod
     def _rowwise_corr(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
@@ -681,6 +1138,42 @@ class LiteEval:
             return None, 0
         return [ind_np == c for c in codes], int(codes.size)
 
+    def _industry_code_matrix(self, idx: pd.Index, cols: pd.Index):
+        """返回 (行业整数编码矩阵, 行业数)；缺失编码为 -1。"""
+        ind = self.panel.get("$sw_l1")
+        if ind is None:
+            return None, 0
+        ind_np = ind.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
+        valid = np.isfinite(ind_np)
+        if not valid.any():
+            return None, 0
+        values = ind_np[valid]
+        unique, inverse = np.unique(values, return_inverse=True)
+        codes = np.full(ind_np.shape, -1, dtype=np.int64)
+        codes[valid] = inverse
+        return codes, int(unique.size)
+
+    @staticmethod
+    def _demean_by_code(values: np.ndarray, codes: np.ndarray, n_codes: int) -> np.ndarray:
+        """按逐日行业编码去均值；不改动无行业编码或非有限值。"""
+        if values.size == 0 or n_codes <= 0:
+            return np.full_like(values, np.nan, dtype="float64")
+        rows, n_cols = values.shape
+        valid = (codes >= 0) & np.isfinite(values)
+        out = np.full((rows, n_cols), np.nan, dtype="float64")
+        if not valid.any():
+            return out
+        row_idx = np.broadcast_to(
+            np.arange(rows, dtype=np.int64)[:, None], (rows, n_cols)
+        )
+        flat_idx = row_idx[valid] * int(n_codes) + codes[valid]
+        vals = values[valid]
+        sums = np.bincount(flat_idx, weights=vals, minlength=rows * int(n_codes))
+        counts = np.bincount(flat_idx, minlength=rows * int(n_codes))
+        means = sums / np.maximum(counts, 1)
+        out[valid] = vals - means[flat_idx]
+        return out
+
     def orthogonalize(self, wides: Mapping[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
         """行业+市值双正交：返回与入参同形状的残差宽表。
 
@@ -690,7 +1183,8 @@ class LiteEval:
         [口径] 与 _exposure_metrics_wide 的 indmv_* 完全同源：
             1) 按 $sw_l1 行业内去均值（掩码只覆盖有行业编码的样本，
                缺编码的不参与，绝不用全市场均值兜底）；
-            2) 对 log($circ_mv) 做逐日一元回归取残差，beta = corr × std_x / std_mv。
+            2) 对 log($circ_mv) 先做行业内去均值，再对纯截面市值残差做逐日
+               一元回归，避免全市场市值均值把行业偏移重新带回残差。
         [为什么单独抽出来] 多面板复核（mine_factors._panel_consistency）必须与主面板
             走同一套正交口径，否则"主面板用正交 IC、复核面板用裸 IC"会互相打架，
             复核强度判据直接失效。实现只此一份。
@@ -701,30 +1195,23 @@ class LiteEval:
             return {}
         self._ensure_label_wide()
         idx, cols = self._label_wide.index, self._label_wide.columns
-        masks, _ = self._industry_masks(idx, cols)
-        if not masks:
+        codes, n_codes = self._industry_code_matrix(idx, cols)
+        if codes is None or n_codes <= 0:
             return {}
         mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
         mv_np = np.log(np.where(mvv > 0, mvv, np.nan))
-        mv_dev = mv_np - np.nanmean(mv_np, axis=1, keepdims=True)
-        sd_m = np.nanstd(mv_np, axis=1)
+        mv_within = self._demean_by_code(mv_np, codes, n_codes)
+        sd_m = np.nanstd(mv_within, axis=1)
 
         out: Dict[str, pd.DataFrame] = {}
         for name, w in wides.items():
             x = w.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
-            neu = np.full_like(x, np.nan)
-            for m in masks:
-                mm = m & np.isfinite(x)
-                cnt = mm.sum(axis=1)
-                ssum = np.where(mm, x, 0.0).sum(axis=1)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    mu = np.where(cnt > 0, ssum / np.maximum(cnt, 1), np.nan)[:, None]
-                neu = np.where(mm, x - mu, neu)
-            r_xm = self._rowwise_corr(neu, mv_np)
+            neu = self._demean_by_code(x, codes, n_codes)
+            r_xm = self._rowwise_corr(neu, mv_within)
             sd_x = np.nanstd(neu, axis=1)
             with np.errstate(divide="ignore", invalid="ignore"):
                 beta = r_xm * sd_x / sd_m
-            neu = neu - np.where(np.isfinite(beta), beta, 0.0)[:, None] * mv_dev
+            neu = neu - np.where(np.isfinite(beta), beta, 0.0)[:, None] * mv_within
             out[name] = pd.DataFrame(neu, index=idx, columns=cols)
         return out
 
@@ -765,7 +1252,7 @@ class LiteEval:
             resid_icir 偏相关序列的 IR（按当前标签周期年化）
             indmv_ic   行业+市值双正交后的 IC 均值（与 ic 同为 Spearman 口径，
                        故可直接替代 ic 去比家族的 ic_min；quality/value 的判定用它）
-            indmv_icir 同上序列的周频 IR（与 icir 完全同口径）
+            indmv_icir 同上序列的周频未年化 IR（与 icir 完全同口径）
 
         [注意] 收盘价缺失时 resid_* 与 px_corr 走"跳过该门"（不误杀）；
             $sw_l1 缺失时 indmv_* 恒 NaN，调用方应把 quality/value 判为
@@ -784,16 +1271,6 @@ class LiteEval:
             pv = px.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
             lp_np = np.log(np.where(pv > 0, pv, np.nan))
         r_py = self._rowwise_corr(lp_np, y_np) if lp_np is not None else None
-
-        # 市值轴：只在 log 域上用，与 size_r2 / 深评中性化口径一致
-        mv = self.panel.get("$circ_mv")
-        mv_np = None
-        r_py_mv = None
-        if mv is not None:
-            mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
-            mv_np = np.log(np.where(mvv > 0, mvv, np.nan))
-            r_py_mv = self._rowwise_corr(mv_np, y_np)
-        masks, n_codes = self._industry_masks(idx, cols)
 
         cols_out = ("px_corr", "price_r2", "resid_keep", "resid_ic", "resid_icir",
                     "indmv_ic", "indmv_icir")
@@ -855,11 +1332,19 @@ class LiteEval:
                     sd_w = float(wk.std(ddof=1)) if len(wk) > 2 else np.nan
                     out[name]["indmv_ic"] = float(s_full.mean())
                     out[name]["indmv_icir"] = (
-                        float(wk.mean()) / sd_w * np.sqrt(52.0)
+                        float(wk.mean()) / sd_w
                         if (sd_w and sd_w > 1e-12) else np.nan)
         return pd.DataFrame(out).T
 
     # ── 求值 ──
+
+    def _reference_cache_path(self, horizon: int) -> Path:
+        """对照池周频 IC 缓存路径，包含抽样版本、字段集合与标签周期。"""
+        h = max(int(horizon or 5), 1)
+        return self.cache_dir / (
+            f"ref_v2_h{h}_{self.n}_{self.start}_{self.end}_s{self.seed}_"
+            f"{self._sample_sig()}_{self._fields_sig()}.parquet"
+        )
 
     def reference_weekly_ic(self, names: Sequence[str]) -> Optional[pd.DataFrame]:
         """库内已有因子的周频 IC 序列（用于冗余判定），index=周频日期，列=因子名。
@@ -890,18 +1375,35 @@ class LiteEval:
         self.use_horizon(h)        # 确保标签宽表对应当前 horizon（幂等）
         self._ensure_label_wide()  # 先建好标签宽表（懒加载，多进程前取快照）
 
-        cache_path = (self.cache_dir
-                      / f"ref_weekly_h{h}_{self.n}_{self.start}_{self.end}_s{self.seed}.parquet")
+        cache_path = self._reference_cache_path(h)
         cached = pd.DataFrame()
+        cache_mtime = 0
         if cache_path.exists():
             try:
                 cached = pd.read_parquet(cache_path)
+                cache_mtime = cache_path.stat().st_mtime_ns
             except Exception:
                 cached = pd.DataFrame()
         have = set(cached.columns)
-        missing = [n for n in names if n not in have]
+        wh = _project_root() / "factor_data" / "warehouse"
+        stale = set()
+        if cache_mtime and not cached.empty:
+            for name in names:
+                if name not in have:
+                    continue
+                data_path = wh / name / "data.parquet"
+                if not data_path.exists():
+                    stale.add(name)
+                    continue
+                if data_path.stat().st_mtime_ns > cache_mtime:
+                    stale.add(name)
+        missing = [n for n in names if n not in have or n in stale]
         if missing:
-            wh = _project_root() / "factor_data" / "warehouse"
+            if stale and not cached.empty:
+                cached = cached.drop(
+                    columns=[c for c in missing if c in cached.columns],
+                    errors="ignore",
+                )
             y_df = self._label_wide
             idx, cols = y_df.index, y_df.columns
             week_idx = np.arange(len(idx)) // 5
@@ -932,7 +1434,7 @@ class LiteEval:
                 cached = cached.sort_index()
                 try:
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    cached.to_parquet(cache_path)
+                    _atomic_parquet(cached, cache_path)
                 except Exception:
                     pass  # 写缓存失败不影响本次判定
         out = (cached[[c for c in names if c in cached.columns]]
@@ -1048,14 +1550,21 @@ class LiteEval:
         daily_ic = self._daily_ic_wide(wides)
         metrics, weekly = self._metrics_core(daily_ic, pd.Series(cov), pd.Series(nuniq),
                                              names, progress)
+        h_act = max(int(getattr(self, "_active_horizon", 5) or 5), 1)
+        metrics["trade_ok"] = False
+        metrics["exposure_ok"] = False
         # L2 可交易性 / L0 市值暴露：叠加到同一张指标表，供闸门与排序使用
         try:
             # 不传 direction：让指标内部按"前 60% 定方向、后 40% 评估"做 walk-forward
-            trade = self._trade_metrics_wide(wides)
+            trade = self._trade_metrics_wide(wides, stride=h_act)
             if not trade.empty:
                 metrics = metrics.join(trade, how="left")
+                req_cols = [c for c in ("size_r2", "turnover", "ls_net_oos")
+                            if c in trade.columns]
+                if len(req_cols) == 3:
+                    metrics["trade_ok"] = trade[req_cols].notna().all(axis=1)
         except Exception as exc:
-            print(f"  [警告] 可交易性指标计算失败，已跳过: {exc}", file=sys.stderr)
+            print(f"  [警告] 可交易性指标计算失败，按 fail-closed 处理: {exc}", file=sys.stderr)
         # [P0-4] 价格暴露与残差 alpha：size_r2 抓不到的"低价股伪装"由这道门负责
         # [2026-12-16] 同表还输出 indmv_*：行业+市值双正交后的纯化 IC，
         #              供 quality/value 家族的 IC 判定使用（见 _exposure_metrics_wide）
@@ -1063,8 +1572,20 @@ class LiteEval:
             expo = self._exposure_metrics_wide(wides, indmv_names=indmv_names)
             if not expo.empty:
                 metrics = metrics.join(expo, how="left")
+                need_indmv = indmv_names is None or len(indmv_names) > 0
+                expo_ok = (
+                    "$close" in self.panel
+                    and "$circ_mv" in self.panel
+                    and (not need_indmv or "$sw_l1" in self.panel)
+                    and all(c in expo.columns for c in ("price_r2", "resid_keep"))
+                )
+                if expo_ok:
+                    expo_ok_s = expo[["price_r2", "resid_keep"]].notna().all(axis=1)
+                    if need_indmv:
+                        expo_ok_s &= expo["indmv_ic"].notna()
+                    metrics["exposure_ok"] = expo_ok_s
         except Exception as exc:
-            print(f"  [警告] 暴露指标计算失败，已跳过: {exc}", file=sys.stderr)
+            print(f"  [警告] 暴露指标计算失败，按 fail-closed 处理: {exc}", file=sys.stderr)
         return metrics, weekly
 
     def metrics_from_frame(self, frame: pd.DataFrame, progress: bool = False,

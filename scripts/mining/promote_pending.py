@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Dict, List
 
@@ -42,8 +44,16 @@ if str(ROOT / "src") not in sys.path:
 from qlworks.mining import bridge  # noqa: E402
 from qlworks.mining import grammar as G  # noqa: E402
 from qlworks.mining.ledger import Ledger  # noqa: E402
+from qlworks.pipeline_config import (  # noqa: E402
+    ADMISSION_CUTOFF_DATE,
+    START_TIME,
+)
 
 FIVE_FAMS = ("quality", "value", "momentum_price", "sentiment", "risk")
+# 积压按当前正式资产薄弱程度处理：先补质量/价值/情绪/风险，最后再处理量价。
+BACKLOG_FAMILY_ORDER = ("quality", "value", "sentiment", "risk", "momentum_price", "other")
+_BACKLOG_FAMILY_RANK = {name: idx for idx, name in enumerate(BACKLOG_FAMILY_ORDER)}
+_DONE_ASSET_STATUSES = ("selected", "admitted", "risk_staged", "watch", "retired")
 QUEUE_YAML = ROOT / "factor_data" / "mining" / "mining_queue.yaml"
 QUEUE_JSON = ROOT / "factor_data" / "mining" / "deep_eval_queue.json"
 WAREHOUSE_DIR = ROOT / "factor_data" / "warehouse"
@@ -56,7 +66,22 @@ def _in_warehouse(fp: str) -> bool:
     to_warehouse（实测 M_40D6505F、M_86C9AB56）。若不再过滤，会被重复送去
     深评（每条约 3–8 分钟）。
     """
-    return (WAREHOUSE_DIR / bridge.name_for(fp) / "data.parquet").exists()
+    factor_dir = WAREHOUSE_DIR / bridge.name_for(fp)
+    data_path = factor_dir / "data.parquet"
+    meta_path = factor_dir / "meta.json"
+    if not data_path.exists() or data_path.stat().st_size < 1024 or not meta_path.exists():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        dr = meta.get("data_range") or {}
+        first = str(dr.get("first_date") or meta.get("first_date") or "")[:10]
+        last = str(dr.get("last_date") or meta.get("last_date") or "")[:10]
+    except Exception:
+        return False
+    if not first or not last:
+        return False
+    required_end = (date.fromisoformat(ADMISSION_CUTOFF_DATE) - timedelta(days=1)).isoformat()
+    return first <= str(START_TIME)[:10] and last >= required_end
 
 
 def _admitted_fps() -> set:
@@ -69,27 +94,181 @@ def _admitted_fps() -> set:
         return set()
 
 
+def _done_asset_fps(led: Ledger) -> set:
+    """返回统一资产目录里已经完成过深评的指纹，避免重复送入深评。
+
+    入参:
+        led: 已打开的挖掘账本。
+    出参:
+        已在 selected/admitted/risk_staged/watch/retired 状态的指纹集合。
+    边界:
+        测试账本没有 factor_assets 表时返回空集合。
+    """
+    try:
+        placeholders = ",".join("?" for _ in _DONE_ASSET_STATUSES)
+        rows = led.conn.execute(
+            f"SELECT fingerprint FROM factor_assets WHERE status IN ({placeholders})",
+            _DONE_ASSET_STATUSES,
+        ).fetchall()
+        return {str(row[0]) for row in rows if row and row[0]}
+    except sqlite3.Error:
+        return set()
+
+
+def _as_float(value, default: float = 0.0) -> float:
+    """把账本指标安全转换为有限浮点数。"""
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_gate(row: dict) -> dict:
+    """解析 gate_json；损坏时按空字典处理，保证排序不中断。"""
+    try:
+        parsed = json.loads(row.get("gate_json") or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _backlog_score(row: dict) -> float:
+    """计算单条积压候选的预处理质量分。
+
+    口径:
+        以快筛 |ICIR| 和 |IC| 为主，覆盖率、胜率和批内 quota_rank 为辅。
+        该分数只用于同一家族内的积压排序，不替代后续深评门槛。
+    """
+    gate = _parse_gate(row)
+    ic_abs = abs(_as_float(row.get("ic_mean")))
+    icir_abs = abs(_as_float(row.get("icir")))
+    coverage = min(max(_as_float(row.get("coverage")), 0.0), 1.0)
+    win_rate = min(max(_as_float(row.get("win_rate")), 0.0), 1.0)
+    quota_rank = _as_float(gate.get("quota_rank"), default=0.0)
+    quota_bonus = 1.0 / (1.0 + max(quota_rank, 0.0)) if quota_rank > 0 else 0.0
+    return (
+        0.55 * icir_abs
+        + 0.25 * ic_abs
+        + 0.12 * coverage
+        + 0.08 * win_rate
+        + 0.05 * quota_bonus
+    )
+
+
+def _backlog_sort_key(row: dict) -> tuple:
+    """确定积压候选排序：家族优先级 → 质量分 → 先入队顺序。"""
+    family = str(row.get("family") or "other")
+    try:
+        trial_id = int(row.get("trial_id") or 0)
+    except (TypeError, ValueError):
+        trial_id = 0
+    return (
+        _BACKLOG_FAMILY_RANK.get(family, len(BACKLOG_FAMILY_ORDER)),
+        -_backlog_score(row),
+        trial_id,
+    )
+
+
+def _rank_queue_rows(rows: list[dict]) -> list[dict]:
+    """对积压候选做家族轮转排序，并在同家族内按周期轮询、质量分排序。
+
+    说明:
+        轮转顺序为 quality → value → sentiment → risk → momentum_price → other；
+        每轮各家族最多取 1 条。这样 limit=2 也会同时补两个薄弱家族，
+        避免 quality 全部吃光深评名额或量价积压挤占其他家族。
+        家族内部按标签周期（horizon）轮询，避免一个家族的高周期候选吃满整批；
+        同周期内仍按 _backlog_sort_key（质量分 → 先入队）排序。
+    """
+    grouped: dict[str, dict[int, list[dict]]] = {}
+    for row in rows:
+        family = str(row.get("family") or "other")
+        try:
+            horizon = int(row.get("horizon") or 0)
+        except (TypeError, ValueError):
+            horizon = 0
+        grouped.setdefault(family, {}).setdefault(horizon, []).append(row)
+    for family_buckets in grouped.values():
+        for bucket in family_buckets.values():
+            bucket.sort(key=_backlog_sort_key)
+
+    ordered: list[dict] = []
+    families = list(BACKLOG_FAMILY_ORDER)
+    families.extend(sorted(f for f in grouped if f not in _BACKLOG_FAMILY_RANK))
+    # 每个家族维护周期轮询游标，保证同族不同周期均匀出队
+    cursors: dict[str, int] = {f: 0 for f in families}
+    while any(grouped.get(f) for f in families):
+        for family in families:
+            buckets = grouped.get(family)
+            if not buckets:
+                continue
+            horizons = sorted(buckets)
+            # 从游标位置开始找第一个非空周期，取一条后游标前移，实现轮询
+            for offset in range(len(horizons)):
+                horizon = horizons[(cursors[family] + offset) % len(horizons)]
+                bucket = buckets.get(horizon)
+                if bucket:
+                    ordered.append(bucket.pop(0))
+                    if not bucket:
+                        del buckets[horizon]
+                    cursors[family] = (horizons.index(horizon) + 1) % max(len(horizons), 1)
+                    break
+    return ordered
+
+
+def _queue_family_counts(led: Ledger, family: str | None = None) -> Dict[str, int]:
+    """统计 to_warehouse 积压的家族分布，供运行日志展示。"""
+    sql = (
+        "SELECT COALESCE(NULLIF(family, ''), 'other') AS family, COUNT(*) AS c "
+        "FROM trials WHERE verdict = 'to_warehouse'"
+    )
+    args: list = []
+    if family:
+        sql += " AND family = ?"
+        args.append(family)
+    sql += " GROUP BY 1 ORDER BY c DESC"
+    return {
+        str(row[0]): int(row[1])
+        for row in led.conn.execute(sql, args).fetchall()
+    }
+
+
+def _effective_horizon(row: dict, gate: dict) -> int:
+    """优先使用账本列记录的真实标签周期，旧数据回退 gate_json 与 5 日。"""
+    for value in (row.get("horizon"), (gate or {}).get("horizon")):
+        if value is None:
+            continue
+        try:
+            horizon = int(value)
+        except (TypeError, ValueError):
+            continue
+        if horizon > 0:
+            return horizon
+    return 5
+
+
 def _queue_rows(led: Ledger, family: str | None, limit: int):
     """取 to_warehouse 队列。
 
     出参: (run_rows, stale_rows, done_rows)
-        run_rows:   当前 grammar 合法、可送深评的行（按 trial_id 先进先出）
+        run_rows:   当前 grammar 合法、可送深评的行，按家族优先级和质量分排序
         stale_rows: [(fingerprint, 原因), ...] 现行 grammar 复核不合法的旧口径放行条目
                     （旧语法曾放行的裸 Gt/Lt、量纲错配等，本次不送深评）
-        done_rows:  warehouse 已有产物、无需重复深评的指纹列表
+        done_rows:  warehouse 或统一资产目录已有记录、无需重复深评的指纹列表
     """
-    sql = ("SELECT trial_id, fingerprint, expr_qlib, family, ic_mean, icir, win_rate, "
-           "coverage, gate_json FROM trials WHERE verdict = 'to_warehouse'")
+    sql = ("SELECT trial_id, fingerprint, expr_qlib, family, horizon, ic_mean, icir, "
+           "win_rate, coverage, gate_json FROM trials WHERE verdict = 'to_warehouse'")
     args: list = []
     if family:
         sql += " AND family = ?"
         args.append(family)
     sql += " ORDER BY trial_id ASC"
     rows = [dict(r) for r in led.conn.execute(sql, args).fetchall()]
-    skip = _admitted_fps()
+    skip = _admitted_fps() | _done_asset_fps(led)
     out, stale, done = [], [], []
     for r in rows:
         if r["fingerprint"] in skip:
+            done.append(r["fingerprint"])
             continue
         if _in_warehouse(r["fingerprint"]):
             done.append(r["fingerprint"])
@@ -104,7 +283,28 @@ def _queue_rows(led: Ledger, family: str | None, limit: int):
             stale.append((r["fingerprint"], "; ".join(errs)[:180]))
             continue
         out.append(r)
-    return (out[:limit] if limit > 0 else out), stale, done
+    ranked = _rank_queue_rows(out)
+    return (ranked[:limit] if limit > 0 else ranked), stale, done
+
+
+def _build_factor_screen_cmd(args) -> List[str]:
+    """构造 factor_screen 命令，确保 --deep-eval 与 --admit 不同时出现。
+
+    入参:
+        args: 含 admit、walk_forward 属性的参数对象。
+    出参:
+        可直接交给 subprocess.run 的参数列表。
+    """
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "training" / "factor_screen.py"),
+        "--factor-list",
+        str(QUEUE_JSON),
+    ]
+    cmd.append("--admit" if getattr(args, "admit", False) else "--deep-eval")
+    if getattr(args, "walk_forward", False):
+        cmd.append("--walk-forward")
+    return cmd
 
 
 def main() -> int:
@@ -122,9 +322,15 @@ def main() -> int:
     led = Ledger()
     total_q = int(led.conn.execute(
         "SELECT COUNT(*) AS c FROM trials WHERE verdict='to_warehouse'").fetchone()["c"])
+    backlog_counts = _queue_family_counts(led, args.family)
+    if backlog_counts:
+        print(
+            "[积压分布] "
+            + " / ".join(f"{fam}:{cnt}" for fam, cnt in backlog_counts.items())
+        )
     rows, stale, done_wh = _queue_rows(led, args.family, args.limit)
     if done_wh:
-        print(f"  [warehouse 去重] {len(done_wh)} 条 to_warehouse 在 warehouse 已有产物"
+        print(f"  [资产去重] {len(done_wh)} 条 to_warehouse 已有正式资产或 warehouse 产物"
               f"（{', '.join(bridge.name_for(fp) for fp in done_wh[:6])}"
               f"{' ...' if len(done_wh) > 6 else ''}），已跳过不送深评")
     if stale:
@@ -160,7 +366,7 @@ def main() -> int:
             "fingerprint": r["fingerprint"], "node": node,
             "ic": r["ic_mean"], "icir": r["icir"],
             "win_rate": r.get("win_rate"), "coverage": r.get("coverage"),
-            "horizon": g.get("horizon") or 5,
+            "horizon": _effective_horizon(r, g),
             "ic_5d": None,
         }], family=fam, engine="promote")[0]
         entries.append(entry)
@@ -176,7 +382,9 @@ def main() -> int:
         "factors": entries,
     }
     QUEUE_YAML.parent.mkdir(parents=True, exist_ok=True)
-    QUEUE_YAML.write_text(yaml.safe_dump(header, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    bridge.atomic_write_text(
+        QUEUE_YAML, yaml.safe_dump(header, allow_unicode=True, sort_keys=False)
+    )
 
     # 2) 因子名单 JSON
     by_fam: Dict[str, List[str]] = {}
@@ -191,18 +399,18 @@ def main() -> int:
 
     print(f"[队列] 账本 to_warehouse 共 {total_q} 条（family={args.family or '全部'}）"
           f" → 本次取 {len(entries)} 条")
+    print(
+        "[积压预处理] 家族轮转优先级 "
+        + " → ".join(BACKLOG_FAMILY_ORDER)
+        + "；同家族按快筛质量分排序"
+    )
     for e in entries:
         print(f"    {e['name']}  {e['category']}  h={e['mining_meta']['label_horizon']}d"
               f"  {e['expression']['qlib']}")
     print(f"  YAML: {QUEUE_YAML}")
     print(f"  名单: {QUEUE_JSON}")
 
-    cmd = [sys.executable, str(ROOT / "scripts" / "training" / "factor_screen.py"),
-           "--factor-list", str(QUEUE_JSON), "--deep-eval"]
-    if args.admit:
-        cmd.append("--admit")
-    if args.walk_forward:
-        cmd.append("--walk-forward")
+    cmd = _build_factor_screen_cmd(args)
     print("\n[下一步命令]\n  " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
     if not args.run:
         led.close()

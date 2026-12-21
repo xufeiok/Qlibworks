@@ -299,7 +299,8 @@ ORDER BY p.ts_code, p.trade_date"""
         return df.sort_values(["datetime", "instrument"]).reset_index(drop=True)
 
     def evaluate(self, factor_name, df, extra_config=None,
-                 category="satellite", skip_candidate_pool=True):
+                 category="satellite", skip_candidate_pool=True,
+                 report_extras=True):
         """对单因子执行完整评测流水线。
 
         Args:
@@ -351,25 +352,29 @@ ORDER BY p.ts_code, p.trade_date"""
                     ic_col if ic_col else "sw_l1",
                     mc_col if mc_col else "circ_mv",
                     quantile_norm=False,
+                    strict_exposures=True,
                 )
                 if df_proc[neu_label_col].notna().sum() >= 30:
                     ic_label_col = neu_label_col
                 else:
-                    logger.warning("[标签] 中性化标签有效样本不足，IC 回退原始收益标签")
-                    df_proc.drop(columns=[neu_label_col], inplace=True, errors="ignore")
+                    raise RuntimeError("中性化标签有效样本不足")
             except Exception as e:
-                logger.warning(f"[标签] 中性化失败，IC 回退原始收益标签: {e}")
-                ic_label_col = label_col
+                logger.error(f"[标签] 中性化失败，停止该因子评测: {e}")
+                raise RuntimeError(f"标签中性化失败: {e}") from e
 
         # 2. IC 分析：主口径（中性化残差标签，对齐训练端）+ raw 参考口径并列。
         #    raw IC 衡量对原始收益的预测力，neu IC 衡量对纯 alpha 残差收益的预测力。
         logger.info(f"[{factor_name}] 开始计算 IC 序列（标签口径: {ic_label_col}）...")
         raw_ic_series = calc_daily_ic(df_proc, factor_col, label_col, config.ic_method)
-        raw_stats = calc_ic_stats(raw_ic_series, config.ic_annual_factor)
+        raw_stats = calc_ic_stats(
+            raw_ic_series, config.ic_annual_factor, horizon=config.label_horizon
+        )
 
         if ic_label_col == neu_label_col:
             ic_series = calc_daily_ic(df_proc, factor_col, neu_label_col, config.ic_method)
-            ic_stats = calc_ic_stats(ic_series, config.ic_annual_factor)
+            ic_stats = calc_ic_stats(
+                ic_series, config.ic_annual_factor, horizon=config.label_horizon
+            )
             ic_stats["raw_ic_mean"] = raw_stats["ic_mean"]
             ic_stats["raw_icir"] = raw_stats["icir"]
             ic_stats["raw_icir_nw"] = raw_stats["icir_nw"]
@@ -388,7 +393,10 @@ ORDER BY p.ts_code, p.trade_date"""
         if "sw_l1" in df_proc.columns:
             try:
                 industry_ic_series = calc_rankic_series(df_proc, factor_col, label_col, group_col="sw_l1")
-                ic_ind = calc_ic_stats(industry_ic_series, config.ic_annual_factor)
+                ic_ind = calc_ic_stats(
+                    industry_ic_series, config.ic_annual_factor,
+                    horizon=config.label_horizon,
+                )
                 ic_stats["industry_ic_mean"] = ic_ind["ic_mean"]
                 ic_stats["industry_icir"] = ic_ind["icir"]
             except Exception:
@@ -404,7 +412,10 @@ ORDER BY p.ts_code, p.trade_date"""
         ic_stats["monotonicity_rank"] = mono_rank
 
         # 3a. 分层净值曲线（10条分位组累计净值）
-        decile_nav = calc_group_cumulative_returns(q_df, config.label_horizon) if not q_df.empty else pd.DataFrame()
+        decile_nav = (
+            calc_group_cumulative_returns(q_df, config.label_horizon)
+            if report_extras and not q_df.empty else pd.DataFrame()
+        )
         logger.info(f"[{factor_name}] 分层回测完成, shape={decile_nav.shape}")
 
         # 使用配置中的滑点参数（入场+出场+冲击成本），供多期持有收益分析使用
@@ -440,9 +451,13 @@ ORDER BY p.ts_code, p.trade_date"""
         logger.info(f"[{factor_name}] 衰减分析完成, 行数={len(decay_df)}")
 
         # 3b. 多期持有收益分析（不同调仓周期的因子表现）
-        hpr_df = calc_holding_period_returns(df_proc, factor_col, label_col, config.quantiles,
-                                              horizons=[1, 5, 10, 20],
-                                              cost_bps=total_bps) if not df_proc.empty else pd.DataFrame()
+        hpr_df = (
+            calc_holding_period_returns(
+                df_proc, factor_col, label_col, config.quantiles,
+                horizons=[1, 5, 10, 20], cost_bps=total_bps,
+            )
+            if report_extras and not df_proc.empty else pd.DataFrame()
+        )
         # [2026-10-15 修复] 多期持有“多空收益”按因子方向对齐（负 IC 因子取反转多空），
         # 与摘要卡/稳健性/场景表口径统一；Q1/Q10 收益列保留原始分组收益供观察分层。
         if not hpr_df.empty:
@@ -458,40 +473,50 @@ ORDER BY p.ts_code, p.trade_date"""
 
         # 3c. 统计检验：ADF 单位根 + KPSS + Ljung-Box 白噪声（基于因子截面均值）
         stat_tests = {}
-        try:
-            factor_ts = df_proc.groupby("datetime")[factor_col].mean()
-            stat_tests = calc_factor_statistical_tests(factor_ts)
-        except Exception as e:
-            logger.warning(f"[统计检验] {factor_name} 跳过: {e}")
+        if report_extras:
+            try:
+                factor_ts = df_proc.groupby("datetime")[factor_col].mean()
+                stat_tests = calc_factor_statistical_tests(factor_ts)
+            except Exception as e:
+                logger.warning(f"[统计检验] {factor_name} 跳过: {e}")
 
         # 3d. IC 半衰期
         ic_half_life = {}
-        try:
-            ic_half_life = calc_ic_half_life(ic_series)
-        except Exception as e:
-            logger.warning(f"[IC半衰期] {factor_name} 跳过: {e}")
+        if report_extras:
+            try:
+                ic_half_life = calc_ic_half_life(ic_series)
+            except Exception as e:
+                logger.warning(f"[IC半衰期] {factor_name} 跳过: {e}")
 
         # 3e. 滚动 IC 稳定性
         rolling_ic_stability = {}
-        try:
-            rolling_ic_stability = calc_rolling_ic_stability(ic_series, annual_factor=config.ic_annual_factor)
-        except Exception as e:
-            logger.warning(f"[滚动IC] {factor_name} 跳过: {e}")
+        if report_extras:
+            try:
+                rolling_ic_stability = calc_rolling_ic_stability(
+                    ic_series, annual_factor=config.ic_annual_factor
+                )
+            except Exception as e:
+                logger.warning(f"[滚动IC] {factor_name} 跳过: {e}")
 
         # 3f. VaR / CVaR（基于多空组合收益）
         risk_metrics = {}
-        try:
-            ls_returns = ls_df_net["ls_return"] if "ls_return" in ls_df_net.columns else pd.Series()
-            risk_metrics = calc_var_cvar(ls_returns)
-        except Exception as e:
-            logger.warning(f"[风险分析] {factor_name} 跳过: {e}")
+        if report_extras:
+            try:
+                ls_returns = (
+                    ls_df_net["ls_return"]
+                    if "ls_return" in ls_df_net.columns else pd.Series()
+                )
+                risk_metrics = calc_var_cvar(ls_returns)
+            except Exception as e:
+                logger.warning(f"[风险分析] {factor_name} 跳过: {e}")
 
         # 3g. Q1 vs Q10 差异显著性检验
         q1_q10_sig = {}
-        try:
-            q1_q10_sig = calc_q1_q10_significance(q_df)
-        except Exception as e:
-            logger.warning(f"[Q1Q10检验] {factor_name} 跳过: {e}")
+        if report_extras:
+            try:
+                q1_q10_sig = calc_q1_q10_significance(q_df)
+            except Exception as e:
+                logger.warning(f"[Q1Q10检验] {factor_name} 跳过: {e}")
 
         # 4. 稳健性检验 — 子时段 + 子股票池
         # [Citadel Alpha Lab] 动态追加「近2年」独立分段：判断近期市场适配度
@@ -501,12 +526,20 @@ ORDER BY p.ts_code, p.trade_date"""
             periods.append((recent_start, config.end_time))
         except Exception:
             pass
-        robustness_df = test_sub_periods(
-            df_proc, factor_col, label_col,
-            periods,
-            config.ic_annual_factor, config.label_horizon,
+        robustness_df = (
+            test_sub_periods(
+                df_proc, factor_col, label_col,
+                periods,
+                config.ic_annual_factor, config.label_horizon,
+                ic_series=(raw_ic_series if config.ic_method == "spearman" else None),
+            )
+            if report_extras else pd.DataFrame()
         )
-        if hasattr(config, 'robustness_sub_pools') and config.robustness_sub_pools:
+        if (
+            report_extras
+            and hasattr(config, 'robustness_sub_pools')
+            and config.robustness_sub_pools
+        ):
             try:
                 from qlworks.data import QuantDataAPI
                 api = QuantDataAPI()
@@ -611,8 +644,15 @@ ORDER BY p.ts_code, p.trade_date"""
             recent_start_2y = (pd.Timestamp(config.end_time) - pd.DateOffset(years=2)).strftime("%Y-%m-%d")
             recent_df = df_proc[df_proc["datetime"] >= recent_start_2y]
             if len(recent_df["datetime"].unique()) > 20:
-                recent_ic_s = calc_daily_ic(recent_df, factor_col, ic_label_col)
-                recent_ic_stats = calc_ic_stats(recent_ic_s, config.ic_annual_factor)
+                if config.ic_method == "spearman" and len(ic_series) > 0:
+                    _idx = pd.to_datetime(ic_series.index)
+                    recent_ic_s = ic_series[_idx >= pd.Timestamp(recent_start_2y)]
+                else:
+                    recent_ic_s = calc_daily_ic(recent_df, factor_col, ic_label_col)
+                recent_ic_stats = calc_ic_stats(
+                    recent_ic_s, config.ic_annual_factor,
+                    horizon=config.label_horizon,
+                )
         except Exception:
             pass
 
@@ -622,8 +662,15 @@ ORDER BY p.ts_code, p.trade_date"""
             recent_start_1y = (pd.Timestamp(config.end_time) - pd.DateOffset(years=1)).strftime("%Y-%m-%d")
             recent_1y_df = df_proc[df_proc["datetime"] >= recent_start_1y]
             if len(recent_1y_df["datetime"].unique()) > 20:
-                recent_1y_ic_s = calc_daily_ic(recent_1y_df, factor_col, ic_label_col)
-                recent_1y_ic_stats = calc_ic_stats(recent_1y_ic_s, config.ic_annual_factor)
+                if config.ic_method == "spearman" and len(ic_series) > 0:
+                    _idx = pd.to_datetime(ic_series.index)
+                    recent_1y_ic_s = ic_series[_idx >= pd.Timestamp(recent_start_1y)]
+                else:
+                    recent_1y_ic_s = calc_daily_ic(recent_1y_df, factor_col, ic_label_col)
+                recent_1y_ic_stats = calc_ic_stats(
+                    recent_1y_ic_s, config.ic_annual_factor,
+                    horizon=config.label_horizon,
+                )
         except Exception:
             pass
 
@@ -739,11 +786,13 @@ ORDER BY p.ts_code, p.trade_date"""
             "report_path": str(report_path), "qualified_path": qualified_path,
             "lifecycle_stage": qual_result.get("lifecycle_stage", ""),
             "data_quality": dq_report,
+            "report_extras": bool(report_extras),
         }
 
     # ── Walk-Forward 滚动外推验证 ──
 
-    def walk_forward_evaluate(self, factor_name, df, config_override=None):
+    def walk_forward_evaluate(self, factor_name, df, config_override=None,
+                              report_extras=True):
         import numpy as np
         config = self.config
         if config_override:
@@ -751,30 +800,33 @@ ORDER BY p.ts_code, p.trade_date"""
                 if hasattr(config, k):
                     setattr(config, k, v)
         if not config.enable_walk_forward:
-            return self.evaluate(factor_name, df)
+            return self.evaluate(factor_name, df, report_extras=report_extras)
         df = df.sort_values('datetime').reset_index(drop=True)
         # 标签口径对齐：开关开启且含暴露列时，WF 外推 IC 同样使用中性化残差标签
         wf_label_col = config.label_name
-        if getattr(config, "label_neutralize_ic", False) and (
-            "sw_l1" in df.columns or "circ_mv" in df.columns
-        ):
+        if getattr(config, "label_neutralize_ic", False):
             try:
+                if "sw_l1" not in df.columns or "circ_mv" not in df.columns:
+                    raise ValueError("walk-forward 中性化缺少 sw_l1/circ_mv 暴露列")
                 _neu = build_dk_label(df, config.label_name,
-                                      "sw_l1", "circ_mv", quantile_norm=False)
-                if _neu.notna().sum() >= 30:
-                    df[config.label_name + "_NEU"] = _neu
-                    wf_label_col = config.label_name + "_NEU"
+                                      "sw_l1", "circ_mv", quantile_norm=False,
+                                      strict_exposures=True)
+                if _neu.notna().sum() < 30:
+                    raise RuntimeError("walk-forward 中性化标签有效样本不足")
+                df[config.label_name + "_NEU"] = _neu
+                wf_label_col = config.label_name + "_NEU"
             except Exception as e:
-                logger.warning(f"[标签] WF 中性化失败，回退原始标签: {e}")
+                logger.error(f"[标签] WF 中性化失败，停止该因子评测: {e}")
+                raise RuntimeError(f"walk-forward 标签中性化失败: {e}") from e
         all_dates = sorted(df['datetime'].unique())
         if len(all_dates) < 200:
-            return self.evaluate(factor_name, df)
+            return self.evaluate(factor_name, df, report_extras=report_extras)
         train_days = config.wf_train_months * 21
         valid_days = config.wf_valid_months * 21
         step_days = config.wf_step_months * 21
         total_days = len(all_dates)
         if total_days < train_days + valid_days:
-            return self.evaluate(factor_name, df)
+            return self.evaluate(factor_name, df, report_extras=report_extras)
         windows = []
         start_idx = 0
         purge_days = int(getattr(config, "wf_purge_days", 5))
@@ -811,7 +863,9 @@ ORDER BY p.ts_code, p.trade_date"""
             # 再用估计出的方向对外推窗 IC 做对齐（aligned IC），并统计方向兑现率。
             sign = 1.0 if float(train_ic.mean()) >= 0 else -1.0
             adj_valid = (sign * valid_ic).dropna()
-            stats = calc_ic_stats(adj_valid, config.ic_annual_factor)
+            stats = calc_ic_stats(
+                adj_valid, config.ic_annual_factor, horizon=config.label_horizon
+            )
             match = float((valid_ic * sign >= 0).mean())
             all_ic.extend(adj_valid.tolist())
             signs.append(sign)
@@ -828,14 +882,14 @@ ORDER BY p.ts_code, p.trade_date"""
                 'direction_match': round(match, 4),
             })
         if not all_ic:
-            return self.evaluate(factor_name, df)
+            return self.evaluate(factor_name, df, report_extras=report_extras)
         wf_mean = float(np.mean(all_ic))
         wf_std = float(np.std(all_ic, ddof=1)) if len(all_ic) > 1 else 1.0
         wf_icir = wf_mean / wf_std * np.sqrt(config.ic_annual_factor) if wf_std > 1e-12 else 0.0
         # 方向一致性：多数窗口 sign 是否一致（估计稳定性）+ valid 段同号兑现率（外推有效性）
         sign_consistency = float(np.mean(signs)) if signs else 0.0
         direction_match_ratio = float(np.mean(matches)) if matches else 0.0
-        result = self.evaluate(factor_name, df)
+        result = self.evaluate(factor_name, df, report_extras=report_extras)
         result['walk_forward'] = {
             'windows': wf_rows,
             'wf_ic_mean': round(wf_mean, 6),

@@ -12,6 +12,7 @@ pipeline_config.py — 全流程单一事实源配置（Single Source of Truth�
     select_factors 的每类 top_k 等）留在各脚本本地。
 """
 
+from datetime import date, timedelta
 from pathlib import Path
 
 # ── 标签管线（四处必须一致：粗筛 / 精选 / 训练 / 评测）──
@@ -21,6 +22,40 @@ LABEL_NAME = "LABEL_5D"
 
 # ── 股票池（全链路统一：筛选 / 评测 / 训练 / 回测）──
 INSTRUMENTS = "main_board"  # 沪深主板（沪 600/601/603/605，深 000/001/002/003），支持 PIT 格式
+
+
+def load_instrument_periods(instruments: str | None = None) -> list[tuple[str, str, str]]:
+    """读取 instruments 文件的 PIT 区间。
+
+    入参:
+        instruments: 股票池名称；None 使用全局 INSTRUMENTS。
+    出参:
+        [(股票代码, 开始日期, 结束日期), ...]；代码统一大写，日期保持 ISO 字符串。
+    异常:
+        文件不存在或为空时抛出异常，避免静默退化到错误股票池。
+    注意:
+        9999-12-31 表示仍在上市；字符串比较即可完成日期区间判断，避免超出
+        pandas Timestamp 的可表示范围。
+    """
+    from qlworks.config import QLIB_DATA_DIR
+
+    pool_name = instruments or INSTRUMENTS
+    pool_path = Path(QLIB_DATA_DIR) / "instruments" / f"{pool_name}.txt"
+    if not pool_path.exists():
+        raise FileNotFoundError(f"股票池文件不存在: {pool_path}")
+
+    rows: list[tuple[str, str, str]] = []
+    for line in pool_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        code = parts[0].upper()
+        start = parts[1] if len(parts) > 1 else "1900-01-01"
+        end = parts[2] if len(parts) > 2 else "9999-12-31"
+        rows.append((code, start, end))
+    if not rows:
+        raise ValueError(f"股票池为空: {pool_path}")
+    return rows
 
 
 def resolve_instrument_codes(instruments: str | None = None) -> list[str]:
@@ -36,22 +71,81 @@ def resolve_instrument_codes(instruments: str | None = None) -> list[str]:
     异常:
         股票池文件不存在或为空时抛出异常，避免静默回退到 all.txt。
     """
-    from qlworks.config import QLIB_DATA_DIR
+    return sorted({code for code, _start, _end in load_instrument_periods(instruments)})
 
-    pool_name = instruments or INSTRUMENTS
-    pool_path = Path(QLIB_DATA_DIR) / "instruments" / f"{pool_name}.txt"
-    if not pool_path.exists():
-        raise FileNotFoundError(f"股票池文件不存在: {pool_path}")
 
-    codes: list[str] = []
-    for line in pool_path.read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if parts:
-            codes.append(parts[0].upper())
-    codes = sorted(set(codes))
-    if not codes:
-        raise ValueError(f"股票池为空: {pool_path}")
-    return codes
+def filter_df_by_instrument_periods(
+    df,
+    instruments: str | None = None,
+    *,
+    periods: list[tuple[str, str, str]] | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+):
+    """按 PIT 股票池区间裁剪 MultiIndex(instrument, datetime) 数据。
+
+    入参:
+        df: 索引包含 instrument/datetime 的 DataFrame。
+        instruments: 股票池名称；periods 非空时忽略。
+        periods: 可选 [(code, start, end), ...]。
+        start_time/end_time: 额外日期裁剪边界，可为空。
+    出参:
+        过滤后的 DataFrame；空输入或索引不匹配时原样返回。
+    边界:
+        9999-12-31 视为仍在上市；日期以左闭右闭比较。
+    异常:
+        股票池文件缺失时由 load_instrument_periods 抛出异常。
+    注意:
+        该函数只做行级过滤，不改变索引顺序或列结构。
+    """
+    if df is None or getattr(df, "empty", True):
+        return df
+    if not hasattr(df, "index") or not hasattr(df.index, "names"):
+        return df
+    if df.index.nlevels < 2:
+        return df
+    if "instrument" not in df.index.names or "datetime" not in df.index.names:
+        return df
+
+    import numpy as np
+    import pandas as pd
+
+    rows = periods if periods is not None else load_instrument_periods(instruments)
+    start_map: dict[str, pd.Timestamp] = {}
+    end_map: dict[str, pd.Timestamp] = {}
+    for code, start, end in rows:
+        code_u = str(code).upper()
+        start_ts = pd.Timestamp(str(start)[:10])
+        end_text = str(end)[:10]
+        if end_text.startswith("9999") or not end_text:
+            end_ts = pd.Timestamp.max
+        else:
+            end_ts = pd.Timestamp(end_text)
+            if end_ts < start_ts:
+                end_ts = pd.Timestamp.max
+        start_map[code_u] = start_ts
+        end_map[code_u] = end_ts
+
+    # 先对索引层编码，再只对唯一股票做字符串归一化，避免对百万行重复 upper()。
+    codes, uniques = pd.factorize(
+        df.index.get_level_values("instrument"), sort=False
+    )
+    unique_upper = [str(code).upper() for code in uniques]
+    start_lookup = pd.to_datetime(pd.Series(
+        [start_map.get(str(code), pd.NaT) for code in unique_upper]
+    )).to_numpy(dtype="datetime64[ns]")
+    end_lookup = pd.to_datetime(pd.Series(
+        [end_map.get(str(code), pd.NaT) for code in unique_upper]
+    )).to_numpy(dtype="datetime64[ns]")
+    starts = start_lookup[codes]
+    ends = end_lookup[codes]
+    dates = df.index.get_level_values("datetime").to_numpy(dtype="datetime64[ns]")
+    mask = (dates >= starts) & (dates <= ends)
+    if start_time:
+        mask &= dates >= np.datetime64(pd.Timestamp(str(start_time)[:10]))
+    if end_time:
+        mask &= dates <= np.datetime64(pd.Timestamp(str(end_time)[:10]))
+    return df.loc[mask]
 
 # ── 主训练时间范围（screen / train 共用主窗口；评测端保留 2010 起的独立长窗口）──
 START_TIME = "2020-01-01"
@@ -63,6 +157,89 @@ END_TIME = "2025-12-31"
 # 否则因子的"准入决策"会用上测试期数据 → 选择偏差泄漏，Test IC 不再是真正的样本外。
 ADMISSION_CUTOFF_DATE = "2023-01-01"   # 准入数据截止日（不含），须 ≤ 下游最早测试窗口起点
 ADMISSION_WINDOW_YEARS = 3             # 准入评价窗口长度（年），从截止日往前推
+_ADMISSION_START = date.fromisoformat(ADMISSION_CUTOFF_DATE).replace(
+    year=date.fromisoformat(ADMISSION_CUTOFF_DATE).year - ADMISSION_WINDOW_YEARS
+)
+ADMISSION_START_DATE = _ADMISSION_START.isoformat()
+MINING_START_DATE = "2010-01-01"       # 快筛挖掘起点
+MINING_END_DATE = (_ADMISSION_START - timedelta(days=1)).isoformat()
+
+# ── 因子家族核心门槛（快筛与深评共用，避免两处漂移）──
+FAMILY_CORE_THRESHOLDS = {
+    "quality": {"ic_min": 0.015, "icir_min": 0.30, "win_rate_min": 0.52},
+    "value": {"ic_min": 0.025, "icir_min": 0.50, "win_rate_min": 0.53},
+    "momentum_price": {"ic_min": 0.020, "icir_min": 0.40, "win_rate_min": 0.54},
+    "sentiment": {"ic_min": 0.012, "icir_min": 0.40, "win_rate_min": 0.52},
+    "risk": {"ic_min": None, "icir_min": None, "win_rate_min": None},
+}
+
+# 家族默认研究持有期；慢变量用 20 日，其余默认 5 日。
+FAMILY_DEFAULT_HORIZON = {
+    "quality": 20,
+    "value": 20,
+    "momentum_price": 5,
+    "sentiment": 5,
+    "risk": 5,
+}
+HORIZON_SCAN = (5, 10, 20, 40, 60)
+
+# 深评/准入研究窗口：慢周期需要更长前置样本，但仍严格早于 ADMISSION_CUTOFF_DATE。
+ADMISSION_WINDOW_YEARS_BY_HORIZON = {
+    5: ADMISSION_WINDOW_YEARS,
+    10: ADMISSION_WINDOW_YEARS,
+    20: 5,
+    40: 5,
+    60: 5,
+}
+
+
+def admission_window_years_for_horizon(
+    horizon: int,
+    default: int = ADMISSION_WINDOW_YEARS,
+) -> int:
+    """返回指定标签周期的深评/准入研究窗口年数。"""
+    try:
+        h = int(horizon or 5)
+    except (TypeError, ValueError):
+        h = 5
+    return int(ADMISSION_WINDOW_YEARS_BY_HORIZON.get(h, default))
+
+
+def resolve_admission_eval_window(
+    start_time: str,
+    end_time: str,
+    *,
+    has_mining_candidate: bool,
+    admit: bool,
+    cutoff_date: str = ADMISSION_CUTOFF_DATE,
+) -> tuple[str, str]:
+    """为深评/准入计算不触及测试期的评估窗口。
+
+    入参:
+        start_time: 请求的评估起点。
+        end_time: 请求的评估终点。
+        has_mining_candidate: 名单中是否包含 M_ 自动挖掘因子。
+        admit: 是否进入候选池准入决策。
+        cutoff_date: 测试期起点，窗口终点严格早于该日期。
+    出参:
+        (start_time, effective_end_time)。
+    边界:
+        非挖掘因子且仅做深评时保留原窗口；挖掘因子或准入决策一律截断到
+        cutoff_date 前一天，避免 2023 起的下游测试期进入因子选择。
+    异常:
+        start_time 已晚于允许的评估终点时抛出 ValueError，避免生成倒挂区间。
+    """
+    if not (has_mining_candidate or admit):
+        return start_time, end_time
+    cutoff = date.fromisoformat(str(cutoff_date)[:10])
+    max_end = (cutoff - timedelta(days=1)).isoformat()
+    if str(start_time)[:10] > max_end:
+        raise ValueError(
+            f"评估起点 {start_time} 晚于准入截止日 {max_end}，无法构造无泄漏窗口"
+        )
+    if str(end_time)[:10] > max_end:
+        return start_time, max_end
+    return start_time, end_time
 
 # ── 统计阈值（粗筛 / 精选 / 训练统一）──
 REDUNDANCY_THRESHOLD = 0.90   # 冗余剔除相关系数阈值

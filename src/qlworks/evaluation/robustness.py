@@ -22,6 +22,7 @@ def test_sub_periods(
     periods: list,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    ic_series: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """子时段检验。"""
     rows = []
@@ -29,8 +30,12 @@ def test_sub_periods(
         sub = df[(df["datetime"] >= start) & (df["datetime"] <= end)]
         if sub.empty:
             continue
-        ic_s = calc_daily_ic(sub, factor_col, label_col)
-        stats = calc_ic_stats(ic_s, annual_factor)
+        if ic_series is not None and len(ic_series) > 0:
+            idx = pd.to_datetime(ic_series.index)
+            ic_s = ic_series[(idx >= pd.Timestamp(start)) & (idx <= pd.Timestamp(end))]
+        else:
+            ic_s = calc_daily_ic(sub, factor_col, label_col)
+        stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
         q_df = quantile_returns(sub, factor_col, label_col)
         ls_df = long_short_returns(q_df, cost=0.001)
         ls_s = calc_ls_stats(ls_df, annual_factor, label_horizon)
@@ -72,7 +77,7 @@ def test_sub_pools(
             df = df.rename(columns=rename)
 
             ic_s = calc_daily_ic(df, factor_col, label_col)
-            stats = calc_ic_stats(ic_s, annual_factor)
+            stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
             q_df = quantile_returns(df, factor_col, label_col)
             ls_df = long_short_returns(q_df)
 

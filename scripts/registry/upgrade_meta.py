@@ -38,7 +38,6 @@ import hashlib
 import json
 import os
 import sys
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -50,6 +49,15 @@ QLIBWORKS = SCRIPT_DIR.parents[1]                    # E:\Quant\Qlibworks
 FACTOR_LIBRARY_DIR = QLIBWORKS / "factor_data" / "factor_library"
 WAREHOUSE_DIR = QLIBWORKS / "factor_data" / "warehouse"
 REGISTRY_DIR = QLIBWORKS / "factor_data" / "registry"
+
+if str(QLIBWORKS / "src") not in sys.path:
+    sys.path.insert(0, str(QLIBWORKS / "src"))
+
+# meta 计数口径唯一实现（src/qlworks/core/factor_registry.py），本脚本只负责扫描与写盘
+from qlworks.core.factor_registry import (  # noqa: E402
+    _asset_names_from_catalog,
+    reconcile_registry_entries,
+)
 
 # 家族文件映射：yaml 文件名（去 _factors.yaml 后缀）→ 五大家族
 FAMILY_FILE_MAP = {
@@ -207,9 +215,17 @@ def upgrade_warehouse(name_map: dict, force: bool = False, dry_run: bool = False
 # registry.json 汇总
 # ------------------------------------------------------------------------------
 
-def build_registry(name_map: dict) -> dict:
-    """扫描 warehouse，构建全库注册表汇总。"""
-    family_map: dict = defaultdict(list)
+def build_registry(name_map: dict, asset_families=None) -> dict:
+    """扫描 warehouse，构建全库注册表汇总。
+
+    入参:
+        name_map: factor_library 家族映射。
+        asset_families: 统一资产目录的 {因子名: 家族}；None 时回退为
+            warehouse 目录名计数（无资产目录的旧场景）。
+    说明:
+        meta / factors / family_map 统一由 reconcile_registry_entries 同源重建：
+        有资产目录时以其为因子全集并保留 warehouse meta 字段，否则退回 warehouse 扫描结果。
+    """
     factors: list[dict] = []
 
     for factor_dir in sorted(WAREHOUSE_DIR.iterdir()):
@@ -234,18 +250,22 @@ def build_registry(name_map: dict) -> dict:
             "data_range": meta.get("data_range", {}),
         }
         factors.append(entry)
-        family_map[family].append(name)
 
     registry = {
         "meta": {
             "description": "Qlibworks 因子注册表（factor registry）— 由 upgrade_meta.py 生成",
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "warehouse_factor_count": len(factors),
-            "family_count": {f: len(v) for f, v in sorted(family_map.items())},
         },
-        "family_map": {f: sorted(v) for f, v in sorted(family_map.items())},
+        "family_map": {},
         "factors": factors,
     }
+    # meta / factors / family_map 统一由 reconcile_registry_entries 同源重建：
+    # 有资产目录时以其为因子全集，否则退回 warehouse 扫描结果。
+    reconcile_registry_entries(
+        registry,
+        asset_families if asset_families is not None else {
+            e["name"]: e.get("family") or "unknown" for e in factors
+        },
+    )
     return registry
 
 
@@ -276,7 +296,10 @@ def main(argv=None):
           f"缺 meta {stats['skipped_missing_meta']} | 未映射 {stats['unmapped']}")
 
     print(f"\n[2] 生成 registry.json 汇总...")
-    registry = build_registry(name_map)
+    asset_families = _asset_names_from_catalog(QLIBWORKS)
+    if asset_families is None:
+        print("  [提示] 未发现统一资产目录，meta 计数回退为 registry.factors 条目数")
+    registry = build_registry(name_map, asset_families=asset_families)
     out_path = Path(args.registry_out) if args.registry_out else REGISTRY_DIR / "registry.json"
     if not args.dry_run:
         out_path.parent.mkdir(parents=True, exist_ok=True)

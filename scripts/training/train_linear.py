@@ -38,6 +38,7 @@ from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 from qlworks.pipeline_config import INSTRUMENTS
 import qlib
 from qlworks.training.config import resolve_runtime_config
+from qlworks.training.pit import filter_predictions_by_pit
 from qlworks.training.rolling_windows import PROFILES, apply_profile_to_config
 
 # ==============================================================================
@@ -74,6 +75,11 @@ LOCAL_CONFIG = {
     # [统一入口] 因子集合：与树模型共用同一份名单解析（候选池 JSON / 精选 CSV），
     # factor_files 仅作表达式源；设为 None 则回退 factor_files + factor_categories。
     "factor_set": "factor_data/factor_sets/custom_combo_v1.json",
+    "monitor_filter": {
+        "enabled": True,
+        "mode": "active_only",
+        "keep_unmonitored": True,
+    },
     "normalize_features": True,
     "neutralize_features": True,
     "renormalize_features_after_neutralize": True,
@@ -202,11 +208,23 @@ def run_ml_pipeline(
 
     # [统一入口] 因子名单由 registry 统一解析（候选池 JSON / 精选 CSV），缺名直接报错，
     # 不再静默回退全量，避免训练端与筛选端因子口径无声漂移。
-    factor_set = resolve_factor_set(CONFIG.get("factor_set"))
+    # 线性模型的全局因子筛选取首窗口训练期，因此监控状态也严格截止到该日，
+    # 防止把当前阶段状态用于历史窗口因子选择。
+    _monitor_as_of = (
+        (as_of_date or CONFIG.get("end_time"))
+        if mode == "forecast"
+        else CONFIG["rolling_windows"][0]["train"][1]
+    )
+    factor_set = resolve_factor_set(
+        CONFIG.get("factor_set"),
+        monitor_policy=CONFIG.get("monitor_filter"),
+        as_of=_monitor_as_of,
+    )
     if factor_set is not None:
         validate_factor_set(factor_set, factor_files)
         print(f">>> 因子集合: {factor_set.path.name}（版本 {factor_set.version}，"
-              f"{len(factor_set.names)} 个因子）")
+              f"{len(factor_set.names)}/{factor_set.source_count} 个因子，"
+              f"监控={factor_set.monitor_counts}, as_of={_monitor_as_of}）")
     else:
         print(">>> 未配置 factor_set，回退为 factor_files 全量因子")
 
@@ -473,59 +491,14 @@ def run_ml_pipeline(
     final_predictions = pd.concat(all_predictions)
     final_predictions.sort_index(level=["datetime", "instrument"], inplace=True)
 
-    # [PIT 过滤] 按每一天过滤配置股票池 + 退市股
+    # [PIT 过滤] 按日过滤配置股票池与已退市股票
     try:
-        _inst_path = Path(QLIB_DATA_DIR) / "instruments" / f"{CONFIG['instruments']}.txt"
-        _pool_pit = {}
-        if _inst_path.exists():
-            with open(_inst_path) as _f:
-                for _l in _f:
-                    _l = _l.strip()
-                    if not _l: continue
-                    _parts = _l.split('\t')
-                    if len(_parts) >= 3:
-                        _code, _s, _e = _parts[0].lower(), _parts[1], _parts[2]
-                        _pool_pit.setdefault(_code, []).append((_s, _e))
-
-        _all_path = Path(QLIB_DATA_DIR) / "instruments" / "all.txt"
-        _delist_pit = {}
-        if _all_path.exists():
-            with open(_all_path) as _f:
-                for _l in _f:
-                    _l = _l.strip()
-                    if not _l: continue
-                    _parts = _l.split('\t')
-                    if len(_parts) >= 3:
-                        _code, _list_d, _delist_d = _parts[0].lower(), _parts[1], _parts[2]
-                        if _delist_d != '9999-12-31':
-                            _delist_pit[_code] = _delist_d
-
         before = len(final_predictions)
-        _filtered_rows = []
-        for (_dt, _inst), _row in final_predictions.iterrows():
-            _dt_str = str(_dt)[:10]
-            _inst_lower = _inst.lower()
-            _delist_d = _delist_pit.get(_inst_lower, '9999-12-31')
-            if _dt_str > _delist_d:
-                continue
-            _in_pool = False
-            if _inst_lower in _pool_pit:
-                for _s, _e in _pool_pit[_inst_lower]:
-                    if _s <= _dt_str <= _e:
-                        _in_pool = True
-                        break
-            if not _in_pool:
-                continue
-            _filtered_rows.append(((_dt, _inst_lower), _row))
-
-        if _filtered_rows:
-            final_predictions = pd.DataFrame(
-                [r[1] for r in _filtered_rows],
-                index=pd.MultiIndex.from_tuples([r[0] for r in _filtered_rows], names=["datetime", "instrument"])
-            )
-        else:
-            final_predictions = final_predictions.iloc[0:0]
-
+        final_predictions = filter_predictions_by_pit(
+            final_predictions,
+            CONFIG["instruments"],
+            QLIB_DATA_DIR,
+        )
         after = len(final_predictions)
         print(
             f"\n  [PIT 过滤] 前 {before} 行 → 后 {after} 行 "

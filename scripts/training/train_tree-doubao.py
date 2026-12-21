@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 
 from qlworks.features.builder import build_factor_library_bundle
 from qlworks.factors.registry import (
+    apply_monitor_policy,
     list_factor_sets,
     resolve_factor_set,
     validate_factor_set,
@@ -130,11 +131,21 @@ LOCAL_CONFIG = {
     # select_factors.py 输出的 selected_factors_*.csv；factor_files 仅作表达式源。
     # 设为 None 则回退为 factor_files 全量因子（旧的实验口径）。
     "factor_set": "factor_data/factor_sets/custom_combo_v1.json",
+    # 当前阶段监控接入训练选因子：active 保留，明确 watch 排除；
+    # 未监控/数据不足的新因子保留，防止尚未跑监控的自定义集合被清空。
+    "monitor_filter": {
+        "enabled": True,
+        "mode": "active_only",
+        "keep_unmonitored": True,
+    },
     # [组合层配额] 候选池读入后的类别配额约束（筛查端口径迁移：只判单因子有效性，
     # 类别配额在"挑选多因子组成组合进模型"这一步施加）。量价家族半衰期短、拥挤度高，
     # 占比设硬红线防其主导组合；池子小于 min_pool_size 时配额无意义、不强制。
     # [组合层配额] 量价族占比红线；截断前先按 Spearman 相关性剔除冗余量价因子
-    "family_quota": {"momentum_price_cap": 0.35, "min_pool_size": 8, "redundancy_threshold": 0.90},
+    # [月度组合口径] 0.35→0.40：custom_combo_monthly_v1 按五大家族归一后量价族为
+    # 4/10=40%（momentum_price 3 + momentum 1），40% 红线可让 10 因子全量进入训练；
+    # 截断条件为 len(mom) > cap，40% 时 cap=4，恰好不剔除。
+    "family_quota": {"momentum_price_cap": 0.40, "min_pool_size": 8, "redundancy_threshold": 0.90},
     # [统一入口] 窗口内多级再筛（中性化/置换/共线性/嵌入法/ICIR 稳定性）。
     # 默认关闭：训练与选股固定使用 factor_set，保证因子集可复现；
     # 仅在研究新因子时置 True，恢复逐窗口动态再筛。
@@ -1604,11 +1615,16 @@ def run_ml_pipeline(
 
     # [统一入口] 因子名单由 registry 解析：候选池 JSON / 精选 CSV，缺名直接报错，
     # 不再静默回退全量，避免训练端与筛选端因子口径无声漂移。
-    factor_set = resolve_factor_set(CONFIG.get("factor_set"))
+    # 先读取完整因子集合构建特征缓存；每个窗口再按该窗口训练截止日应用监控策略，
+    # 避免把当前阶段监控结果泄漏到历史回测窗口。
+    factor_set = resolve_factor_set(
+        CONFIG.get("factor_set"), monitor_policy={"enabled": False}
+    )
     if factor_set is not None:
         validate_factor_set(factor_set, factor_files)
         print(f">>> 因子集合: {factor_set.path.name}（版本 {factor_set.version}，"
               f"{len(factor_set.names)} 个因子）")
+        print(f">>> 当前阶段监控策略: {CONFIG.get('monitor_filter')}")
     else:
         print(">>> 未配置 factor_set，回退为 factor_files 全量因子")
 
@@ -1700,18 +1716,32 @@ def run_ml_pipeline(
         coarse_top_k = max(top_k * 2, 100)
         window_selected_factors = None
         if factor_set is not None:
+            monitor_as_of = (
+                (as_of_date or CONFIG.get("end_time"))
+                if mode == "forecast" else segments["train"][1]
+            )
+            window_factor_set = apply_monitor_policy(
+                factor_set,
+                CONFIG.get("monitor_filter"),
+                as_of=monitor_as_of,
+            )
             _avail = set(global_feature_cache.factor_names)
-            _usable = [n for n in factor_set.names if n in _avail]
+            _usable = [n for n in window_factor_set.names if n in _avail]
+            _dropped = [n for n in factor_set.names if n not in set(window_factor_set.names)]
             print(f"\n  [Step 1] 使用固定因子集 (factor_set: {len(factor_set.names)} 个, "
-                  f"缓存可用: {len(_usable)} 个, 来自 {factor_set.path.name})")
+                  f"监控后: {len(window_factor_set.names)} 个, 缓存可用: {len(_usable)} 个, "
+                  f"策略={window_factor_set.monitor_policy}, as_of={monitor_as_of}, "
+                  f"来自 {factor_set.path.name})")
+            if _dropped:
+                print(f"  [监控过滤] 排除 watch 因子 {len(_dropped)} 个: {', '.join(_dropped[:10])}")
             if not _usable:
                 raise ValueError(
-                    f"因子集合 {factor_set.path.name} 在特征缓存中无可用因子，"
+                    f"因子集合 {factor_set.path.name} 监控筛选后在特征缓存中无可用因子，"
                     f"请检查因子表达式与数据区间")
             # [组合层配额] 类别配额约束（量价占比红线；池子过小不强制）
             # [族内去重] 传入特征缓存与训练期区间，先按 Spearman 相关剔除冗余量价因子
             window_selected_factors = _apply_family_quota(
-                list(factor_set.members), _usable, CONFIG.get("family_quota", {}),
+                list(window_factor_set.members), _usable, CONFIG.get("family_quota", {}),
                 feature_cache=global_feature_cache,
                 start_time=segments["train"][0],
                 end_time=segments["train"][1],

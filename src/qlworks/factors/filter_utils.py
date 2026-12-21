@@ -26,11 +26,13 @@
 
 import functools
 import logging
+import re
 from pathlib import Path
 from typing import List, Optional, Set
 
 from qlworks.pipeline_config import INSTRUMENTS
 
+import numpy as np
 import pandas as pd
 
 # Conditional import to allow module to be loaded without qlib
@@ -120,13 +122,42 @@ def _load_stock_name_map(data_dir: Optional[Path] = None) -> dict:
             line = line.strip()
             if not line:
                 continue
-            parts = line.split("\t")
+            parts = line.split()
             if len(parts) >= 3:
                 code = parts[0].lower()
                 entry_date = parts[1]
                 exit_date = parts[2]
                 result[code] = (entry_date, exit_date)
     return result
+
+
+@functools.lru_cache(maxsize=4)
+def _load_calendar_dates(data_dir: Optional[Path] = None) -> np.ndarray:
+    """加载交易日历，用于按真实交易日计算上市天数。
+
+    入参:
+        data_dir: qlib_data 根目录；None 时自动解析。
+    出参:
+        升序 datetime64[ns] 数组；文件缺失时返回空数组。
+    边界:
+        读取 calendars/day.txt，单行一个交易日；无法解析的行跳过。
+    """
+    if data_dir is None:
+        data_dir = _resolve_data_dir()
+    cal_path = Path(data_dir) / "calendars" / "day.txt"
+    if not cal_path.exists():
+        return np.asarray([], dtype="datetime64[ns]")
+    try:
+        values = [
+            pd.Timestamp(line.strip())
+            for line in cal_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except Exception:
+        return np.asarray([], dtype="datetime64[ns]")
+    if not values:
+        return np.asarray([], dtype="datetime64[ns]")
+    return np.sort(np.asarray(values, dtype="datetime64[ns]"))
 
 @functools.lru_cache(maxsize=1)
 def _load_st_periods(data_dir: Optional[Path] = None) -> dict:
@@ -157,16 +188,18 @@ def _load_st_periods(data_dir: Optional[Path] = None) -> dict:
             if token_path.exists():
                 token = token_path.read_text().strip()
         if not token:
-            return {}
+            raise RuntimeError(
+                "ST 历史状态缺失：st_periods.csv 不存在且未配置 TUSHARE_TOKEN"
+            )
         ts.set_token(token)
         pro = ts.pro_api()
         df = pro.namechange(fields="ts_code,name,start_date,end_date,change_reason")
         if df is None or df.empty:
-            return {}
+            raise RuntimeError("Tushare namechange 返回空数据，无法构建 ST 历史状态")
         st_mask = df["name"].str.contains("ST", na=False)
         st_df = df[st_mask].copy()
         if st_df.empty:
-            return {}
+            raise RuntimeError("Tushare namechange 未识别到 ST 历史记录")
         result = {}
         for _, row in st_df.iterrows():
             code = row["ts_code"].split(".")[0].lower()
@@ -182,8 +215,9 @@ def _load_st_periods(data_dir: Optional[Path] = None) -> dict:
                 for s, e in periods:
                     writer.writerow([code, s, e])
         return result
-    except Exception:
-        return {}
+    except Exception as exc:
+        logger.error(f"ST 历史状态加载失败: {exc}")
+        raise RuntimeError(f"ST 历史状态加载失败: {exc}") from exc
 
 
 def _filter_st_stocks(codes: List[str]) -> List[str]:
@@ -262,6 +296,11 @@ def _filter_new_stocks(
         return codes  # 无数据时不做过滤
 
     current_ts = pd.Timestamp(current_date)
+    calendar = _load_calendar_dates(data_dir)
+    data_start = (
+        pd.Timestamp(calendar[0]).strftime("%Y-%m-%d")
+        if len(calendar) else "2010-01-01"
+    )
     result = []
     for c in codes:
         c_str = str(c).lower().strip()
@@ -275,9 +314,33 @@ def _filter_new_stocks(
             result.append(c)
             continue
 
-        # 计算上市天数（工作日需使用交易日历，这里粗略估计）
-        days_since_list = (current_ts - entry_ts).days
-        if days_since_list >= min_days:
+        entry_text = str(entry_date)[:10]
+        exit_text = str(info[1])[:10]
+        if exit_text and not exit_text.startswith("9999"):
+            try:
+                if pd.Timestamp(exit_text) < current_ts:
+                    continue
+            except Exception:
+                pass
+        if entry_ts > current_ts:
+            continue
+
+        # 2010-01-01 是历史股票池的起点占位，不能当作真实 IPO 日。
+        if entry_text in ("2010-01-01", data_start):
+            result.append(c)
+            continue
+
+        if len(calendar):
+            start_pos = int(np.searchsorted(
+                calendar, np.datetime64(entry_ts, "ns"), side="left"
+            ))
+            end_pos = int(np.searchsorted(
+                calendar, np.datetime64(current_ts, "ns"), side="right"
+            ))
+            listed_days = max(end_pos - start_pos, 0)
+        else:
+            listed_days = len(pd.bdate_range(entry_ts, current_ts))
+        if listed_days >= min_days:
             result.append(c)
 
     return result
@@ -372,26 +435,30 @@ def _check_qlib_available():
         raise RuntimeError("qlib 未安装，无法执行标签可交易性过滤")
 
 
-def filter_untradeable_labels(label_df, instruments, start_time, end_time):
+def filter_untradeable_labels(label_df, instruments, start_time, end_time,
+                              horizon: int = 5):
     """剔除无法买入的标签样本（涨跌停 / 一字板 / 持仓期停牌）。
 
-    根据策略 T+1 开盘买入、T+5 收盘卖出的执行规则，检查：
+    根据策略 T+1 开盘买入、T+horizon 收盘卖出的执行规则，检查：
     1. T+1 开盘时是否涨跌停无法成交或出现一字板跳空
-    2. T+5 收盘时是否停牌（成交量=0，收盘价可能为停牌前价格）
+    2. T+horizon 收盘时是否停牌（成交量=0，收盘价可能为停牌前价格）
 
     检测逻辑：
     1. 跳空检测：T+1 开盘相对 T 收盘涨跌幅 ≥ ±9%
     2. 一字板检测：T+1 全天 high==low（无成交/无对手盘）
-    3. 持仓期末停牌检测：T+5 成交量=0（收盘价不可靠）
+    3. 持仓期末停牌检测：T+horizon 成交量=0（收盘价不可靠）
 
     参数：
     - label_df: 标签 DataFrame，MultiIndex(datetime, instrument) 或 plain index
     - instruments: Qlib 股票列表
     - start_time: 起始时间 YYYY-MM-DD
     - end_time: 结束时间 YYYY-MM-DD
+    - horizon: 标签持有交易日数，默认 5；20 日标签检查 T+20 停牌
 
     返回:
     - 清洗后的标签 DataFrame（不可交易样本标签为 NaN）
+    异常:
+        价格、一字板或停牌检测失败时抛出 RuntimeError，由调用方按 fail-closed 处理。
     """
     _check_qlib_available()
 
@@ -399,17 +466,20 @@ def filter_untradeable_labels(label_df, instruments, start_time, end_time):
     if label_df_clean.empty:
         return label_df_clean
 
+    h = max(int(horizon or 5), 1)
     label_name = label_df_clean.columns[0]
 
     # 加载 T+1 开盘价与 T 收盘价
     entry_gap_expr = "Ref($open, -1) / $close - 1"
-    price_df = D.features(
-        instruments, [entry_gap_expr],
-        start_time=start_time, end_time=end_time, freq="day",
-    )
-
+    try:
+        price_df = D.features(
+            instruments, [entry_gap_expr],
+            start_time=start_time, end_time=end_time, freq="day",
+        )
+    except Exception as exc:
+        raise RuntimeError(f"T+1 跳空检测失败: {exc}") from exc
     if price_df is None or price_df.empty:
-        return label_df_clean
+        raise RuntimeError("T+1 跳空检测无数据")
 
     if isinstance(price_df.columns, pd.MultiIndex):
         price_df.columns = price_df.columns.droplevel(1)
@@ -435,33 +505,35 @@ def filter_untradeable_labels(label_df, instruments, start_time, end_time):
             instruments, ["Ref($high, -1) == Ref($low, -1)"],
             start_time=start_time, end_time=end_time, freq="day",
         )
-        if one_liner is not None and not one_liner.empty:
-            if isinstance(one_liner.columns, pd.MultiIndex):
-                one_liner.columns = one_liner.columns.droplevel(1)
-            one_liner = one_liner.reindex(price_df.index, fill_value=False)
-            untradeable = untradeable | (one_liner[one_liner.columns[0]] == True)
-    except Exception:
-        pass  # 一字板检测失败不影响主流程
+    except Exception as exc:
+        raise RuntimeError(f"一字板检测失败: {exc}") from exc
+    if one_liner is None or one_liner.empty:
+        raise RuntimeError("一字板检测无数据")
+    if isinstance(one_liner.columns, pd.MultiIndex):
+        one_liner.columns = one_liner.columns.droplevel(1)
+    one_liner = one_liner.reindex(price_df.index, fill_value=False)
+    untradeable = untradeable | (one_liner[one_liner.columns[0]] == True)
 
-    # 持仓期末停牌检测：T+5 成交量=0 时收盘价为停牌前价格，标签不可靠
-    # Ref($volume, -5) 取 T+5 日成交量
+    # 持仓期末停牌检测：T+horizon 成交量=0 时收盘价为停牌前价格，标签不可靠。
+    suspend_expr = f"Ref($volume, -{h}) == 0"
     try:
-        vol_t5 = D.features(
-            instruments, ["Ref($volume, -5) == 0"],
+        vol_end = D.features(
+            instruments, [suspend_expr],
             start_time=start_time, end_time=end_time, freq="day",
         )
-        if vol_t5 is not None and not vol_t5.empty:
-            if isinstance(vol_t5.columns, pd.MultiIndex):
-                vol_t5.columns = vol_t5.columns.droplevel(1)
-            vol_t5 = vol_t5.reindex(price_df.index, fill_value=False)
-            t5_suspended = vol_t5[vol_t5.columns[0]] == True
-            untradeable = untradeable | t5_suspended
-            _susp_n = t5_suspended.sum()
-            if _susp_n > 0:
-                print(f"      [停牌检测] 剔除 {_susp_n} 个 T+5 停牌样本 "
-                      f"({start_time} ~ {end_time})")
-    except Exception:
-        pass  # 停牌检测失败不影响主流程
+    except Exception as exc:
+        raise RuntimeError(f"T+{h} 停牌检测失败: {exc}") from exc
+    if vol_end is None or vol_end.empty:
+        raise RuntimeError(f"T+{h} 停牌检测无数据")
+    if isinstance(vol_end.columns, pd.MultiIndex):
+        vol_end.columns = vol_end.columns.droplevel(1)
+    vol_end = vol_end.reindex(price_df.index, fill_value=False)
+    end_suspended = vol_end[vol_end.columns[0]] == True
+    untradeable = untradeable | end_suspended
+    _susp_n = end_suspended.sum()
+    if _susp_n > 0:
+        print(f"      [停牌检测] 剔除 {_susp_n} 个 T+{h} 停牌样本 "
+              f"({start_time} ~ {end_time})")
 
     # 标注不可交易
     label_df_clean.loc[untradeable[untradeable].index, label_name] = float("nan")
@@ -507,8 +579,10 @@ def apply_label_filter(frame: pd.DataFrame, instruments, start_time, end_time,
             label_series = result[col_key]
 
         label_df = label_series.to_frame(label_name)
+        match = re.search(r"(\d+)D", str(label_name))
+        horizon = int(match.group(1)) if match else 5
         label_df_clean = filter_untradeable_labels(
-            label_df, instruments, start_time, end_time
+            label_df, instruments, start_time, end_time, horizon=horizon
         )
         result[col_key] = label_df_clean[label_name]
 

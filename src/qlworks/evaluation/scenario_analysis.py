@@ -90,9 +90,10 @@ def _calc_bucket_ic_stats(
     label_col: str,
     method: str = "spearman",
     annual_factor: float = 252.0,
+    label_horizon: int = 5,
 ) -> dict:
     ic_s = calc_daily_ic(df, factor_col, label_col, method)
-    stats = calc_ic_stats(ic_s, annual_factor)
+    stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
     return stats
 
 
@@ -152,7 +153,9 @@ def test_by_market_cap_buckets(
         sub = tmp[tmp["_cap_bucket"] == bucket]
         if sub["datetime"].nunique() < 20:
             continue
-        ic_s = _calc_bucket_ic_stats(sub, factor_col, label_col, "spearman", annual_factor)
+        ic_s = _calc_bucket_ic_stats(
+            sub, factor_col, label_col, "spearman", annual_factor, label_horizon
+        )
         ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
         rows.append({
             "bucket": bucket,
@@ -199,7 +202,9 @@ def test_by_market_regime(
         sub = df[(df["datetime"] >= start) & (df["datetime"] <= end)]
         if sub["datetime"].nunique() < 10:
             continue
-        ic_s = _calc_bucket_ic_stats(sub, factor_col, label_col, "spearman", annual_factor)
+        ic_s = _calc_bucket_ic_stats(
+            sub, factor_col, label_col, "spearman", annual_factor, label_horizon
+        )
         ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
         rows.append({
             "regime": regime,
@@ -252,7 +257,9 @@ def test_by_industry_sector(
         sub = tmp[tmp["_sector"] == sector]
         if sub["datetime"].nunique() < 20 or len(sub) < 500:
             continue
-        ic_s = _calc_bucket_ic_stats(sub, factor_col, label_col, "spearman", annual_factor)
+        ic_s = _calc_bucket_ic_stats(
+            sub, factor_col, label_col, "spearman", annual_factor, label_horizon
+        )
         ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
         rows.append({
             "sector": sector,
@@ -439,7 +446,7 @@ def residual_factor_test(
     resid_df = pd.concat(resid_list, ignore_index=True)
 
     ic_s = calc_daily_ic(resid_df, "_residual", label_col, "spearman")
-    ic_stats = calc_ic_stats(ic_s, annual_factor)
+    ic_stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
 
     q_df = quantile_returns(resid_df, "_residual", label_col, quantiles)
     group_means = calc_group_avg_returns(q_df) if not q_df.empty else pd.Series()
@@ -503,7 +510,7 @@ def size_neutral_test(
         if sub["datetime"].nunique() < 10:
             continue
         ic_s = calc_daily_ic(sub, factor_col, label_col, "spearman")
-        stats = calc_ic_stats(ic_s, annual_factor)
+        stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
         ic_rows.append({
             "cap_group": grp_name,
             "ic_mean": stats["ic_mean"],

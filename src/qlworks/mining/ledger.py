@@ -37,6 +37,10 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
+# 历史试次未记录面板版本时统一归档到该标签，避免新版本过滤后把历史试次全部漏计。
+LEGACY_PANEL_VERSION = "legacy_pre_pit_v1"
+LEGACY_5D_LABEL_VERSION = "LABEL_5D_LEGACY"
+
 # 试次状态机
 VERDICTS = (
     "duplicate",     # 指纹已存在，未消耗算力
@@ -66,6 +70,9 @@ CREATE TABLE IF NOT EXISTS trials (
     gen_params    TEXT    DEFAULT '',
     split         TEXT    DEFAULT 'mine',
     sample_cfg    TEXT    DEFAULT '',
+    horizon       INTEGER,
+    label_version TEXT    DEFAULT '',
+    panel_version TEXT    DEFAULT '',
     coverage      REAL,
     ic_mean       REAL,
     ic_std        REAL,
@@ -101,6 +108,9 @@ class TrialRecord:
     gen_params: str = ""
     split: str = "mine"
     sample_cfg: str = ""
+    horizon: Optional[int] = None
+    label_version: str = ""
+    panel_version: str = ""
     coverage: Optional[float] = None
     ic_mean: Optional[float] = None
     ic_std: Optional[float] = None
@@ -127,11 +137,73 @@ class Ledger:
             db_path = str(root / "factor_data" / "mining" / "trials.db")
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path))
+        self.conn = sqlite3.connect(str(self.path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(_SCHEMA)
+        self._migrate_schema()
         self.conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """兼容旧账本：补 horizon/version 列并回填历史口径。
+
+        说明:
+            早期试次未写入 horizon 与版本列。未显式记录 horizon 的旧行按当时
+            默认 5 日标签归档，缺失 panel_version 统一标为 legacy_pre_pit_v1，
+            防止新面板版本精确过滤后让 N_eff/Bonferroni 静默归零。
+        """
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trials)").fetchall()}
+        additions = {
+            "horizon": "INTEGER",
+            "label_version": "TEXT DEFAULT ''",
+            "panel_version": "TEXT DEFAULT ''",
+        }
+        for name, ddl in additions.items():
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE trials ADD COLUMN {name} {ddl}")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trials_horizon_panel "
+            "ON trials(horizon, panel_version)"
+        )
+        rows = self.conn.execute(
+            "SELECT trial_id, gate_json FROM trials "
+            "WHERE horizon IS NULL AND gate_json IS NOT NULL AND gate_json != ''"
+        ).fetchall()
+        updates = []
+        for row in rows:
+            try:
+                g = json.loads(row["gate_json"])
+                h = int(g.get("horizon")) if g.get("horizon") is not None else None
+            except Exception:
+                h = None
+            if h:
+                updates.append((h, row["trial_id"]))
+        if updates:
+            self.conn.executemany("UPDATE trials SET horizon = ? WHERE trial_id = ?", updates)
+        # 旧账本没有 horizon 列：按早期统一 5 日标签口径归档，并保留明确标记。
+        self.conn.execute(
+            "UPDATE trials SET horizon = 5, label_version = ? "
+            "WHERE horizon IS NULL",
+            (LEGACY_5D_LABEL_VERSION,),
+        )
+        rows = self.conn.execute(
+            "SELECT trial_id, horizon FROM trials WHERE label_version = '' OR label_version IS NULL"
+        ).fetchall()
+        label_updates = []
+        for row in rows:
+            h = row["horizon"]
+            if h:
+                label_updates.append((f"LABEL_{int(h)}D", row["trial_id"]))
+        if label_updates:
+            self.conn.executemany(
+                "UPDATE trials SET label_version = ? WHERE trial_id = ?", label_updates
+            )
+        self.conn.execute(
+            "UPDATE trials SET panel_version = ? "
+            "WHERE panel_version = '' OR panel_version IS NULL",
+            (LEGACY_PANEL_VERSION,),
+        )
 
     # ── 基础查询 ──
 
@@ -142,7 +214,9 @@ class Ledger:
         ).fetchone()
         return dict(row) if row else None
 
-    def count(self, family: Optional[str] = None, verdict: Optional[str] = None) -> int:
+    def count(self, family: Optional[str] = None, verdict: Optional[str] = None,
+              horizon: Optional[int] = None, panel_version: Optional[str] = None,
+              include_legacy_panel: bool = False) -> int:
         sql = "SELECT COUNT(*) AS c FROM trials WHERE 1=1"
         args: List = []
         if family:
@@ -151,6 +225,16 @@ class Ledger:
         if verdict:
             sql += " AND verdict = ?"
             args.append(verdict)
+        if horizon is not None:
+            sql += " AND horizon = ?"
+            args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                sql += " AND panel_version IN (?, ?, '')"
+                args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                sql += " AND panel_version = ?"
+                args.append(str(panel_version))
         return int(self.conn.execute(sql, args).fetchone()["c"])
 
     def fingerprints(self) -> set:
@@ -177,18 +261,27 @@ class Ledger:
         blob = b""
         if rec.ic_weekly is not None and len(rec.ic_weekly) > 0:
             blob = np.asarray(rec.ic_weekly, dtype=np.float32).tobytes()
+        horizon = rec.horizon
+        if horizon is None and rec.extra.get("horizon") is not None:
+            try:
+                horizon = int(rec.extra["horizon"])
+            except (TypeError, ValueError):
+                horizon = None
         try:
             self.conn.execute(
                 """INSERT INTO trials (
                     fingerprint, expr_qlib, engine, family, seed, gen_params, split,
-                    sample_cfg, coverage, ic_mean, ic_std, icir, icir_nw, win_rate,
+                    sample_cfg, horizon, label_version, panel_version,
+                    coverage, ic_mean, ic_std, icir, icir_nw, win_rate,
                     n_weeks, ic_weekly, max_corr_inlib, max_corr_name, verdict,
                     parent_ids, cost_seconds, gate_json, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec.fingerprint, rec.expr_qlib, rec.engine, rec.family, rec.seed,
-                    rec.gen_params, rec.split, rec.sample_cfg, rec.coverage, rec.ic_mean,
-                    rec.ic_std, rec.icir, rec.icir_nw, rec.win_rate, rec.n_weeks, blob,
+                    rec.gen_params, rec.split, rec.sample_cfg, horizon,
+                    rec.label_version, rec.panel_version,
+                    rec.coverage, rec.ic_mean, rec.ic_std, rec.icir, rec.icir_nw,
+                    rec.win_rate, rec.n_weeks, blob,
                     rec.max_corr_inlib, rec.max_corr_name, rec.verdict, rec.parent_ids,
                     rec.cost_seconds,
                     json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
@@ -223,18 +316,26 @@ class Ledger:
         blob = b""
         if rec.ic_weekly is not None and len(rec.ic_weekly) > 0:
             blob = np.asarray(rec.ic_weekly, dtype=np.float32).tobytes()
+        horizon = rec.horizon
+        if horizon is None and rec.extra.get("horizon") is not None:
+            try:
+                horizon = int(rec.extra["horizon"])
+            except (TypeError, ValueError):
+                horizon = None
         gp = str(rec.gen_params or "")
         if "revived=1" not in gp:
             gp = (gp + ",revived=1").lstrip(",")
         self.conn.execute(
             """UPDATE trials SET expr_qlib = ?, engine = ?, family = ?, seed = ?,
-                   gen_params = ?, split = ?, sample_cfg = ?, coverage = ?, ic_mean = ?,
+                   gen_params = ?, split = ?, sample_cfg = ?, horizon = ?,
+                   label_version = ?, panel_version = ?, coverage = ?, ic_mean = ?,
                    ic_std = ?, icir = ?, icir_nw = ?, win_rate = ?, n_weeks = ?,
                    ic_weekly = ?, max_corr_inlib = ?, max_corr_name = ?, verdict = ?,
                    cost_seconds = ?, gate_json = ?, updated_at = ?
                WHERE fingerprint = ?""",
             (rec.expr_qlib, rec.engine, rec.family, rec.seed, gp, rec.split,
-             rec.sample_cfg, rec.coverage, rec.ic_mean, rec.ic_std, rec.icir, rec.icir_nw,
+             rec.sample_cfg, horizon, rec.label_version, rec.panel_version,
+             rec.coverage, rec.ic_mean, rec.ic_std, rec.icir, rec.icir_nw,
              rec.win_rate, rec.n_weeks, blob, rec.max_corr_inlib, rec.max_corr_name,
              rec.verdict, rec.cost_seconds,
              json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
@@ -266,7 +367,10 @@ class Ledger:
         if commit:
             self.conn.commit()
 
-    def family_pool(self, neut_families: Iterable[str] = ()) -> Dict[str, tuple]:
+    def family_pool(self, neut_families: Iterable[str] = (),
+                    horizon: Optional[int] = None,
+                    panel_version: Optional[str] = None,
+                    include_legacy_panel: bool = True) -> Dict[str, tuple]:
         """各家族历史试次的 (|ic_gate|, |icir|) 分布，供家族内分位做累计参照池。
 
         [为什么需要 P1-2]
@@ -283,13 +387,37 @@ class Ledger:
 
         出参:
             {family: (ic_abs: np.ndarray, icir_abs: np.ndarray)}，仅含至少 20 条历史的家族。
+        过滤:
+            horizon / panel_version 非空时只统计同周期、同面板版本的历史试次。
         """
         neut = set(neut_families or ())
         acc: Dict[str, List[tuple]] = {}
-        rows = self.conn.execute(
+        sql = (
             "SELECT family, ic_mean, icir, gate_json, verdict FROM trials "
             "WHERE verdict NOT IN ('error','invalid','duplicate') AND icir IS NOT NULL"
-        ).fetchall()
+        )
+        args: List = []
+        if horizon is not None:
+            sql += " AND horizon = ?"
+            args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                sql += " AND panel_version IN (?, ?, '')"
+                args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                sql += " AND panel_version = ?"
+                args.append(str(panel_version))
+        rows = self.conn.execute(sql, args).fetchall()
+        if not rows and panel_version and include_legacy_panel:
+            fallback_sql = (
+                "SELECT family, ic_mean, icir, gate_json, verdict FROM trials "
+                "WHERE verdict NOT IN ('error','invalid','duplicate') AND icir IS NOT NULL"
+            )
+            fallback_args: List = []
+            if horizon is not None:
+                fallback_sql += " AND horizon = ?"
+                fallback_args.append(int(horizon))
+            rows = self.conn.execute(fallback_sql, fallback_args).fetchall()
         for r in rows:
             icir = r["icir"]
             if icir is None or not math.isfinite(float(icir)):
@@ -318,12 +446,25 @@ class Ledger:
 
     # ── 多重检验校正 ──
 
-    def _load_ic_matrix(self, family: Optional[str] = None) -> List[np.ndarray]:
+    def _load_ic_matrix(self, family: Optional[str] = None,
+                        horizon: Optional[int] = None,
+                        panel_version: Optional[str] = None,
+                        include_legacy_panel: bool = False) -> List[np.ndarray]:
         sql = "SELECT ic_weekly FROM trials WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0"
         args: List = []
         if family:
             sql += " AND family = ?"
             args.append(family)
+        if horizon is not None:
+            sql += " AND horizon = ?"
+            args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                sql += " AND panel_version IN (?, ?, '')"
+                args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                sql += " AND panel_version = ?"
+                args.append(str(panel_version))
         rows = self.conn.execute(sql, args).fetchall()
         out = []
         for r in rows:
@@ -332,7 +473,10 @@ class Ledger:
                 out.append(arr)
         return out
 
-    def effective_n(self, family: Optional[str] = None) -> float:
+    def effective_n(self, family: Optional[str] = None,
+                    horizon: Optional[int] = None,
+                    panel_version: Optional[str] = None,
+                    include_legacy_panel: bool = True) -> float:
         """有效独立试次数。
 
         口径: N_eff = (Σλ)² / Σλ²，λ 为各试次周频 IC 序列相关矩阵的特征值
@@ -346,8 +490,13 @@ class Ledger:
 
         出参:
             N_eff（≥1.0）；试次不足 2 条时返回实际条数。
+        过滤:
+            horizon / panel_version 非空时只读取同周期、同面板版本的 IC 序列。
         """
-        series = self._load_ic_matrix(family)
+        series = self._load_ic_matrix(
+            family=family, horizon=horizon, panel_version=panel_version,
+            include_legacy_panel=include_legacy_panel,
+        )
         n = len(series)
         if n == 0:
             return 0.0
@@ -369,17 +518,44 @@ class Ledger:
         eig = np.clip(eig, 1e-12, None)
         return float((eig.sum() ** 2) / (eig ** 2).sum())
 
-    def correction_level(self, family: Optional[str] = None, alpha: float = 0.05) -> Dict:
+    def correction_level(self, family: Optional[str] = None, alpha: float = 0.05,
+                         horizon: Optional[int] = None,
+                         panel_version: Optional[str] = None,
+                         include_legacy_panel: bool = True) -> Dict:
         """按 Bonferroni 给出当前应使用的临界 |t|。
 
         出参:
             {n_raw, n_eff, t_crit, alpha}
+        过滤:
+            horizon / panel_version 同时作用于 n_raw 与 effective_n。
         说明:
             t_crit = Φ⁻¹(1 - α/(2·N_eff))。试次越多门槛越高，这是设计使然；
             若 N_eff 已大到让门槛不可达，应换字段/换家族，而不是放宽门槛。
         """
-        n_raw = self.count(family=family)
-        n_eff = max(self.effective_n(family), 1.0)
+        n_raw = self.count(
+            family=family, horizon=horizon, panel_version=panel_version,
+            include_legacy_panel=include_legacy_panel,
+        )
+        panel_scope = "all" if not panel_version else (
+            "current+legacy" if include_legacy_panel else "current"
+        )
+        if n_raw == 0 and panel_version and include_legacy_panel:
+            n_raw = self.count(family=family, horizon=horizon, panel_version=None)
+            panel_scope = "all_history_fallback"
+        n_eff = max(
+            self.effective_n(
+                family=family, horizon=horizon, panel_version=panel_version,
+                include_legacy_panel=include_legacy_panel,
+            ),
+            1.0,
+        )
+        if n_eff <= 1.0 and panel_version and include_legacy_panel:
+            n_eff = max(
+                self.effective_n(family=family, horizon=horizon, panel_version=None),
+                1.0,
+            )
+            if panel_scope == "current+legacy":
+                panel_scope = "all_history_fallback"
         try:
             from scipy.stats import norm
 
@@ -387,7 +563,55 @@ class Ledger:
         except Exception:
             # 无 scipy 时的粗近似（双尾 5% 附近）
             t_crit = 1.96 + math.sqrt(2 * math.log(max(n_eff, 1.0)))
-        return {"n_raw": n_raw, "n_eff": n_eff, "t_crit": t_crit, "alpha": alpha}
+        return {
+            "n_raw": n_raw,
+            "n_eff": n_eff,
+            "t_crit": t_crit,
+            "alpha": alpha,
+            "panel_scope": panel_scope,
+        }
+
+    def icir_history(self, limit: int = 2000, family: Optional[str] = None,
+                     horizon: Optional[int] = None,
+                     panel_version: Optional[str] = None,
+                     include_legacy_panel: bool = True) -> List[float]:
+        """读取带符号的历史 ICIR，用于 DSR 先验离散度估计。
+
+        入参:
+            limit: 最多读取的近期试次数。
+            family/horizon/panel_version: 可选过滤条件。
+            include_legacy_panel: 是否把历史面板版本纳入统计。
+        出参:
+            有限、非零的带符号 ICIR 列表。
+        说明:
+            不取绝对值，避免半正态折叠低估试验间 SR 离散度。
+        """
+        sql = "SELECT icir FROM trials WHERE icir IS NOT NULL AND icir != 0"
+        args: List = []
+        if family:
+            sql += " AND family = ?"
+            args.append(family)
+        if horizon is not None:
+            sql += " AND horizon = ?"
+            args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                sql += " AND panel_version IN (?, ?, '')"
+                args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                sql += " AND panel_version = ?"
+                args.append(str(panel_version))
+        sql += " ORDER BY trial_id DESC LIMIT ?"
+        args.append(max(int(limit), 1))
+        out: List[float] = []
+        for row in self.conn.execute(sql, args).fetchall():
+            try:
+                value = float(row["icir"])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value != 0.0:
+                out.append(value)
+        return out
 
     # ── 清单导出 ──
 

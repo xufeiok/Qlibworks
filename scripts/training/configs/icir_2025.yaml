@@ -22,6 +22,10 @@ factor_files:
   - sentiment_factors
   - other_factors
 factor_cache_names: []
+monitor_filter:
+  enabled: true
+  mode: active_only
+  keep_unmonitored: true
 
 normalize_features: true
 neutralize_features: false

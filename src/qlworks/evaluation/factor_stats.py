@@ -16,10 +16,13 @@ factor_stats.py — 单因子统计核心（机构单一事实源，2026-10-12 �
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -35,13 +38,19 @@ logger = logging.getLogger("factor_stats")
 FACTOR_FAMILIES = ("quality", "value", "momentum_price", "sentiment", "risk")
 
 # 关键词用于把"家族名 / 策略(文件 stem)名 / YAML 中文子类"统一归一化到家族口径
+# [2026-12-15 补全中文子类] 此前只收录部分中文词，导致 420 条已入库因子里 164 条
+# （39%）落到 other——other 在 FAMILY_DEFS 里没有配置，ic_min/icir_min 均为 None，
+# 等于完全免检。遗漏的正是"滚动统计""规模与流动性""龙虎榜/涨停/热搜""筹码/股东"等
+# 高频子类。匹配按此表顺序进行，momentum_price 优先，故新增词不得与前面的族冲突。
 _FAMILY_KEYWORDS = (
-    ("momentum_price", ("momentum", "price", "量价", "动量")),
-    ("sentiment", ("sentiment", "情绪", "资金")),
-    ("quality", ("quality", "质量", "成长", "财务", "基本面")),
+    ("momentum_price", ("momentum", "price", "量价", "动量", "滚动统计", "技术形态")),
+    ("sentiment", ("sentiment", "情绪", "资金", "筹码", "股东", "龙虎榜", "涨停",
+                   "热搜", "换手", "北向", "两融")),
+    ("quality", ("quality", "质量", "成长", "财务", "基本面", "盈利")),
     ("value", ("value", "价值", "估值")),
-    ("risk", ("risk", "风险", "波动")),
+    ("risk", ("risk", "风险", "波动", "规模", "流动性", "杠杆", "风格", "溢价")),
 )
+
 
 
 def normalize_factor_family(category) -> str:
@@ -85,22 +94,142 @@ def build_admission_window(cutoff_date: str, years: int) -> dict:
 # 标签与因子序列加载（warehouse 单文件 data.parquet，instrument 统一小写）
 # ══════════════════════════════════════════════════════════════════════
 
+_LABEL_CACHE_VERSION = "admission_label_cache_v2"
+
+
+def _default_label_cache_dir() -> Path:
+    """返回准入标签持久化缓存目录。"""
+    return Path(__file__).resolve().parents[3] / "factor_data" / "mining" / "cache" / "labels"
+
+
+def _file_digest(path: Path) -> str:
+    """计算小文件内容摘要；文件不存在或不可读时返回空串。"""
+    try:
+        return hashlib.sha1(Path(path).read_bytes()).hexdigest()
+    except Exception:
+        return ""
+
+
+def qlib_source_signature(
+    qlib_data_dir: Path,
+    instruments: str,
+    fields: Sequence[str] = (
+        "close", "open", "high", "low", "volume", "amount", "circ_mv", "sw_l1",
+    ),
+) -> str:
+    """生成标签/暴露缓存的数据源签名。
+
+    覆盖日历、股票池、相关字段 bin 及标签管线源码；任一文件更新都会使旧缓存
+    失效，避免 Qlib 数据重物化后静默复用过期标签或暴露。
+    """
+    qdir = Path(qlib_data_dir)
+    pool_file = qdir / "instruments" / f"{instruments}.txt"
+    cal_file = qdir / "calendars" / "day.txt"
+    try:
+        pool_stat = pool_file.stat()
+        cal_stat = cal_file.stat()
+        pool_key = (pool_stat.st_mtime_ns, pool_stat.st_size)
+        cal_key = (cal_stat.st_mtime_ns, cal_stat.st_size)
+    except OSError:
+        pool_key = cal_key = (0, 0)
+
+    code_dirs: list[str] = []
+    try:
+        with open(pool_file, encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if parts:
+                    code_dirs.append(str(parts[0]).lower())
+    except OSError:
+        pass
+
+    label_pipeline = Path(__file__).with_name("label_pipeline.py")
+    filter_utils = Path(__file__).resolve().parents[1] / "factors" / "filter_utils.py"
+    pipeline_config = Path(__file__).resolve().parents[1] / "pipeline_config.py"
+    source_key = (
+        _file_digest(label_pipeline),
+        _file_digest(filter_utils),
+        _file_digest(pipeline_config),
+        _LABEL_CACHE_VERSION,
+    )
+    # 注意：校验特征 bin 元数据不做进程级缓存，否则同进程内数据重物化后会复用旧签名，
+    # 导致标签/暴露缓存键无法随数据源变化失效。
+    digest = hashlib.sha1()
+    digest.update("|".join(source_key).encode("ascii", errors="ignore"))
+    digest.update(f"|{pool_key}|{cal_key}|".encode("ascii"))
+    features_dir = qdir / "features"
+    for code in code_dirs:
+        code_dir = features_dir / code
+        for field in fields:
+            fpath = code_dir / f"{field}.day.bin"
+            try:
+                st = fpath.stat()
+                digest.update(
+                    f"|{code}/{field}:{st.st_mtime_ns}:{st.st_size}".encode("ascii")
+                )
+            except OSError:
+                continue
+    sig = digest.hexdigest()[:16]
+    return sig
+
+
+def _label_cache_path(
+    cache_dir: Optional[Path],
+    *,
+    label_expr: str,
+    label_name: str,
+    instruments: str,
+    qlib_data_dir: Path,
+    start: str,
+    end: str,
+    horizon: int,
+    source_sig: str,
+) -> Path:
+    """构造准入标签缓存路径；键包含完整口径与数据源版本。"""
+    payload = "|".join([
+        _LABEL_CACHE_VERSION,
+        str(label_expr),
+        str(label_name),
+        str(instruments),
+        str(Path(qlib_data_dir).resolve()),
+        str(start)[:10],
+        str(end)[:10],
+        str(int(horizon)),
+        str(source_sig),
+    ])
+    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+    root = Path(cache_dir) if cache_dir is not None else _default_label_cache_dir()
+    return root / f"label_h{int(horizon)}_{digest}.parquet"
+
+
+def _atomic_write_parquet(df: pd.DataFrame, path: Path) -> None:
+    """原子写入标签缓存，异常时删除临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=path.stem, suffix=".parquet", dir=str(path.parent)
+    )
+    os.close(fd)
+    try:
+        df.to_parquet(tmp, compression="zstd")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def load_label_frame(label_expr: str, label_name: str, instruments: str,
-                     qlib_data_dir: Path, start: str, end: str) -> Optional[pd.Series]:
+                     qlib_data_dir: Path, start: str, end: str,
+                     horizon: int = 5, cache_dir: Optional[Path] = None) -> Optional[pd.Series]:
     """准入窗口标签（DK_L 中性化 + 可交易过滤）。qlib.init 幂等。
 
     口径对齐深评 B 与训练端：标签先做行业+市值截面中性化（纯 alpha 残差），
     供边际贡献、方向一致性等相关性检验使用；暴露数据不足或中性化异常时
-    回退原始收益标签，不阻塞准入链路。
+    返回 None，由准入层按 fail-closed 拒绝，绝不静默退回原始收益标签。
     """
     try:
-        import qlib
-        from qlib.config import REG_CN
-        from qlib.data import D
-        from qlworks.factors.filter_utils import filter_untradeable_labels
-        from .label_pipeline import build_dk_label
-
-        qlib.init(provider_uri=str(qlib_data_dir), region=REG_CN)
         ins_file = qlib_data_dir / "instruments" / f"{instruments}.txt"
         if not ins_file.exists():
             return None
@@ -113,6 +242,53 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         if not insts:
             return None
 
+        source_sig = qlib_source_signature(qlib_data_dir, instruments)
+        cache_path = _label_cache_path(
+            cache_dir,
+            label_expr=label_expr,
+            label_name=label_name,
+            instruments=instruments,
+            qlib_data_dir=qlib_data_dir,
+            start=start,
+            end=end,
+            horizon=horizon,
+            source_sig=source_sig,
+        )
+        if cache_path.exists():
+            try:
+                cached = pd.read_parquet(cache_path)
+                if cached is not None and not cached.empty and cached.shape[1] >= 1:
+                    series = cached.iloc[:, 0]
+                    if series.index.names != ["instrument", "datetime"]:
+                        series = series.swaplevel().sort_index()
+                    series.index = series.index.set_levels(
+                        [
+                            lv.str.lower() if lv.name == "instrument" else lv
+                            for lv in series.index.levels
+                        ]
+                    )
+                    series = series.sort_index().rename(label_name)
+                    logger.debug(f"[factor_stats] 准入标签缓存命中: {cache_path.name}")
+                    return series.astype(float)
+            except Exception as exc:
+                logger.warning(f"[factor_stats] 标签缓存损坏，忽略并重算: {exc}")
+
+        import qlib
+        from qlib.config import REG_CN
+        from qlib.config import C as _QCLIB_CONFIG
+        from qlib.data import D
+        from qlworks.factors.filter_utils import filter_untradeable_labels
+        from qlworks.pipeline_config import filter_df_by_instrument_periods
+        from .label_pipeline import build_dk_label
+
+        qlib.init(
+            provider_uri=str(qlib_data_dir),
+            region=REG_CN,
+            joblib_backend="threading",
+            mute_warning=True,
+        )
+        _QCLIB_CONFIG.dataloader_workers = 1
+
         # 标签列置首：filter_untradeable_labels 仅按 columns[0] 置不可交易样本为 NaN
         raw = D.features(insts, [label_expr, "$sw_l1", "$circ_mv"], start, end)
         if raw is None or raw.empty:
@@ -121,7 +297,12 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             raw.columns = raw.columns.droplevel(1)
         col_names = [label_name, "sw_l1", "circ_mv"][:len(raw.columns)]
         raw.columns = col_names
-        raw = filter_untradeable_labels(raw, insts, start, end)
+        raw = filter_untradeable_labels(raw, insts, start, end, horizon=horizon)
+        if raw is None or raw.empty:
+            return None
+        raw = filter_df_by_instrument_periods(
+            raw, instruments=instruments, start_time=start, end_time=end
+        )
         if raw is None or raw.empty:
             return None
 
@@ -129,38 +310,59 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         flat["instrument"] = flat["instrument"].str.lower()
         flat["datetime"] = pd.to_datetime(flat["datetime"])
 
-        # 标签 DK_L 中性化（行业+市值）；样本不足/异常回退原始收益标签
+        # 标签 DK_L 中性化（行业+市值）；失败按缺失处理，不退回原始标签。
         try:
-            neu = build_dk_label(flat, label_name, "sw_l1", "circ_mv", quantile_norm=False)
-            if neu.notna().sum() >= 30:
-                flat[label_name] = neu
-            else:
-                logger.warning("[factor_stats] 准入标签中性化样本不足，回退原始收益标签")
+            neu = build_dk_label(
+                flat, label_name, "sw_l1", "circ_mv",
+                quantile_norm=False, strict_exposures=True,
+            )
+            if neu.notna().sum() < 30:
+                logger.error("[factor_stats] 准入标签中性化样本不足，返回 None")
+                return None
+            flat[label_name] = neu
         except Exception as e:
-            logger.warning(f"[factor_stats] 准入标签中性化失败({e})，回退原始收益标签")
+            logger.error(f"[factor_stats] 准入标签中性化失败({e})，返回 None")
+            return None
 
-        flat = flat.set_index(["instrument", "datetime"]).sort_index()
-        return flat[label_name]
+        series = flat.set_index(["instrument", "datetime"]).sort_index()[label_name]
+        try:
+            _atomic_write_parquet(series.rename("value").to_frame(), cache_path)
+        except Exception as exc:
+            logger.warning(f"[factor_stats] 准入标签缓存写入失败（不影响本次结果）: {exc}")
+        return series
     except Exception as e:
-        logger.warning(f"[factor_stats] 标签加载失败（{e}），增量检验回退近似路径")
+        logger.error(f"[factor_stats] 标签加载失败（{e}）")
         return None
 
 
-def load_warehouse_series(warehouse_root: Path, name: str, start: str, end: str) -> Optional[pd.Series]:
-    """从 warehouse 读取因子在窗口内序列（单文件 data.parquet，MultiIndex，instrument 小写化）。"""
-    pf = warehouse_root / name / "data.parquet"
-    if not pf.exists():
-        return None
-    try:
-        df = pd.read_parquet(pf)
-    except Exception as e:
-        logger.warning(f"[factor_stats] {name} data.parquet 读取失败: {e}")
-        return None
-    if df.empty:
+def _normalize_factor_series_frame(
+    df: Optional[pd.DataFrame],
+    start: str,
+    end: str,
+) -> Optional[pd.Series]:
+    """把 warehouse/scratch 因子 DataFrame 规范为准入序列。
+
+    入参:
+        df: 索引为 (instrument, datetime)、至少含一个数值列的 DataFrame。
+        start/end: 准入窗口日期。
+    出参:
+        标准化后的 Series；空数据或无效数据返回 None。
+    边界:
+        MultiIndex 会应用项目主板 PIT 过滤，股票代码统一小写。
+    """
+    if df is None or df.empty:
         return None
     if isinstance(df.index, pd.MultiIndex):
+        from qlworks.pipeline_config import filter_df_by_instrument_periods
+        df = filter_df_by_instrument_periods(
+            df, start_time=start, end_time=end
+        )
+        if df.empty:
+            return None
         dts = df.index.get_level_values("datetime")
         df = df.loc[(dts >= start) & (dts <= end)]
+        if df.empty:
+            return None
         series = df.iloc[:, 0]
         if series.index.nlevels == 2:
             series = series.rename_axis(index=["instrument", "datetime"])
@@ -175,9 +377,116 @@ def load_warehouse_series(warehouse_root: Path, name: str, start: str, end: str)
     return series
 
 
+def load_warehouse_series(warehouse_root: Path, name: str, start: str, end: str) -> Optional[pd.Series]:
+    """从 warehouse 读取因子在窗口内序列（单文件 data.parquet，MultiIndex，instrument 小写化）。"""
+    pf = warehouse_root / name / "data.parquet"
+    if not pf.exists():
+        return None
+    try:
+        from .factor_store import read_warehouse_parquet
+
+        df = read_warehouse_parquet(
+            pf, start_date=start, end_date=end, columns=["value"]
+        )
+    except Exception as e:
+        logger.warning(f"[factor_stats] {name} data.parquet 读取失败: {e}")
+        return None
+    return _normalize_factor_series_frame(df, start, end)
+
+
 def slice_period(series: pd.Series, start: str, end: str) -> pd.Series:
     dts = series.index.get_level_values("datetime")
     return series[(dts >= start) & (dts <= end)]
+
+
+def _series_cache_key(path: Path, start: str, end: str) -> tuple:
+    """构造 warehouse 序列缓存键；文件更新后自动失效。"""
+    try:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (0, 0)
+    return (str(path.resolve()), stamp, str(start)[:10], str(end)[:10])
+
+
+def prime_series_cache_from_frame(
+    warehouse_root: Path,
+    name: str,
+    start: str,
+    end: str,
+    frame: Optional[pd.DataFrame],
+    series_cache: Optional[dict] = None,
+) -> Optional[pd.Series]:
+    """把 scratch 深评数据注入准入序列缓存，避免提前写正式 warehouse。
+
+    入参:
+        warehouse_root: 正式 warehouse 根路径。
+        name: 因子名。
+        start/end: 准入窗口起止日期。
+        frame: scratch 读数 DataFrame，口径与 warehouse 单因子文件一致。
+        series_cache: factor_screen 的多因子准入序列缓存。
+    出参:
+        归一化后的因子序列；空数据返回 None。
+    说明:
+        缓存键按正式 warehouse 路径构造，只有缺失正式数据时才应由调用方注入；
+        后续相关矩阵、边际贡献、方向一致性和样本外强度会直接读取该序列。
+    """
+    series = _normalize_factor_series_frame(frame, start, end)
+    if series is None:
+        return None
+    if series_cache is not None:
+        path = Path(warehouse_root) / name / "data.parquet"
+        series_cache[_series_cache_key(path, start, end)] = series
+    return series
+
+
+def _load_series_cached(
+    warehouse_root: Path,
+    name: str,
+    start: str,
+    end: str,
+    series_cache: Optional[dict] = None,
+) -> Optional[pd.Series]:
+    """读取 warehouse 序列；可选的进程内缓存减少同一准入周期的重复读盘。"""
+    if series_cache is None:
+        return load_warehouse_series(warehouse_root, name, start, end)
+    path = warehouse_root / name / "data.parquet"
+    key = _series_cache_key(path, start, end)
+    if key in series_cache:
+        return series_cache[key]
+    series = load_warehouse_series(warehouse_root, name, start, end)
+    series_cache[key] = series
+    return series
+
+
+def _rowwise_corr_arrays(
+    X: np.ndarray,
+    Y: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """逐行成对剔除缺失后的 Pearson 相关及辅助统计量。
+
+    返回 (corr, n, var_x, var_y)；样本不足或任一侧无方差时 corr 为 NaN。
+    """
+    X = np.asarray(X, dtype="float64")
+    Y = np.asarray(Y, dtype="float64")
+    valid = np.isfinite(X) & np.isfinite(Y)
+    n = valid.sum(axis=1).astype("float64")
+    X0 = np.where(valid, X, 0.0)
+    Y0 = np.where(valid, Y, 0.0)
+    sx = X0.sum(axis=1)
+    sy = Y0.sum(axis=1)
+    sxx = (X0 * X0).sum(axis=1)
+    syy = (Y0 * Y0).sum(axis=1)
+    sxy = (X0 * Y0).sum(axis=1)
+    safe_n = np.maximum(n, 1.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cov = sxy - sx * sy / safe_n
+        vx = sxx - sx * sx / safe_n
+        vy = syy - sy * sy / safe_n
+        corr = cov / np.sqrt(vx * vy)
+    bad = (n < 2) | (vx <= 1e-18) | (vy <= 1e-18) | ~np.isfinite(corr)
+    corr[bad] = np.nan
+    return corr, n, vx, vy
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -189,6 +498,35 @@ def daily_ic_series(factor_s: pd.Series, label_s: pd.Series, min_cross: int = 20
     frame = pd.concat({"f": factor_s, "y": label_s}, axis=1).dropna()
     if frame.empty:
         return pd.Series(dtype=float)
+    if (
+        isinstance(frame.index, pd.MultiIndex)
+        and "datetime" in frame.index.names
+        and "instrument" in frame.index.names
+        and not frame.index.duplicated().any()
+    ):
+        try:
+            f_wide = frame["f"].unstack("instrument")
+            y_wide = frame["y"].reindex(index=f_wide.index, columns=f_wide.columns)
+            f_np = f_wide.to_numpy(dtype="float64")
+            y_np = y_wide.to_numpy(dtype="float64")
+            counts = (np.isfinite(f_np) & np.isfinite(y_np)).sum(axis=1)
+            keep = counts >= int(min_cross)
+            if not keep.any():
+                return pd.Series(dtype=float)
+            f_keep = f_wide.iloc[np.flatnonzero(keep)]
+            y_keep = y_wide.iloc[np.flatnonzero(keep)]
+            mask = f_keep.notna() & y_keep.notna()
+            fr = f_keep.where(mask).rank(axis=1).to_numpy(dtype="float64")
+            yr = y_keep.where(mask).rank(axis=1).to_numpy(dtype="float64")
+            corr, n, vx, vy = _rowwise_corr_arrays(fr, yr)
+            vals = np.full(len(corr), np.nan, dtype="float64")
+            flat = (n >= int(min_cross)) & ((vx <= 1e-18) | (vy <= 1e-18))
+            vals[flat] = 0.0
+            vals[np.isfinite(corr)] = corr[np.isfinite(corr)]
+            out = pd.Series(vals, index=f_keep.index, dtype=float)
+            return out[np.isfinite(out.to_numpy())]
+        except Exception:
+            pass
     daily = {}
     for dt, g in frame.groupby(level="datetime"):
         if len(g) < min_cross:
@@ -204,8 +542,9 @@ def daily_ic_series(factor_s: pd.Series, label_s: pd.Series, min_cross: int = 20
     return pd.Series(daily, dtype=float)
 
 
-def nw_icir(ic_series: pd.Series, annual_factor: float = 252.0) -> float:
-    """Newey-West 自相关修正 ICIR（5 日重叠标签 → 原生 mean/std 虚高 √5 量级，必须修正）。"""
+def nw_icir(ic_series: pd.Series, annual_factor: float = 252.0,
+            horizon: int = 1) -> float:
+    """Newey-West 自相关修正 ICIR，按标签持有期设置最小滞后阶数。"""
     ic_clean = ic_series.dropna()
     n = len(ic_clean)
     if n < 10:
@@ -215,7 +554,7 @@ def nw_icir(ic_series: pd.Series, annual_factor: float = 252.0) -> float:
     if std <= 1e-12 or abs(mean) <= 1e-12:
         return 0.0
     from qlworks.evaluation.ic_analysis import calc_newey_west_tstat
-    nw = calc_newey_west_tstat(ic_clean)
+    nw = calc_newey_west_tstat(ic_clean, min_lags=max(0, int(horizon or 1) - 1))
     nw_se = nw.get("nw_std") or 0.0
     n_obs = nw.get("n_obs") or n
     nw_std_series = nw_se * np.sqrt(n_obs) if n_obs > 0 else std
@@ -228,25 +567,24 @@ def nw_icir(ic_series: pd.Series, annual_factor: float = 252.0) -> float:
 # 相关矩阵 / 三关准入（机构：低相关 + 增量贡献 + 方向一致）
 # ══════════════════════════════════════════════════════════════════════
 
-def compute_correlation_matrix(warehouse_root: Path, factor_names: list[str],
-                               start: str, end: str) -> pd.DataFrame:
+def compute_correlation_matrix(
+    warehouse_root: Path,
+    factor_names: list[str],
+    start: str,
+    end: str,
+    series_cache: Optional[dict] = None,
+) -> pd.DataFrame:
     """两两 RankIC 相关矩阵（单文件 data.parquet 结构，按日截面均值）。"""
     factor_data = {}
     missing = []
     for name in factor_names:
-        pf = warehouse_root / name / "data.parquet"
-        if not pf.exists():
+        series = _load_series_cached(
+            warehouse_root, name, start, end, series_cache=series_cache
+        )
+        if series is None:
             missing.append(name)
             continue
-        try:
-            df = pd.read_parquet(pf)
-        except Exception:
-            missing.append(name)
-            continue
-        if isinstance(df.index, pd.MultiIndex):
-            dts = df.index.get_level_values("datetime")
-            df = df.loc[(dts >= start) & (dts <= end)]
-        factor_data[name] = df
+        factor_data[name] = series.rename(name)
 
     if missing:
         logger.warning(f"[factor_stats] warehouse 无 {start[:4]}~{end[:4]} 数据: {missing}")
@@ -256,20 +594,49 @@ def compute_correlation_matrix(warehouse_root: Path, factor_names: list[str],
     merged = pd.concat(factor_data.values(), axis=1, keys=factor_data.keys())
     merged.columns = merged.columns.get_level_values(0)
     merged = merged.replace([np.inf, -np.inf], np.nan)
-
-    daily_corrs = []
-    for _, group in merged.groupby(level="datetime"):
-        valid = group.dropna(how="all")
-        if len(valid) < 50:
-            continue
-        ranked = valid.rank(pct=True)
-        corr = ranked.corr(method="spearman")
-        daily_corrs.append(corr)
-    if not daily_corrs:
+    if merged.empty:
         return pd.DataFrame()
-    corr_sum = sum(c.reindex(merged.columns, axis=0).reindex(merged.columns, axis=1).fillna(0)
-                   for c in daily_corrs)
-    return corr_sum / len(daily_corrs)
+
+    cols = list(merged.columns)
+    n_cols = len(cols)
+    values = merged.to_numpy(dtype="float64")
+    dts = merged.index.get_level_values("datetime")
+    dt_codes, _ = pd.factorize(dts, sort=True)
+    order = np.argsort(dt_codes, kind="stable")
+    sorted_codes = dt_codes[order]
+    if len(sorted_codes) == 0:
+        return pd.DataFrame()
+    boundaries = np.r_[
+        0,
+        np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1,
+        len(sorted_codes),
+    ]
+    corr_sum = np.zeros((n_cols, n_cols), dtype="float64")
+    n_dates = 0
+    for left, right in zip(boundaries[:-1], boundaries[1:]):
+        positions = order[left:right]
+        block = values[positions]
+        valid_rows = ~np.isnan(block).all(axis=1)
+        if int(valid_rows.sum()) < 50:
+            continue
+        raw = pd.DataFrame(block[valid_rows])
+        ranked = raw.rank(axis=0, method="average")
+        if np.isfinite(ranked.to_numpy(dtype="float64")).all():
+            # 完整截面上一秩映射即可，Spearman 与秩的 Pearson 完全等价。
+            values_r = ranked.to_numpy(dtype="float64")
+            centered = values_r - values_r.mean(axis=0, keepdims=True)
+            gram = centered.T @ centered
+            sd = np.sqrt(np.diag(gram))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                corr = gram / np.outer(sd, sd)
+        else:
+            # 缺测时 Pandas 会按两两公共样本重新秩化，保留该口径确保结果一致。
+            corr = ranked.corr(method="spearman").to_numpy(dtype="float64")
+        corr_sum += np.nan_to_num(corr, nan=0.0)
+        n_dates += 1
+    if n_dates == 0:
+        return pd.DataFrame()
+    return pd.DataFrame(corr_sum / n_dates, index=cols, columns=cols)
 
 
 def check_correlation(new_factor: str, existing_factors: list[dict],
@@ -279,15 +646,78 @@ def check_correlation(new_factor: str, existing_factors: list[dict],
     if not existing_factors:
         return True, []
     if corr_matrix is None or corr_matrix.empty or new_factor not in corr_matrix.index:
-        return True, []
+        return False, ["相关矩阵缺失或未包含新因子"]
+    missing_cols = [
+        str(e.get("name")) for e in existing_factors
+        if e.get("name") and e.get("name") not in corr_matrix.columns
+    ]
+    if missing_cols:
+        return False, [f"相关矩阵缺少候选池因子列: {', '.join(missing_cols[:5])}"]
     high_corr = []
+    invalid = []
     for e in existing_factors:
         ename = e.get("name")
         if ename and ename in corr_matrix.columns:
             r = abs(corr_matrix.loc[new_factor, ename])
-            if pd.notna(r) and r > threshold:
+            if pd.isna(r):
+                invalid.append(str(ename))
+            elif r > threshold:
                 high_corr.append(f"{ename}({r:.2f})")
+    if invalid:
+        return False, [f"相关性不可计算: {', '.join(invalid[:5])}"]
     return (len(high_corr) == 0), high_corr
+
+
+def _cross_sectional_residual(
+    new_series: pd.Series,
+    base_rank: pd.DataFrame,
+) -> pd.Series:
+    """将新因子在每个截面相对已有池因子做线性回归，返回残差序列。
+
+    入参:
+        new_series: 新因子序列，MultiIndex(instrument, datetime)。
+        base_rank: 已有池因子的截面排名宽表，列=因子名。
+    出参:
+        与 new_series 同索引的残差序列；截面样本不足的位置为 NaN。
+    说明:
+        仅用于准入报告中的“剥离已有信息后是否仍有 alpha”诊断，
+        不直接改变准入结果。
+    """
+    if base_rank is None or base_rank.empty:
+        return pd.Series(np.nan, index=new_series.index, dtype=float)
+    frame = base_rank.copy()
+    frame["__new_factor__"] = new_series
+    out_vals = np.full(len(frame), np.nan, dtype="float64")
+    if frame.empty:
+        return pd.Series(out_vals, index=frame.index, dtype=float)
+    base_cols = list(base_rank.columns)
+    values = frame[base_cols + ["__new_factor__"]].to_numpy(dtype="float64")
+    if not isinstance(frame.index, pd.MultiIndex) or "datetime" not in frame.index.names:
+        return pd.Series(out_vals, index=frame.index, dtype=float)
+    dts = frame.index.get_level_values("datetime")
+    dt_codes, _ = pd.factorize(dts, sort=True)
+    order = np.argsort(dt_codes, kind="stable")
+    sorted_codes = dt_codes[order]
+    boundaries = np.r_[
+        0,
+        np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1,
+        len(sorted_codes),
+    ]
+    for left, right in zip(boundaries[:-1], boundaries[1:]):
+        positions = order[left:right]
+        block = values[positions]
+        y = block[:, -1]
+        x = block[:, :-1]
+        valid = np.isfinite(y) & np.all(np.isfinite(x), axis=1)
+        if valid.sum() < max(10, len(base_cols) + 2):
+            continue
+        design = np.column_stack([np.ones(valid.sum()), x[valid]])
+        try:
+            beta = np.linalg.lstsq(design, y[valid], rcond=None)[0]
+            out_vals[positions[valid]] = y[valid] - design @ beta
+        except Exception:
+            continue
+    return pd.Series(out_vals, index=frame.index, dtype=float)
 
 
 def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
@@ -296,132 +726,265 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                                 start: str, end: str,
                                 sub_periods: list[tuple[str, str, str]],
                                 improve_min: float = 0.0,
-                                warehouse_root: Optional[Path] = None) -> tuple[bool, str]:
-    """第二关：增量 ICIR 边际贡献（等权组合信号对比，NW 修正，分年度）。"""
+                                warehouse_root: Optional[Path] = None,
+                                horizon: int = 5,
+                                series_cache: Optional[dict] = None) -> tuple[bool, str]:
+    """第二关：同标签周期候选池的增量 ICIR 边际贡献。"""
     if not existing_factors:
         return True, "候选池为空，无需边际检验"
-    existing_names = [f["name"] for f in existing_factors]
-    if label_frame is not None and warehouse_root is not None:
-        factor_frames = {}
-        missing = []
-        for name in existing_names + [new_factor]:
-            series = load_warehouse_series(warehouse_root, name, start, end)
-            if series is None:
-                missing.append(name)
-            else:
-                factor_frames[name] = series
-        have_existing = [n for n in existing_names if n in factor_frames]
-        if new_factor in factor_frames and have_existing:
-            base = pd.DataFrame({n: factor_frames[n] for n in have_existing})
-            base_rank = base.groupby(level="datetime").rank(pct=True)
-            s0 = base_rank.mean(axis=1)
-            joined = pd.concat({"s0": s0, "new": factor_frames[new_factor]}, axis=1)
-            joined_rank = joined.groupby(level="datetime").rank(pct=True)
-            s1 = (joined_rank["s0"] + joined_rank["new"]) / 2
-            details = []
-            deltas = []
-            for label, ys, ye in sub_periods:
-                ic0 = daily_ic_series(slice_period(s0, ys, ye), slice_period(label_frame, ys, ye))
-                ic1 = daily_ic_series(slice_period(s1, ys, ye), slice_period(label_frame, ys, ye))
-                if len(ic0) < 10 or len(ic1) < 10:
-                    continue
-                icir0 = nw_icir(ic0)
-                icir1 = nw_icir(ic1)
-                deltas.append(icir1 - icir0)
-                details.append(f"{label} ICIR_NW {icir0:.3f}→{icir1:.3f} (Δ{icir1 - icir0:+.3f})")
-            if deltas:
-                avg_delta = float(np.mean(deltas))
-                if avg_delta < improve_min:
-                    return False, f"增量 ICIR 边际贡献为负: {avg_delta:+.3f} ({'; '.join(details)})"
-                return True, f"增量 ICIR 边际贡献: {avg_delta:+.3f} ({'; '.join(details)})"
-        logger.warning(f"[factor_stats] {new_factor}: 增量 ICIR 检验数据不足，回退平均相关近似")
-    if corr_matrix is None or new_factor not in corr_matrix.index:
-        return True, "新因子不在相关矩阵中，默认通过"
-    vals = []
-    for ename in existing_names:
-        if ename in corr_matrix.columns:
-            v = abs(corr_matrix.loc[new_factor, ename])
-            vals.append(v)
-    if not vals:
-        return True, "与已有池因子无交集"
-    avg_corr = float(np.mean(vals))
-    if avg_corr > 0.40:
-        return False, f"冗余度偏高: 与已有池平均相关 {avg_corr:.2f} > 0.40（标签缺失近似）"
-    return True, f"通过（与已有池平均相关 {avg_corr:.2f}，标签缺失近似）"
+    new_horizon = int(horizon or 5)
+    same_horizon = [
+        f for f in existing_factors
+        if _resolve_factor_horizon(f, f.get("label_horizon")) == new_horizon
+    ]
+    if not same_horizon:
+        return True, f"同周期（{new_horizon}日）候选池为空，无需边际检验"
+    if label_frame is None:
+        return False, "准入标签缺失，边际贡献无法检验"
+    if warehouse_root is None:
+        return False, "无 warehouse 根路径，边际贡献无法检验"
+    existing_names = [f["name"] for f in same_horizon]
+    factor_frames = {}
+    missing = []
+    for name in existing_names + [new_factor]:
+        series = _load_series_cached(
+            warehouse_root, name, start, end, series_cache=series_cache
+        )
+        if series is None:
+            missing.append(name)
+        else:
+            factor_frames[name] = series
+    have_existing = [n for n in existing_names if n in factor_frames]
+    if new_factor not in factor_frames:
+        return False, f"新因子缺少仓库数据，无法检验（缺 {', '.join(missing[:5])}）"
+    missing_existing = [n for n in existing_names if n not in factor_frames]
+    if missing_existing:
+        return False, (
+            f"候选池因子缺少仓库数据，无法检验增量: "
+            f"{', '.join(missing_existing[:5])}"
+        )
+    base = pd.DataFrame({n: factor_frames[n] for n in have_existing})
+    base_rank = base.groupby(level="datetime").rank(pct=True)
+    s0 = base_rank.mean(axis=1)
+    joined = pd.concat({"s0": s0, "new": factor_frames[new_factor]}, axis=1)
+    joined_rank = joined.groupby(level="datetime").rank(pct=True)
+    s1 = (joined_rank["s0"] + joined_rank["new"]) / 2
+    residual_series = _cross_sectional_residual(
+        factor_frames[new_factor], base_rank
+    )
+    details = []
+    deltas = []
+    residual_icirs = []
+    for label, ys, ye in sub_periods:
+        ic0 = daily_ic_series(slice_period(s0, ys, ye), slice_period(label_frame, ys, ye))
+        ic1 = daily_ic_series(slice_period(s1, ys, ye), slice_period(label_frame, ys, ye))
+        if len(ic0) < 10 or len(ic1) < 10:
+            continue
+        icir0 = nw_icir(ic0, horizon=horizon)
+        icir1 = nw_icir(ic1, horizon=horizon)
+        deltas.append(icir1 - icir0)
+        details.append(f"{label} ICIR_NW {icir0:.3f}→{icir1:.3f} (Δ{icir1 - icir0:+.3f})")
+        try:
+            ric = daily_ic_series(
+                slice_period(residual_series, ys, ye),
+                slice_period(label_frame, ys, ye),
+            )
+            if len(ric) >= 10:
+                residual_icirs.append(nw_icir(ric, horizon=horizon))
+        except Exception:
+            pass
+    if not deltas:
+        return False, "增量 ICIR 检验子时段样本不足"
+    avg_delta = float(np.mean(deltas))
+    residual_note = (
+        f"; 剥离已有时序独立残差 ICIR_NW={float(np.mean(residual_icirs)):+.3f}"
+        if residual_icirs else ""
+    )
+    if avg_delta < improve_min:
+        return False, (
+            f"增量 ICIR 边际贡献为负: {avg_delta:+.3f} "
+            f"({'; '.join(details)}){residual_note}"
+        )
+    return True, (
+        f"增量 ICIR 边际贡献: {avg_delta:+.3f} "
+        f"({'; '.join(details)}){residual_note}"
+    )
 
 
 def check_direction_consistency(new_factor: str, label_frame: Optional[pd.Series],
                                 start: str, end: str,
                                 sub_periods: list[tuple[str, str, str]],
-                                warehouse_root: Optional[Path] = None) -> tuple[bool, str]:
+                                warehouse_root: Optional[Path] = None,
+                                series_cache: Optional[dict] = None) -> tuple[bool, str]:
     """第三关：分年度 IC 方向一致性（子时段 IC 同号）。"""
     if warehouse_root is None:
-        return True, "无 warehouse 根路径，默认通过"
-    series = load_warehouse_series(warehouse_root, new_factor, start, end)
+        return False, "无 warehouse 根路径，方向一致性无法检验"
+    series = _load_series_cached(
+        warehouse_root, new_factor, start, end, series_cache=series_cache
+    )
     if series is None:
-        return True, "因子无 warehouse 数据，默认通过"
+        return False, "因子无 warehouse 数据，方向一致性无法检验"
     if len(series) < 1000:
-        return True, "数据量不足"
-    if label_frame is not None:
-        ic_means = []
-        details = []
-        for label, ys, ye in sub_periods:
-            ic_series = daily_ic_series(slice_period(series, ys, ye), slice_period(label_frame, ys, ye))
-            if ic_series.empty:
-                continue
-            ic_means.append(ic_series.mean())
-            details.append(f"{label} IC={ic_series.mean():.4f}")
-        if len(ic_means) >= 2:
-            if all(v > 0 for v in ic_means) or all(v < 0 for v in ic_means):
-                return True, "IC 方向一致: " + "; ".join(details)
-            return False, "IC 方向不一致: " + "; ".join(details)
-        logger.warning(f"[factor_stats] {new_factor}: 标签子时段不足，回退因子值符号校验")
-    signs = []
+        return False, "数据量不足，方向一致性无法检验"
+    if label_frame is None:
+        return False, "准入标签缺失，方向一致性无法检验"
+    ic_means = []
     details = []
     for label, ys, ye in sub_periods:
-        subset = slice_period(series, ys, ye)
-        if len(subset) < 100:
+        ic_series = daily_ic_series(slice_period(series, ys, ye), slice_period(label_frame, ys, ye))
+        if ic_series.empty:
             continue
-        mean_val = subset.mean()
-        signs.append(mean_val)
-        details.append(f"{label}={mean_val:.4f}")
-    if not signs:
-        return True, "子时段无有效数据"
-    direction = np.sign(signs)
-    if len(set(direction)) > 1:
-        return False, f"方向不一致: {'; '.join(details)}"
-    return True, f"方向一致: {'; '.join(details)}"
+        ic_means.append(ic_series.mean())
+        details.append(f"{label} IC={ic_series.mean():.4f}")
+    if len(ic_means) < 2:
+        return False, "有效子时段不足，方向一致性无法检验"
+    if all(v > 0 for v in ic_means) or all(v < 0 for v in ic_means):
+        return True, "IC 方向一致: " + "; ".join(details)
+    return False, "IC 方向不一致: " + "; ".join(details)
 
 
 def check_oos_strength(new_factor: str, label_frame: Optional[pd.Series],
                        start: str, end: str, min_icir: float,
-                       warehouse_root: Optional[Path] = None) -> tuple[bool, str]:
+                       warehouse_root: Optional[Path] = None,
+                       horizon: int = 5,
+                       series_cache: Optional[dict] = None) -> tuple[bool, str]:
     """准入窗样本外绝对强度：窗口内 |ICIR_NW| ≥ min_icir。
 
     与边际贡献关互补：边际关检验"加入后组合 ICIR 不降"（防冗余），
     本关检验因子自身在样本外窗口的绝对强度（防弱因子入库）。
     负向反转因子按 |ICIR| 判定强度。
 
-    数据不足（无 warehouse / 标签 / 样本过少）时保守放行并标注，不阻塞链路，
-    与现有三关降级风格一致。
+    数据不足时按 fail-closed 返回未通过，避免缺失数据静默放行。
     """
     if warehouse_root is None:
-        return True, "无 warehouse 根路径，强度检验默认通过"
-    series = load_warehouse_series(warehouse_root, new_factor, start, end)
+        return False, "无 warehouse 根路径，强度检验无法执行"
+    series = _load_series_cached(
+        warehouse_root, new_factor, start, end, series_cache=series_cache
+    )
     if series is None:
-        return True, "因子无 warehouse 数据，强度检验默认通过"
+        return False, "因子无 warehouse 数据，强度检验无法执行"
     if len(series) < 1000:
-        return True, "数据量不足，强度检验默认通过"
+        return False, "数据量不足，强度检验无法执行"
     if label_frame is None:
-        return True, "标签缺失，强度检验回退默认通过"
+        return False, "标签缺失，强度检验无法执行"
     ic_series = daily_ic_series(slice_period(series, start, end),
                                slice_period(label_frame, start, end))
     if len(ic_series) < 10:
-        return True, "IC 样本不足，强度检验默认通过"
-    icir = abs(nw_icir(ic_series))
+        return False, "IC 样本不足，强度检验无法执行"
+    icir = abs(nw_icir(ic_series, horizon=horizon))
     if icir < min_icir:
         return False, f"样本外 ICIR_NW={icir:.3f} < {min_icir}"
     return True, f"样本外 ICIR_NW={icir:.3f} ≥ {min_icir}"
+
+
+def build_factor_horizon_profile(
+    warehouse_root: Path,
+    factor_name: str,
+    label_frames: dict[int, Optional[pd.Series]],
+    *,
+    horizons: Sequence[int] = (5, 10, 20, 40, 60),
+    start: str,
+    end: str,
+    direction: Optional[str] = None,
+    min_obs: int = 10,
+    series_cache: Optional[dict] = None,
+) -> dict:
+    """生成因子多周期画像，供说明文件给出调仓周期建议。
+
+    入参:
+        warehouse_root: 因子仓库根目录。
+        factor_name: 因子名。
+        label_frames: {horizon: 已对齐标签序列}，由调用方按统一窗口加载。
+        horizons: 待评估周期列表。
+        start/end: 评估区间。
+        direction: 准入方向 positive/negative；用于优先选同方向周期。
+        min_obs: 单周期最少有效 IC 天数。
+    出参:
+        含 evaluated/best_horizon/suggested_rebalance_days 的诊断字典。
+    说明:
+        多周期画像只作建议，不改变准入使用的 label_horizon，避免用多个
+        周期反复挑最优结果造成选择偏差。
+    """
+    series = _load_series_cached(
+        warehouse_root, factor_name, start, end, series_cache=series_cache
+    )
+    if series is None:
+        return {
+            "status": "error",
+            "error": "factor warehouse series missing",
+            "evaluated": [],
+            "selection_method": "diagnostic_profile",
+        }
+    rows = []
+    for h in sorted({max(int(x or 5), 1) for x in horizons}):
+        label = label_frames.get(h)
+        if label is None:
+            rows.append({"horizon": h, "status": "missing_label"})
+            continue
+        try:
+            ic = daily_ic_series(
+                slice_period(series, start, end),
+                slice_period(label, start, end),
+            )
+        except Exception as exc:
+            rows.append({"horizon": h, "status": "error", "error": str(exc)})
+            continue
+        n_obs = int(len(ic))
+        if n_obs < int(min_obs or 10):
+            rows.append({
+                "horizon": h, "status": "insufficient_data", "n_obs": n_obs,
+            })
+            continue
+        mean = float(ic.mean())
+        icir = float(nw_icir(ic, horizon=h))
+        if not np.isfinite(icir):
+            rows.append({
+                "horizon": h, "status": "non_finite", "n_obs": n_obs,
+                "ic_mean": mean,
+            })
+            continue
+        rows.append({
+            "horizon": h,
+            "status": "ok",
+            "ic_mean": round(mean, 6),
+            "icir_nw": round(icir, 4),
+            "positive_ic_ratio": round(float((ic > 0).mean()), 4),
+            "n_obs": n_obs,
+            "n_independent_periods": round(n_obs / float(h), 1),
+        })
+
+    valid = [r for r in rows if r.get("status") == "ok"]
+    if not valid:
+        return {
+            "status": "insufficient_data",
+            "evaluated": rows,
+            "best_horizon": None,
+            "suggested_rebalance_days": None,
+            "selection_method": "diagnostic_profile",
+        }
+    direction_text = str(direction or "").lower()
+    direction_sign = 1 if direction_text in {"positive", "long", "1", "+1"} else (
+        -1 if direction_text in {"negative", "short", "-1"} else 0
+    )
+    candidates = valid
+    if direction_sign:
+        same_sign = [
+            r for r in valid
+            if (float(r["ic_mean"]) * direction_sign) > 0
+        ]
+        if same_sign:
+            candidates = same_sign
+    best = max(candidates, key=lambda r: (abs(float(r["icir_nw"])), -int(r["horizon"])))
+    best_h = int(best["horizon"])
+    return {
+        "status": "ok",
+        "evaluated": rows,
+        "best_horizon": best_h,
+        "suggested_rebalance_days": best_h,
+        "suggested_holding_days": best_h,
+        "selection_method": "diagnostic_profile",
+        "note": "周期画像仅作建议；准入决策仍以 label_horizon 为准，避免多周期择优偏差",
+    }
 
 
 def admit_factor(new_factor_name: str, new_factor_info: dict,
@@ -430,7 +993,9 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
                  thresholds: dict,
                  sub_periods: list[tuple[str, str, str]],
                  corr_start: str, corr_end: str,
-                 warehouse_root: Optional[Path] = None) -> dict:
+                 warehouse_root: Optional[Path] = None,
+                 horizon: int = 5,
+                 series_cache: Optional[dict] = None) -> dict:
     """四关准入检验（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）。"""
     result = {
         "name": new_factor_name,
@@ -445,6 +1010,7 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
         "marginal_check": {"passed": False, "detail": ""},
         "direction_check": {"passed": False, "detail": ""},
         "strength_check": {"passed": False, "detail": ""},
+        "horizon_profile": new_factor_info.get("horizon_profile") or {},
     }
     corr_passed, high_corr = check_correlation(
         new_factor_name, existing_factors, corr_matrix,
@@ -458,7 +1024,8 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
         new_factor_name, existing_factors, label_frame, corr_matrix,
         start=corr_start, end=corr_end, sub_periods=sub_periods,
         improve_min=thresholds.get("icir_improve_min", 0.0),
-        warehouse_root=warehouse_root)
+        warehouse_root=warehouse_root, horizon=horizon,
+        series_cache=series_cache)
     result["marginal_check"]["passed"] = marginal_passed
     result["marginal_check"]["detail"] = marginal_detail
     if not marginal_passed:
@@ -466,7 +1033,8 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
 
     dir_passed, dir_detail = check_direction_consistency(
         new_factor_name, label_frame, start=corr_start, end=corr_end,
-        sub_periods=sub_periods, warehouse_root=warehouse_root)
+        sub_periods=sub_periods, warehouse_root=warehouse_root,
+        series_cache=series_cache)
     result["direction_check"]["passed"] = dir_passed
     result["direction_check"]["detail"] = dir_detail
     if not dir_passed:
@@ -475,7 +1043,8 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
     strength_passed, strength_detail = check_oos_strength(
         new_factor_name, label_frame, start=corr_start, end=corr_end,
         min_icir=thresholds.get("min_oos_icir", 0.5),
-        warehouse_root=warehouse_root)
+        warehouse_root=warehouse_root, horizon=horizon,
+        series_cache=series_cache)
     result["strength_check"]["passed"] = strength_passed
     result["strength_check"]["detail"] = strength_detail
     if not strength_passed:
@@ -489,8 +1058,24 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
 # 候选池（Alpha Book v2）读写 / 准入编排
 # ══════════════════════════════════════════════════════════════════════
 
+def _catalog_root_for_pool_path(pool_path: Path) -> Optional[Path]:
+    """标准 factor_data/registry/candidate_pool.json 路径启用统一资产目录。"""
+    path = Path(pool_path).resolve()
+    expected = ("factor_data", "registry", "candidate_pool.json")
+    if len(path.parts) >= 3 and tuple(path.parts[-3:]) == expected:
+        return path.parents[2]
+    return None
+
+
 def load_candidate_pool(pool_path: Path, thresholds: dict) -> dict:
-    """读取候选池；v1 旧格式自动迁移为 v2。"""
+    """读取候选池；标准路径从统一资产目录生成，临时路径保留旧文件兼容。"""
+    catalog_root = _catalog_root_for_pool_path(pool_path)
+    if catalog_root is not None:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        with FactorAssetCatalog(root=catalog_root) as catalog:
+            catalog.ensure_bootstrapped(catalog_root)
+            return catalog.export_candidate_pool(thresholds)
     if pool_path.exists():
         with open(pool_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -521,11 +1106,50 @@ def load_candidate_pool(pool_path: Path, thresholds: dict) -> dict:
     }
 
 
-def save_candidate_pool(pool: dict, pool_path: Path):
+def save_candidate_pool(pool: dict, pool_path: Path, run_id: str = ""):
+    """同步统一资产目录并原子写候选池投影，避免状态分叉与截断。"""
+    catalog_root = _catalog_root_for_pool_path(pool_path)
+    catalog = None
+    target_pool = pool
+    if catalog_root is not None:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        catalog = FactorAssetCatalog(root=catalog_root)
+        try:
+            catalog.ensure_bootstrapped(catalog_root)
+            thresholds = (pool.get("_meta") or {}).get("admit_thresholds") or {}
+            catalog.sync_candidate_pool(
+                pool,
+                change_reason="candidate_pool_save",
+                manifest={"data_cutoff": (pool.get("_meta") or {}).get("updated_at")},
+                run_id=run_id,
+            )
+            target_pool = catalog.export_candidate_pool(thresholds)
+        except Exception:
+            catalog.close()
+            raise
     pool_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(pool_path, "w", encoding="utf-8") as f:
-        json.dump(pool, f, ensure_ascii=False, indent=2)
-    logger.info(f"[factor_stats] 候选池已更新: {pool_path}（factors={len(pool['factors'])}, watchlist={len(pool.get('watchlist', []))}, rejected={len(pool['rejected'])}）")
+    fd, tmp = tempfile.mkstemp(
+        prefix=pool_path.name, suffix=".tmp", dir=str(pool_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(target_pool, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, pool_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if catalog is not None:
+            catalog.close()
+        raise
+    if catalog is not None:
+        catalog.record_projection("candidate_pool", pool_path)
+        catalog.close()
+    logger.info(f"[factor_stats] 候选池已更新: {pool_path}（factors={len(target_pool['factors'])}, watchlist={len(target_pool.get('watchlist', []))}, rejected={len(target_pool['rejected'])}）")
 
 
 def bump_set_version(pool: dict) -> str:
@@ -539,8 +1163,29 @@ def bump_set_version(pool: dict) -> str:
     return meta["set_version"]
 
 
+def _resolve_factor_horizon(factor_info: dict, explicit: Optional[int] = None) -> int:
+    """从显式参数或因子元数据解析标签持有期。"""
+    candidates = [
+        explicit,
+        (factor_info or {}).get("label_horizon"),
+        ((factor_info or {}).get("mining_meta") or {}).get("label_horizon"),
+        ((factor_info or {}).get("parameters") or {}).get("label_horizon"),
+    ]
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            h = int(value)
+        except (TypeError, ValueError):
+            continue
+        if h > 0:
+            return h
+    return 5
+
+
 def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
-                ic_mean: float, icir_nw: float, eval_tags: Optional[dict] = None) -> Optional[dict]:
+                ic_mean: float, icir_nw: float, eval_tags: Optional[dict] = None,
+                label_horizon: Optional[int] = None) -> Optional[dict]:
     """构造候选池 Alpha Book 标准条目（direction 由真实 IC 符号推导）。
 
     eval_tags: [2026-11-20] 深评环境标签（普适性/近期有效性/趋势/成本特征），
@@ -550,8 +1195,12 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         print(f"[admit] {factor_name}: 评测无 IC 指标，判 pending_data，不入池")
         return None
     direction = "positive" if float(ic_mean) > 0 else "negative"
+    horizon = _resolve_factor_horizon(factor_info, label_horizon)
+    horizon_profile = factor_info.get("horizon_profile") or {}
     now = datetime.now().isoformat(timespec="seconds")
-    result["latest_icir"] = icir_nw
+    ic_mean_val = float(ic_mean) if ic_mean is not None else None
+    icir_val = float(icir_nw) if icir_nw is not None else None
+    result["latest_icir"] = icir_val
     eval_tags = eval_tags or {}
     return {
         "name": factor_name,
@@ -561,7 +1210,12 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "sub_category": factor_info.get("sub_category", ""),
         "meaning": factor_info.get("meaning", ""),
         "source_file": factor_info.get("_source_file", ""),
-        "latest_icir": float(icir_nw or 0),
+        "latest_icir": float(icir_val or 0),
+        "label_horizon": horizon,
+        "suggested_rebalance_days": (
+            horizon_profile.get("suggested_rebalance_days") or horizon
+        ),
+        "horizon_profile": horizon_profile,
         "admitted_at": now,
         "eval_date": now,
         "rolling_ic": {},
@@ -569,9 +1223,29 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "status": "admitted",
         # [2026-11-20] 环境/时效标签：普适性分段、近期有效性、边际趋势、成本特征
         "eval_tags": eval_tags,
-        "_metrics": {"ic_mean": ic_mean, "icir_nw": icir_nw},
+        "_metrics": {"ic_mean": ic_mean_val, "icir_nw": icir_val},
         "_screening": result,
     }
+
+
+def _remove_from_other_pool_sections(pool: dict, name: str, keep: str) -> None:
+    """确保同一因子只保留在一个候选池状态区段中。
+
+    入参:
+        pool: 候选池字典。
+        name: 因子名。
+        keep: 当前决策应该保留的区段。
+    说明:
+        重新准入此前为 rejected/watchlist 的因子时，旧条目若不先移除，
+        sync_candidate_pool 会按区段顺序再次覆盖新状态。
+    """
+    for section in ("factors", "watchlist", "rejected", "retired"):
+        if section == keep:
+            continue
+        pool[section] = [
+            item for item in (pool.get(section) or [])
+            if not (isinstance(item, dict) and str(item.get("name") or "") == name)
+        ]
 
 
 def run_admit_decision(pool_path: Path, thresholds: dict,
@@ -579,13 +1253,30 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        factor_name: str, factor_info: dict, tier: str,
                        ic_mean: float, icir_nw: float,
                        label_frame: Optional[pd.Series] = None,
-                       eval_tags: Optional[dict] = None) -> bool:
-    """单因子评测完成后立即执行准入决策并写候选池。返回是否 admitted。"""
+                       eval_tags: Optional[dict] = None,
+                       label_horizon: Optional[int] = None,
+                       admission_window: Optional[dict] = None,
+                       series_cache: Optional[dict] = None,
+                       horizon_profile_builder: Optional[Callable[[], dict]] = None,
+                       catalog_run_id: str = "") -> bool:
+    """单因子评测完成后立即执行准入决策并写候选池。
+
+    admission_window 可由调用方按 horizon 传入更长前置窗口；未传时按
+    horizon 的默认窗口年数构造，但始终严格早于 admission_cutoff_date。
+    """
     cutoff = thresholds.get("admission_cutoff_date")
-    years = thresholds.get("admission_window_years", 3)
     if not cutoff:
         raise ValueError("[factor_stats] thresholds 缺少 admission_cutoff_date")
-    win = build_admission_window(cutoff, years)
+    horizon = _resolve_factor_horizon(factor_info, label_horizon)
+    if admission_window is None:
+        from qlworks.pipeline_config import admission_window_years_for_horizon
+
+        years = admission_window_years_for_horizon(
+            horizon, thresholds.get("admission_window_years", 3)
+        )
+        win = build_admission_window(cutoff, years)
+    else:
+        win = dict(admission_window)
     sub_periods = win["sub_periods"]
     corr_start, corr_end = win["corr_start"], win["corr_end"]
 
@@ -597,18 +1288,34 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
     corr_matrix = compute_correlation_matrix(
         warehouse_root,
         [factor_name] + [f["name"] for f in existing],
-        corr_start, corr_end)
+        corr_start, corr_end,
+        series_cache=series_cache)
     result = admit_factor(factor_name, factor_info, existing, corr_matrix,
                           label_frame, thresholds, sub_periods,
-                          corr_start, corr_end, warehouse_root)
+                          corr_start, corr_end, warehouse_root,
+                          horizon=horizon, series_cache=series_cache)
     print(f"   [准入] 相关:{'✓' if result['corr_check']['passed'] else '✗'} "
           f"边际:{'✓' if result['marginal_check']['passed'] else '✗'} "
           f"方向:{'✓' if result['direction_check']['passed'] else '✗'}")
     if result["admitted"]:
+        # 多周期画像只在四关通过后计算，避免为最终被拒因子加载多套标签。
+        if horizon_profile_builder is not None:
+            try:
+                profile = horizon_profile_builder()
+            except Exception as exc:
+                profile = {
+                    "status": "error",
+                    "error": str(exc),
+                    "selection_method": "diagnostic_profile",
+                }
+            if profile:
+                factor_info["horizon_profile"] = profile
+                result["horizon_profile"] = profile
         entry = admit_entry(factor_name, factor_info, result, tier, ic_mean, icir_nw,
-                            eval_tags=eval_tags)
+                            eval_tags=eval_tags, label_horizon=horizon)
         if entry is None:
             return False
+        _remove_from_other_pool_sections(pool, factor_name, "factors")
         pool["factors"].append(entry)
         print(f"   [准入] {factor_name} (tier={tier}, direction={entry['direction']}, icir={entry['latest_icir']:.2f})")
     else:
@@ -621,9 +1328,11 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
         if corr_ok and dir_ok and not marg_ok and signal_ok:
             result["watch_reason"] = "信号有效但与池内共线（边际增量为负），池内同方向因子衰退时可替补"
             result["added_to_watchlist_at"] = pd.Timestamp.now().isoformat()[:19]
+            _remove_from_other_pool_sections(pool, factor_name, "watchlist")
             pool.setdefault("watchlist", []).append(result)
             print(f"   [观察池] {factor_name} (tier={tier}) 信号有效但边际共线 → watchlist 替补池")
         else:
+            _remove_from_other_pool_sections(pool, factor_name, "rejected")
             pool["rejected"].append(result)
             print(f"   [拒绝] {factor_name} 原因: {'; '.join(result['reasons'])}")
     # [类别归组排序] 候选池按类别分组，同类别内按因子有效性 |ICIR_NW| 降序，
@@ -633,13 +1342,18 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        -abs(float(e.get("latest_icir", 0) or 0))))
     pool["_meta"]["updated_at"] = pd.Timestamp.now().isoformat()[:19]
     bump_set_version(pool)
+    # [口径修正] rejected 按确定性主失败原因互斥分区（corr > marginal > direction > other）：
+    # 多关同败只计入首个失败项，skipped/无检查记录归入 other，保证四项之和 == rejected_total。
+    from .candidate_pool import rejected_stats_breakdown
+
     pool["stats"] = {
         "total_candidates": len(pool["factors"]) + len(pool["rejected"]) + len(pool.get("watchlist", [])),
         "admitted": len(pool["factors"]),
-        "rejected_corr": sum(1 for r in pool["rejected"] if not r.get("corr_check", {}).get("passed", False)),
-        "rejected_marginal": sum(1 for r in pool["rejected"] if not r.get("marginal_check", {}).get("passed", False)),
-        "rejected_direction": sum(1 for r in pool["rejected"] if not r.get("direction_check", {}).get("passed", False)),
+        **rejected_stats_breakdown(pool["rejected"]),
         "watchlisted": len(pool.get("watchlist", [])),
     }
-    save_candidate_pool(pool, pool_path)
+    if catalog_run_id:
+        save_candidate_pool(pool, pool_path, run_id=catalog_run_id)
+    else:
+        save_candidate_pool(pool, pool_path)
     return result["admitted"]

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -42,23 +41,26 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def _family_defs() -> dict:
-    """从 factor_screen.py 源码抽 FAMILY_DEFS 的门槛（不 import，避免重依赖）。"""
-    src = (ROOT / "scripts" / "training" / "factor_screen.py").read_text(encoding="utf-8")
-    i = src.index("FAMILY_DEFS = {")
-    out = {}
-    for m in re.finditer(r'\n    "(\w+)": \{\n(.*?)\n    \},', src[i:i + 9000], re.S):
-        fam, body = m.group(1), m.group(2)
-        ic = re.search(r'"ic_min":\s*([\d.]+|None)', body)
-        ir = re.search(r'"icir_min":\s*([\d.]+|None)', body)
-        out[fam] = (ic.group(1) if ic else None, ir.group(1) if ir else None)
-    return out
+    """读取共享家族门槛配置（深评与快筛共同引用同一事实源）。"""
+    from qlworks.pipeline_config import FAMILY_CORE_THRESHOLDS
+
+    return {
+        fam: (
+            None if v.get("ic_min") is None else str(v["ic_min"]),
+            None if v.get("icir_min") is None else str(v["icir_min"]),
+        )
+        for fam, v in FAMILY_CORE_THRESHOLDS.items()
+    }
 
 
 def _mine_floor() -> dict:
-    src = (ROOT / "scripts" / "mining" / "mine_factors.py").read_text(encoding="utf-8")
-    j = src.index("_FAMILY_FLOOR = {")
-    return {m.group(1): (float(m.group(2)), float(m.group(3)))
-            for m in re.finditer(r'"(\w+)":\s*\(([\d.]+),\s*([\d.]+)\)', src[j:j + 600])}
+    from qlworks.pipeline_config import FAMILY_CORE_THRESHOLDS
+
+    return {
+        fam: (float(v["ic_min"]), float(v["icir_min"]))
+        for fam, v in FAMILY_CORE_THRESHOLDS.items()
+        if v.get("ic_min") is not None and v.get("icir_min") is not None
+    }
 
 
 def main() -> int:

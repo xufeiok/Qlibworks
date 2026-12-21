@@ -2,6 +2,8 @@
 dataset 模块测试
 """
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 import pandas as pd
 
@@ -16,6 +18,121 @@ from qlworks.features.dataset import (
 
 
 class TestDataset(unittest.TestCase):
+    def test_custom_feature_cache_writes_and_reuses_training_scratch(self):
+        """缺失 warehouse 的因子首次回退计算后落 scratch，同进程后续直接读缓存。"""
+        index = pd.MultiIndex.from_tuples(
+            [
+                ("000001.sz", pd.Timestamp("2020-01-02")),
+                ("000001.sz", pd.Timestamp("2020-01-03")),
+                ("000001.sz", pd.Timestamp("2020-01-06")),
+            ],
+            names=["instrument", "datetime"],
+        )
+        series = pd.Series([1.0, 2.0, 3.0], index=index, name="f3")
+
+        class FakeScratchStore:
+            def __init__(self, path):
+                self.path = Path(path)
+                self.save_calls = []
+                self.load_calls = []
+
+            def load_training_cache(self, *args, **kwargs):
+                self.load_calls.append((args, kwargs))
+                return None
+
+            def save_training_cache_frame(self, name, df, expr, start, end, **kwargs):
+                self.save_calls.append((name, expr, start, end, kwargs))
+                df.to_parquet(self.path)
+                return {2020: len(df)}
+
+            def get_scratch_data_path(self, name):
+                return self.path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = FakeScratchStore(Path(tmpdir) / "cache.parquet")
+            cache = CustomFeatureCache(
+                warehouse_df=pd.DataFrame(),
+                qlib_feature_expr_map={"f3": "Mean($close, 5)"},
+                label_exprs=["LABEL_EXPR"],
+                label_names=["LABEL0"],
+                freq="day",
+                feature_order=["f3"],
+                resolved_instruments=["000001.SZ"],
+                factor_parquet_meta=None,
+                scratch_store=store,
+                cache_start_time="2020-01-02",
+                cache_end_time="2020-01-06",
+            )
+
+            with patch(
+                "qlworks.features.dataset._compute_qlib_feature_series",
+                return_value={"f3": series},
+            ) as compute:
+                first = cache.get_warehouse_df(
+                    ["f3"], start_time="2020-01-02", end_time="2020-01-03"
+                )
+                self.assertFalse(first.empty)
+                self.assertEqual(first.columns.tolist(), [("feature", "f3")])
+                self.assertEqual(compute.call_count, 1)
+                self.assertEqual(len(store.save_calls), 1)
+                self.assertIn("f3", cache.factor_parquet_meta)
+                self.assertNotIn("f3", cache.qlib_feature_expr_map)
+
+                second = cache.get_warehouse_df(
+                    ["f3"], start_time="2020-01-02", end_time="2020-01-03"
+                )
+                self.assertFalse(second.empty)
+                self.assertEqual(compute.call_count, 1)
+                self.assertEqual(cache.factor_names, ["f3"])
+
+    def test_custom_feature_cache_prefers_existing_scratch_hit(self):
+        """已有 scratch 命中时不应再次调用 Qlib 计算。"""
+        index = pd.MultiIndex.from_tuples(
+            [("000001.sz", pd.Timestamp("2020-01-02"))],
+            names=["instrument", "datetime"],
+        )
+        cached = pd.DataFrame({"value": [2.5]}, index=index)
+
+        class FakeScratchStore:
+            def __init__(self, path):
+                self.path = Path(path)
+
+            def load_training_cache(self, *args, **kwargs):
+                return cached.copy()
+
+            def save_training_cache_frame(self, *args, **kwargs):
+                raise AssertionError("命中 scratch 时不应重写缓存")
+
+            def get_scratch_data_path(self, name):
+                return self.path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = CustomFeatureCache(
+                warehouse_df=pd.DataFrame(),
+                qlib_feature_expr_map={"f3": "Mean($close, 5)"},
+                label_exprs=["LABEL_EXPR"],
+                label_names=["LABEL0"],
+                freq="day",
+                feature_order=["f3"],
+                resolved_instruments=["000001.SZ"],
+                factor_parquet_meta=None,
+                scratch_store=FakeScratchStore(Path(tmpdir) / "cache.parquet"),
+                cache_start_time="2020-01-02",
+                cache_end_time="2020-01-02",
+            )
+
+            with patch(
+                "qlworks.features.dataset._compute_qlib_feature_series",
+                side_effect=AssertionError("命中 scratch 时不应触发 Qlib 计算"),
+            ):
+                result = cache.get_warehouse_df(
+                    ["f3"], start_time="2020-01-02", end_time="2020-01-02"
+                )
+
+        self.assertFalse(result.empty)
+        self.assertEqual(result.iloc[0][("feature", "f3")], 2.5)
+        self.assertNotIn("f3", cache.qlib_feature_expr_map)
+
     def test_build_static_warehouse_frame_avoids_full_dataframe_sort(self):
         idx = pd.MultiIndex.from_tuples(
             [

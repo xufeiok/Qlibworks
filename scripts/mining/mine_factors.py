@@ -1,7 +1,7 @@
 """mine_factors.py — 因子自动挖掘主脚本。
 
 [链路]
-    生成（模板/随机） → 指纹去重 → 抽样快筛（周频 IC） → 配额截断
+    生成（模板/随机） → 账本+warehouse 指纹去重 → 抽样快筛（周频 IC） → 配额截断
     → 写 mining_pending.yaml + factor-list.json → 交回既有 A/B/C 管线
 
 [纪律]
@@ -14,8 +14,8 @@
     # 冒烟（300 条，约 2 分钟）
     python scripts/mining/mine_factors.py --budget 300 --n-instruments 120
 
-    # 正式一批（5000 条）
-    python scripts/mining/mine_factors.py --budget 5000 --n-instruments 500 --quota 50
+    # 正式一批（5000 条，默认最低配置放行 alpha 10 + risk 2）
+    python scripts/mining/mine_factors.py --budget 5000 --n-instruments 500
 
 [产出]
     factor_data/mining/trials.db                          试次账本
@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -42,8 +43,19 @@ sys.path.insert(0, str(ROOT / "src"))
 from qlworks.mining import grammar as G            # noqa: E402
 from qlworks.mining import bridge                   # noqa: E402
 from qlworks.mining.generator import Generator      # noqa: E402
-from qlworks.mining.ledger import Ledger, TrialRecord  # noqa: E402
+from qlworks.mining.ledger import (  # noqa: E402
+    LEGACY_PANEL_VERSION,
+    Ledger,
+    TrialRecord,
+)
 from qlworks.mining.lite_eval import LiteEval       # noqa: E402
+from qlworks.runtime_manifest import collect_runtime_manifest  # noqa: E402
+from qlworks.pipeline_config import (  # noqa: E402
+    FAMILY_CORE_THRESHOLDS,
+    FAMILY_DEFAULT_HORIZON,
+    MINING_END_DATE,
+    MINING_START_DATE,
+)
 
 import numpy as np                                  # noqa: E402
 import pandas as pd                                 # noqa: E402
@@ -52,11 +64,12 @@ import pandas as pd                                 # noqa: E402
 # 子进程内复用的评测器（Windows spawn 下每个进程各建一份，面板走 parquet 缓存）
 _WORKER: Optional[LiteEval] = None
 
-# 慢变量家族用 20 日标签：财报类特征的传导周期不是 5 天，
-# 5 日窗口里 IC 被噪声稀释，跨家族混排时会被量价家族整体压制。
-SLOW_LABEL_FAMILIES = ("quality", "value")
 SLOW_LABEL_HORIZON = 20
 FAST_LABEL_HORIZON = 5
+# 兼容既有统计/Selftest：慢周期家族由单一配置源派生。
+SLOW_LABEL_FAMILIES = tuple(
+    fam for fam, h in FAMILY_DEFAULT_HORIZON.items() if int(h) == SLOW_LABEL_HORIZON
+)
 # 家族内做排序的最低样本数：低于此数走"家族绝对门逐条判"（见 _FAMILY_FLOOR）。
 # 注意: 绝对门不是免检——家族门槛本身就比全局地板高一档（quality 0.015/0.30 对 0.005/0.14）。
 # [2026-12-16 3→20] 原值 3 的实测后果：sentiment 批 12 条候选只放 1 条，其中
@@ -73,16 +86,218 @@ _MIN_FAMILY_QUANTILE_N = 20
 # 漂移提醒：改 FAMILY_DEFS 的 ic_min/icir_min 必须同步此表，
 #          selftest 会断言两者一致（见 selftest_p0.py::check_family_floor_sync）。
 _FAMILY_FLOOR = {
-    "quality": (0.015, 0.30),
-    "value": (0.025, 0.50),
-    "momentum_price": (0.020, 0.40),
-    "sentiment": (0.012, 0.40),
+    fam: (float(v["ic_min"]), float(v["icir_min"]))
+    for fam, v in FAMILY_CORE_THRESHOLDS.items()
+    if v.get("ic_min") is not None and v.get("icir_min") is not None
 }
 
 
 def _horizon_for_family(family: str) -> int:
     """家族 → 评估标签周期。"""
-    return SLOW_LABEL_HORIZON if family in SLOW_LABEL_FAMILIES else FAST_LABEL_HORIZON
+    return int(FAMILY_DEFAULT_HORIZON.get(family, FAST_LABEL_HORIZON))
+
+
+def _risk_fast_gate(row: dict, min_coverage: float) -> bool:
+    """risk 家族快筛门。
+
+    入参:
+        row: 单条快筛指标，至少包含 coverage、nunique。
+        min_coverage: 最低覆盖率。
+    出参:
+        数据可用时为 True；risk 不要求 IC/ICIR。
+    说明:
+        risk 因子用于风控备选池，不是收益预测因子，不能套用 alpha 门槛。
+    """
+    return (
+        not row.get("error")
+        and float(row.get("coverage") or 0.0) >= float(min_coverage)
+        and int(row.get("nunique") or 0) >= 50
+    )
+
+
+def _dsr_from_weekly_icir(icir: float, n_eff: float, sr_std: float, n_obs: int) -> float:
+    """用周频未年化 ICIR 计算 Deflated Sharpe Ratio。
+
+    入参:
+        icir: 周频 IC 均值 / 周频 NW 标准差，不再除以 sqrt(52)。
+        n_eff: 有效独立试次数。
+        sr_std: 周频 ICIR 的经验标准差。
+        n_obs: 周频观测数。
+    出参:
+        DSR 概率。
+    """
+    from qlworks.mining.overfit import deflated_sharpe
+
+    return deflated_sharpe(
+        abs(float(icir)),
+        n_trials=max(int(round(float(n_eff))), 1),
+        sr_std=float(sr_std),
+        n_obs=max(int(n_obs), 2),
+    )
+
+
+def _sr_std_from_signed_history(values: Sequence[float], n_obs: int) -> float:
+    """由带符号周频 ICIR 样本估计 DSR 的先验离散度。
+
+    入参:
+        values: 历史试次的带符号周频 ICIR 序列。
+        n_obs: 当前周频观测数。
+    出参:
+        1%/99% 截尾后的样本标准差，并以纯噪声下界 1/sqrt(n_obs) 兜底。
+    说明:
+        不能对 ICIR 先取绝对值再求标准差，否则半正态折叠会把标准差低估约 40%。
+    """
+    arr = np.asarray(
+        [float(v) for v in values if v is not None and np.isfinite(float(v))],
+        dtype=float,
+    )
+    if arr.size >= 100:
+        lo, hi = np.percentile(arr, [1, 99])
+        arr = np.clip(arr, lo, hi)
+    empirical = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    noise_floor = 1.0 / np.sqrt(max(int(n_obs or 0), 2))
+    return max(empirical, noise_floor)
+
+
+def _dedup_passing(
+    passing: List[Tuple[str, float, float]],
+    wk_of: Dict[str, Optional[pd.Series]],
+    h_of_fp: Dict[str, int],
+    fam_of_fp: Dict[str, str],
+    threshold: float,
+) -> Tuple[List[Tuple[str, float, float]], List[Tuple[str, str]]]:
+    """按同标签周期做批内相关性去重。
+
+    入参:
+        passing: 待放行 [(fp, ic, icir), ...]。
+        wk_of: 指纹到周频 IC 序列的映射。
+        h_of_fp: 指纹到标签周期的映射。
+        fam_of_fp: 指纹到家族的映射。
+        threshold: 批内冗余阈值。
+    出参:
+        (保留列表, 剔除列表)；剔除项为 (fp, 命中描述)。
+    说明:
+        risk 不参与 alpha 去重；5 日与 20 日因子不得互相比较。
+    """
+    ordered = sorted(passing, key=lambda x: abs(x[2]), reverse=True)
+    if threshold <= 0:
+        return ordered, []
+    kept: List[Tuple[str, float, float]] = []
+    dups: List[Tuple[str, str]] = []
+    for item in ordered:
+        fp = item[0]
+        if fam_of_fp.get(fp) == "risk":
+            kept.append(item)
+            continue
+        hit = ""
+        for prev in kept:
+            prev_fp = prev[0]
+            if h_of_fp.get(fp) != h_of_fp.get(prev_fp):
+                continue
+            corr = _weekly_corr(wk_of.get(fp), wk_of.get(prev_fp))
+            if np.isfinite(corr) and abs(corr) >= threshold:
+                hit = f"{prev_fp}({corr:+.3f})"
+                break
+        if hit:
+            dups.append((fp, hit))
+        else:
+            kept.append(item)
+    return kept, dups
+
+
+def _load_pbo_series(led, family: str, horizon: int, panel_version: str,
+                     limit: int = 60) -> List[np.ndarray]:
+    """按家族、标签周期与面板版本读取 PBO 所需的 IC 序列。
+
+    入参:
+        led: Ledger 实例。
+        family: 家族名。
+        horizon: 标签周期。
+        panel_version: 快筛面板版本。
+        limit: 最多读取条数。
+    出参:
+        每条至少 52 周的 IC 数组列表。
+    """
+    sql = (
+        "SELECT ic_weekly FROM trials WHERE family = ? AND horizon = ? "
+    )
+    args: List = [family, int(horizon)]
+    if panel_version:
+        sql += " AND panel_version IN (?, ?, '')"
+        args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+    sql += (
+        " AND ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
+        "ORDER BY rowid DESC LIMIT ?"
+    )
+    args.append(int(limit))
+    rows = led.conn.execute(sql, args).fetchall()
+    out: List[np.ndarray] = []
+    for row in rows:
+        raw = row["ic_weekly"]
+        try:
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                arr = np.frombuffer(bytes(raw), dtype=np.float32).astype(float)
+            elif isinstance(raw, str):
+                arr = np.asarray(json.loads(raw), dtype=float)
+            else:
+                continue
+        except Exception:
+            continue
+        if arr.size >= 52:
+            out.append(arr)
+    return out
+
+
+def _overlap_resample_step(horizon: int) -> int:
+    """按标签持有期计算 PBO 周频序列的非重叠降采样步长。"""
+    return max(int(np.ceil(max(int(horizon or 5), 1) / 5.0)), 1)
+
+
+def _available_memory_mb() -> Optional[float]:
+    """返回当前可用物理内存（MB）；无法获取时返回 None。"""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return float(status.ullAvailPhys) / 1024.0 / 1024.0
+            return None
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return float(line.split()[1]) / 1024.0
+    except Exception:
+        return None
+    return None
+
+
+def _memory_worker_cap(lite: LiteEval) -> int:
+    """基于可用内存估计自动 worker 上限，避免 spawn 并发把内存打满。"""
+    avail_mb = _available_memory_mb()
+    if not avail_mb or avail_mb <= 0:
+        return 8
+    panel_mb = 0.0
+    for p in (lite._panel_mmap_path(), lite._panel_fast_path()):
+        if p.exists():
+            panel_mb = p.stat().st_size / 1024.0 / 1024.0
+            break
+    per_worker_mb = max(256.0, panel_mb * 0.5 + 128.0)
+    budget_mb = max(avail_mb * 0.65, 512.0)
+    return max(1, int(budget_mb // per_worker_mb))
 
 
 _OP_RE = re.compile(r"([A-Za-z]+)\(")
@@ -205,11 +420,18 @@ def _eval_payload(payload):
                 v = m[key]
                 return float(v) if v == v else None
 
+            def _b(key: str):
+                """读取布尔门状态；缺列或缺失值返回 None。"""
+                if key not in m.index:
+                    return None
+                v = m[key]
+                return None if pd.isna(v) else bool(v)
+
             records.append({
                 "fp": fp, "error": False,
                 "ic": _f("ic"), "icir": _f("icir"),
                 "ic_std": _f("ic_std"), "win_rate": _f("win_rate"),
-                "n_weeks": int(m["n_weeks"]),
+                "n_weeks": int(m["n_weeks"]) if "n_weeks" in m.index and pd.notna(m["n_weeks"]) else 0,
                 "coverage": float(m["coverage"]),
                 "nunique": int(m["nunique"]),
                 # L0/L2 代理指标：市值解释力 + 多空净收益 + 换手（仅记录与结构性淘汰，
@@ -228,6 +450,8 @@ def _eval_payload(payload):
                 "resid_icir": _f("resid_icir"),
                 "indmv_ic": _f("indmv_ic"),
                 "indmv_icir": _f("indmv_icir"),
+                "trade_ok": _b("trade_ok"),
+                "exposure_ok": _b("exposure_ok"),
                 "weekly": weekly[fp].to_numpy() if fp in weekly.columns else None,
                 "seconds": dt / max(len(nodes), 1),
             })
@@ -373,6 +597,64 @@ def load_ref_names() -> List[str]:
     return out
 
 
+def _load_warehouse_expression_fps(
+    warehouse_dir: Optional[Path] = None,
+) -> Tuple[set[str], Dict[str, int]]:
+    """扫描 warehouse 的 expression.qlib 并生成 grammar 规范指纹。
+
+    入参:
+        warehouse_dir: warehouse 根目录；None 时使用 factor_data/warehouse。
+    出参:
+        (规范指纹集合, 扫描统计)。仅纳入能解析且通过现行 grammar 校验的表达式；
+        统计字段用于批次摘要和排查。
+    边界:
+        目录不存在时返回空集合；单个 meta.json 损坏、缺少 expression.qlib
+        或表达式不合规时跳过，不阻断本批挖掘。
+    异常:
+        文件级异常在函数内消化，避免一条坏元数据拖垮整批生成。
+    注意:
+        grammar 指纹会规范化交换律顺序，因此等价写法可以命中同一指纹。
+    """
+    wh = Path(warehouse_dir) if warehouse_dir is not None else (
+        ROOT / "factor_data" / "warehouse"
+    )
+    stats = {
+        "meta_files": 0,
+        "with_qlib": 0,
+        "parsed": 0,
+        "valid_expressions": 0,
+        "unusable": 0,
+    }
+    fps: set[str] = set()
+    if not wh.exists():
+        return fps, stats
+
+    for meta_path in sorted(wh.glob("*/meta.json")):
+        stats["meta_files"] += 1
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            stats["unusable"] += 1
+            continue
+        expression = meta.get("expression") if isinstance(meta, dict) else None
+        expr = expression.get("qlib") if isinstance(expression, dict) else None
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        stats["with_qlib"] += 1
+        try:
+            node = G.parse(expr.strip())
+            stats["parsed"] += 1
+        except Exception:
+            stats["unusable"] += 1
+            continue
+        if G.validate(node):
+            stats["unusable"] += 1
+            continue
+        fps.add(G.fingerprint(node))
+        stats["valid_expressions"] += 1
+    return fps, stats
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="因子自动挖掘（生成 + 快筛 + 落地）")
     ap.add_argument("--budget", type=int, default=300, help="本批试次预算")
@@ -385,15 +667,16 @@ def main() -> None:
                     help="批内去重阈值：与已保留者周频 IC 相关超过此值视为同一信号（0 关闭）")
     ap.add_argument("--engine", default="random", choices=["template", "random"],
                     help="template=按深度枚举（有家族配额，覆盖偏前段）；random=随机语法树采样（分布更均匀）")
-    ap.add_argument("--quota", type=int, default=50, help="放行至全量计算的条数上限（alpha 家族）")
-    ap.add_argument("--risk-quota", type=int, default=3,
+    ap.add_argument("--quota", type=int, default=10,
+                    help="放行至全量计算的条数上限（alpha 家族）；默认与日批深评吞吐匹配")
+    ap.add_argument("--risk-quota", type=int, default=2,
                     help="risk 家族单独的放行名额，不占用 --quota。"
                          "risk 在准入阶段转投风控备选池，与 alpha 名额无关；0 表示不放行 risk")
     ap.add_argument("--n-instruments", type=int, default=800,
                     help="快筛抽样股票数：实测与深评档位的秩相关随样本量单调上升"
                          "（120→0.45 / 400→0.56 / 800→0.67），故默认取 800")
-    ap.add_argument("--start", default="2010-01-01")
-    ap.add_argument("--end", default="2022-12-31")
+    ap.add_argument("--start", default=MINING_START_DATE)
+    ap.add_argument("--end", default=MINING_END_DATE)
     ap.add_argument("--batch-size", type=int, default=10)
     ap.add_argument("--min-ic", type=float, default=0.005,
                     help="快筛 |IC| 硬地板（绝对下限，低于此值必淘汰）")
@@ -418,7 +701,7 @@ def main() -> None:
                          "标定（149 条真值实测）：price_r2 呈强双峰——p50=0.006、p75=0.023、"
                          "p90=0.341、p95=0.515，中间 0.10~0.30 区间几乎为空。"
                          "即因子要么与价格完全无关、要么就是价格换皮。"
-                         "把阈值放在 0.20/0.30/0.40 拦截率都是 10.7%/10.7%/10.1%（几乎等价），"
+                         "把阈值放在 0.20/0.30/0.40 拦截率都是 10.7%%/10.7%%/10.1%%（几乎等价），"
                          "0.30 位于空隙中段，故维持不动（勿再'优化'此值）")
     ap.add_argument("--min-resid-keep", type=float, default=0.5,
                     help="剔除价格后 Pearson IC 的最低保留比例，0 关闭。低于该值说明信号"
@@ -490,19 +773,21 @@ def main() -> None:
     lite = LiteEval(n_instruments=args.n_instruments, start=args.start, end=args.end,
                     seed=args.panel_seed)
     sample_cfg = (f"n={args.n_instruments},start={args.start},end={args.end},"
-                  f"panel_seed={args.panel_seed}")
+                  f"panel_seed={args.panel_seed},sample_version={lite._sample_sig()}")
+    panel_version = hashlib.sha1(sample_cfg.encode("utf-8")).hexdigest()[:12]
 
     print("=" * 70)
     print(f"因子自动挖掘   预算={args.budget}  引擎={args.engine}  家族={args.family}")
     print("=" * 70)
 
-    lite.prepare(force=args.force_rebuild)
-    print(f"  面板: {len(lite.instruments)} 只 × {len(lite._dates)} 日 × {len(lite.panel)} 字段"
-          f"（准备 {time.time() - t_start:.1f}s）")
-
-    # ── 1. 生成候选（跳过账本已有的指纹）──
-    existing = ledger.fingerprints()
-    print(f"  账本已有试次: {len(existing):,}")
+    # ── 1. 生成候选（账本与 warehouse 已有表达式均在求值前跳过）──
+    ledger_fps = ledger.fingerprints()
+    warehouse_fps, warehouse_stats = _load_warehouse_expression_fps()
+    existing = ledger_fps | warehouse_fps
+    print(f"  账本已有试次: {len(ledger_fps):,}")
+    print(f"  warehouse 表达式指纹: {len(warehouse_fps):,}"
+          f"（有效表达式 {warehouse_stats['valid_expressions']}，"
+          f"不合规/损坏跳过 {warehouse_stats['unusable']}）")
     if args.engine == "template":
         universe = gen.enumerate_universe(max_exprs=args.budget + len(existing))
         nodes = [n for n in universe if G.fingerprint(n) not in existing][:args.budget]
@@ -556,7 +841,7 @@ def main() -> None:
                 _rev_bad += 1
                 continue
             _fp = G.fingerprint(_n)
-            if _fp in _cur_fps or _fp in revive_fps:
+            if _fp in _cur_fps or _fp in revive_fps or _fp in warehouse_fps:
                 continue
             revive_fps.add(_fp)
             _rev_nodes.append(_n)
@@ -585,7 +870,13 @@ def main() -> None:
                                             for k, v in sorted(node_cnt.items())))
     if not nodes:
         print("  [结束] 没有新候选，语法空间可能已见底，建议扩字段")
+        ledger.close()
         return
+
+    t_prep = time.time()
+    lite.prepare(force=args.force_rebuild)
+    print(f"  面板: {len(lite.instruments)} 只 × {len(lite._dates)} 日 × {len(lite.panel)} 字段"
+          f"（准备 {time.time() - t_prep:.1f}s）")
 
     # ── 2. 快筛求值（多进程并行；指标走 lite_eval 的向量化逐日 IC）──
     fps = list(node_map.keys())
@@ -605,8 +896,17 @@ def main() -> None:
         by_h.setdefault(h_of_fp[fp], []).append((fp, G.to_qlib(node_map[fp])))
     h_stat = {h: len(v) for h, v in by_h.items()}
     print(f"  标签周期分组: " + " / ".join(f"{h}日 {n} 条" for h, n in sorted(h_stat.items())))
+    # 主进程先展开并落盘标签 memmap，worker 以只读内存映射共享，避免各自重复
+    # unstack（甚至并发构建缺失的多周期标签）造成内存峰值与算力浪费。
+    for _h in sorted({5, *by_h.keys()}):
+        lite.use_horizon(_h)
 
     n_workers = args.workers if args.workers > 0 else min(8, max(1, (os.cpu_count() or 4) // 2))
+    if args.workers <= 0:
+        mem_cap = _memory_worker_cap(lite)
+        if n_workers > mem_cap:
+            print(f"  [内存保护] 自动并行 {n_workers} → {mem_cap}（可用内存估算）")
+            n_workers = mem_cap
     n_workers = max(1, min(n_workers, len(fps)))
     print(f"  并行进程: {n_workers}")
     # 分片：每组按 2×进程数切片，组内按 batch_size 再切
@@ -667,7 +967,7 @@ def main() -> None:
     # coverage，导致日志把"序列近乎恒定"误报成"数据缺失"，掩盖真实损耗来源。
     rejected = {"coverage": 0, "constant": 0, "ic": 0, "icir": 0, "quantile": 0,
                 "redundant": 0, "error": 0, "size": 0, "price": 0, "l2": 0,
-                "panel": 0, "neut": 0}
+                "panel": 0, "neut": 0, "gate": 0}
     passing: List[Tuple[str, float, float]] = []
 
     ref_weekly_by_h: Dict[int, Optional[pd.DataFrame]] = {}
@@ -716,6 +1016,8 @@ def main() -> None:
     eligible = [
         r for r in rows
         if not r["error"] and r["coverage"] >= args.min_coverage and r["nunique"] >= 50
+        and r.get("fam") != "risk"
+        and r.get("trade_ok") is True and r.get("exposure_ok") is True
         and not (args.max_size_r2 > 0 and r.get("size_r2") is not None
                  and r["size_r2"] > args.max_size_r2)
         # [P0-4] 价格伪装不得占用分位配额，否则会把干净因子挤出放行名单
@@ -748,14 +1050,17 @@ def main() -> None:
         by_fam: Dict[str, List[dict]] = {}
         for r in eligible:
             by_fam.setdefault(r.get("fam", "n/a"), []).append(r)
-        try:
-            _pool_hist = ledger.family_pool(neut_families=_neut_fams)
-        except Exception as exc:  # noqa: BLE001
-            print(f"  [警告] 读取账本家族参照池失败，回退批内分位: {exc}")
-            _pool_hist = {}
         _thr_pct = 1.0 - float(args.keep_pct)
         for fam, rs in by_fam.items():
-            hist = _pool_hist.get(fam)
+            try:
+                hist = ledger.family_pool(
+                    neut_families=_neut_fams,
+                    horizon=_horizon_for_family(fam),
+                    panel_version=panel_version,
+                ).get(fam)
+            except Exception as exc:  # noqa: BLE001
+                print(f"  [警告] 读取账本家族参照池失败，回退批内分位: {exc}")
+                hist = None
             if hist is not None and len(hist[0]) >= _MIN_FAMILY_QUANTILE_N:
                 cur_ic = np.abs([r["ic_gate"] for r in rs]).astype("float64")
                 cur_icir = np.abs([r["icir"] for r in rs]).astype("float64")
@@ -829,18 +1134,34 @@ def main() -> None:
             ledger.record(TrialRecord(fingerprint=fp, expr_qlib=expr, engine=args.engine,
                                       family=fam_of_fp.get(fp, args.family), seed=args.seed,
                                       sample_cfg=sample_cfg, verdict="error",
+                                      horizon=int(r.get("h") or 5),
+                                      label_version=f"LABEL_{int(r.get('h') or 5)}D",
+                                      panel_version=panel_version,
                                       cost_seconds=0.0), commit=False)
             continue
 
         cov, ic, icir = r["coverage"], r["ic"], r["icir"]
         ic_g = r.get("ic_gate")
+        fam_i = fam_of_fp.get(fp, args.family)
         verdict = "deferred"
-        if cov < args.min_coverage:
+        if fam_i == "risk":
+            if not _risk_fast_gate(r, args.min_coverage):
+                if cov < args.min_coverage:
+                    verdict, rejected["coverage"] = "fast_reject", rejected["coverage"] + 1
+                else:
+                    verdict, rejected["constant"] = "fast_reject", rejected["constant"] + 1
+            else:
+                comb[fp] = 0.5
+        elif cov < args.min_coverage:
             verdict, rejected["coverage"] = "fast_reject", rejected["coverage"] + 1
         elif r["nunique"] < 50:
             # 横截面取值不足 → 因子在大多数交易日只有极少数档位（恒定/二值/三值），
             # 无法分层回测，也无法承载配额排序。与"覆盖率低"是两回事。
             verdict, rejected["constant"] = "fast_reject", rejected["constant"] + 1
+        elif r.get("trade_ok") is not True:
+            verdict, rejected["gate"] = "fast_reject", rejected["gate"] + 1
+        elif r.get("exposure_ok") is not True:
+            verdict, rejected["gate"] = "fast_reject", rejected["gate"] + 1
         elif G.is_size_only(node_map[fp]):
             # L0 结构门（语法层）：整条表达式只有市值字段 → 规模暴露的变装，非新信息
             verdict, rejected["size"] = "fast_reject", rejected["size"] + 1
@@ -897,7 +1218,6 @@ def main() -> None:
             if amp_ok(max_corr, args.max_corr):
                 verdict, rejected["redundant"] = "redundant", rejected["redundant"] + 1
 
-        fam_i = args.family if args.family != "auto" else bridge.infer_family(node_map[fp])
         # 把 L0/L2 代理指标落到 gate_json，便于后续校准阈值（不进排序分）
         extra = {}
         for k in ("size_r2", "ls_net_annual", "ls_net_oos", "turnover",
@@ -910,12 +1230,16 @@ def main() -> None:
         # 后续校准门槛时要能分清"这条是拿哪把尺子量过的"
         extra["ic_gate"] = round(float(ic_g), 6) if ic_g is not None and np.isfinite(ic_g) else None
         extra["neut_used"] = r.get("neut_used")
+        extra["trade_ok"] = r.get("trade_ok")
+        extra["exposure_ok"] = r.get("exposure_ok")
         # 标签周期必须落账：深评/FactorStore 要按同样的周期复算，
         # 否则 20 日标签选出的因子会在 5 日标签上被误判。
         extra["horizon"] = int(r["h"])
         _rec = TrialRecord(
             fingerprint=fp, expr_qlib=expr, engine=args.engine, family=fam_i,
-            seed=args.seed, sample_cfg=sample_cfg, coverage=cov,
+            seed=args.seed, sample_cfg=sample_cfg, horizon=int(r["h"]),
+            label_version=f"LABEL_{int(r['h'])}D", panel_version=panel_version,
+            coverage=cov,
             ic_mean=ic, ic_std=r["ic_std"],
             icir=icir, icir_nw=icir, win_rate=r["win_rate"],
             n_weeks=r["n_weeks"], ic_weekly=r["weekly"],
@@ -947,10 +1271,11 @@ def main() -> None:
     # 只做候选不做全量：主闸是家族内分位配额，每批候选仅个位数，成本可忽略。
     panel_log: dict = {}
     _vseeds = [int(s) for s in str(args.verify_panels).split(",") if s.strip()]
-    if _vseeds and passing:
-        print(f"  [面板轮换] 候选 {len(passing)} 条做辅助面板复核"
+    _verify_passing = [p for p in passing if fam_of_fp.get(p[0]) != "risk"]
+    if _vseeds and _verify_passing:
+        print(f"  [面板轮换] 候选 {len(_verify_passing)} 条做辅助面板复核"
               f"（seed={_vseeds}，切分 {args.verify_split}，保留线 {args.verify_ic_keep:.0%}）...")
-        ic_main_map = {p[0]: p[1] for p in passing}
+        ic_main_map = {p[0]: p[1] for p in _verify_passing}
         # 与主面板判定口径对齐：需要正交的因子在辅助面板上也要先正交再算 IC
         _neut_fp = {r["fp"] for r in rows if r.get("neut_used") == "indmv"}
         for _s in _vseeds:
@@ -961,8 +1286,8 @@ def main() -> None:
             except Exception as exc:                # noqa: BLE001
                 print(f"    [警告] 辅助面板 seed={_s} 准备失败，跳过该面板: {exc}")
                 continue
-            for _h in sorted({h_of_fp.get(p[0], 5) for p in passing}):
-                grp = [(p[0], node_map[p[0]]) for p in passing
+            for _h in sorted({h_of_fp.get(p[0], 5) for p in _verify_passing}):
+                grp = [(p[0], node_map[p[0]]) for p in _verify_passing
                        if h_of_fp.get(p[0], 5) == _h and p[0] in node_map]
                 if not grp:
                     continue
@@ -972,40 +1297,34 @@ def main() -> None:
                                          neut_fps=_neut_fp)
                 for fp, info in res.items():
                     panel_log.setdefault(fp, {})[f"seed{_s}"] = info
-        if panel_log:
-            _bad = {fp for fp, infos in panel_log.items()
-                    if any(not v.get("ok") for v in infos.values())}
-            for fp in _bad:
-                why = "; ".join(f"{k}:{v['why']}" for k, v in panel_log[fp].items()
-                                if not v.get("ok"))
+        _bad = set()
+        for p in _verify_passing:
+            fp = p[0]
+            infos = panel_log.get(fp, {})
+            missing = [s for s in _vseeds if f"seed{s}" not in infos]
+            bad_reasons = [
+                f"{k}:{v.get('why')}" for k, v in infos.items() if not v.get("ok")
+            ]
+            if missing:
+                bad_reasons.append(f"缺失辅助面板:{missing}")
+            if bad_reasons:
+                _bad.add(fp)
+                why = "; ".join(bad_reasons)
                 ledger.mark_verdict(fp, "fast_reject", commit=False, panel_verify=why)
-                rejected["panel"] = rejected["panel"] + 1
+                rejected["panel"] += 1
                 print(f"    [复核淘汰] {fp}  {why}")
-            if _bad:
-                passing = [p for p in passing if p[0] not in _bad]
-            _ok_n = sum(1 for fp, infos in panel_log.items()
-                        if all(v.get("ok") for v in infos.values()))
-            print(f"    复核结果: {_ok_n} 通过 / {len(_bad)} 淘汰（辅助面板全过才放行）")
+        if _bad:
+            passing = [p for p in passing if p[0] not in _bad]
+        _ok_n = len(passing)
+        print(f"    复核结果: {_ok_n} 通过 / {len(_bad)} 淘汰（辅助面板全过才放行）")
 
     # ── 4. 批内去重：同一批里的近似表达式只留 |ICIR| 最强的一条 ──
     # 库内冗余闸只管仓库已有因子，管不到"本批自己生成的 18 个变体"，
     # 若不在这里收口，配额会把同族近似一起送进 8 分钟/条的深评。
     wk_of = {r["fp"]: r["weekly"] for r in rows if not r["error"]}
-    passing.sort(key=lambda x: abs(x[2]), reverse=True)
-    kept: List[Tuple[str, float, float]] = []
-    dups: List[Tuple[str, str]] = []
-    for item in passing:
-        fp = item[0]
-        hit = ""
-        for k in kept:
-            c = _weekly_corr(wk_of.get(fp), wk_of.get(k[0]))
-            if np.isfinite(c) and abs(c) >= args.dedup_corr:
-                hit = f"{k[0]}({c:+.3f})"
-                break
-        if hit:
-            dups.append((fp, hit))
-        else:
-            kept.append(item)
+    kept, dups = _dedup_passing(
+        passing, wk_of, h_of_fp, fam_of_fp, args.dedup_corr
+    )
     for fp, hit in dups:
         ledger.mark_verdict(fp, "redundant", commit=False, batch_dup_with=hit)
     if dups:
@@ -1071,6 +1390,7 @@ def main() -> None:
         except Exception as exc:                     # noqa: BLE001
             print(f"  [警告] 5 日口径核验失败: {exc}")
     print(f"  淘汰分布: 覆盖不足 {rejected['coverage']} / 取值过少 {rejected['constant']} "
+          f"/ 门控异常 {rejected['gate']} "
           f"/ 市值伪装 {rejected['size']} "
           f"/ 价格伪装 {rejected['price']} "
           f"/ 正交值缺失 {rejected['neut']} "
@@ -1118,7 +1438,11 @@ def main() -> None:
     # ── 6. 汇总 ──
     # family 只在是真实五大家族时才用于校正基数；"auto" 会把样本清空导致 N_eff=1
     _FAMILIES = ("value", "quality", "momentum_price", "sentiment", "risk")
-    corr = ledger.correction_level(family=args.family if args.family in _FAMILIES else None)
+    corr = ledger.correction_level(
+        family=args.family if args.family in _FAMILIES else None,
+        horizon=_horizon_for_family(args.family) if args.family in _FAMILIES else None,
+        panel_version=panel_version,
+    )
     total = ledger.count()
     elapsed = time.time() - t_start
     print("\n" + "-" * 70)
@@ -1130,7 +1454,9 @@ def main() -> None:
     # [P0] Bonferroni 临界换算成等效 ICIR 门槛：|t| = |ICIR| × √n_weeks
     _nw_rows = ledger.conn.execute(
         "SELECT n_weeks FROM trials WHERE n_weeks IS NOT NULL AND n_weeks > 0 "
-        "ORDER BY trial_id DESC LIMIT 200").fetchall()
+        "AND panel_version IN (?, ?, '') ORDER BY trial_id DESC LIMIT 200",
+        (panel_version, LEGACY_PANEL_VERSION),
+    ).fetchall()
     _nw_med = int(np.median([r[0] for r in _nw_rows])) if _nw_rows else 0
     t_equiv = (corr["t_crit"] / np.sqrt(_nw_med)) if _nw_med else None
     if t_equiv:
@@ -1190,77 +1516,65 @@ def main() -> None:
     # 比 Bonferroni 的单点 t 门槛信息量大得多（后者只抬门槛、不给概率）。
     _overfit = {}
     try:
-        from qlworks.mining.overfit import deflated_sharpe, pbo as _pbo_fn
-        _n_eff = float(ledger.effective_n() or 0.0)
-        # 周频 Sharpe：icir 是年化值（×√52），先还原
-        # [2026-12-16] sr_std 改用账本近 2000 条的历史分布 + 99% 截尾，不再只看本批。
-        # 原因：本批仅 40 条时，单条覆盖极低的畸形因子（ICIR=-9.28，覆盖率 0.06）
-        # 就能把 sr_std 从 0.026 顶到 0.206（8 倍），使同批内所有 DSR 一起塌成 0，
-        # 完全失去区分度。sr_std 是"试验 SR 的先验离散度"，样本越多越稳。
-        _hist = ledger.conn.execute(
-            "SELECT icir FROM trials WHERE icir IS NOT NULL "
-            "ORDER BY rowid DESC LIMIT 2000").fetchall()
-        _ir_arr = np.asarray([abs(float(x[0])) for x in _hist
-                              if x[0] is not None and np.isfinite(float(x[0]))],
-                             dtype=float)
-        _ir_arr = _ir_arr[_ir_arr > 0]
-        if _ir_arr.size >= 100:
-            _ir_arr = _ir_arr[_ir_arr <= np.percentile(_ir_arr, 99)]
-        _sr_std = float(np.std(_ir_arr / np.sqrt(52))) if _ir_arr.size > 1 else 0.0
+        from qlworks.mining.overfit import pbo as _pbo_fn
+        _n_eff = float(ledger.effective_n(panel_version=panel_version) or 0.0)
+        # 周频 ICIR 已是 mean/std（未年化），DSR 直接使用该单位。
         _nw = int(_nw_med or 0)
-        _sr_note = (f"sr_std 取账本近 {_ir_arr.size} 条 |ICIR| 的 99% 截尾分布；"
-                    f"纯噪声理论下界 1/sqrt(n_obs)={1/np.sqrt(max(_nw,2)):.4f} 为参考上限")
+        _hist_values = ledger.icir_history(
+            limit=2000, panel_version=panel_version
+        )
+        _sr_std = _sr_std_from_signed_history(_hist_values, _nw)
+        _sr_note = (
+            f"sr_std 取账本近 {len(_hist_values)} 条带符号 ICIR 的 1%/99% 截尾分布，"
+            f"并以纯噪声下界 1/sqrt(n_obs)={1/np.sqrt(max(_nw, 2)):.4f} 兜底"
+        )
         _dsr_rows = []
         for fp, ic, icir in admitted:
             if icir is None or not np.isfinite(icir):
                 continue
-            _sr = abs(float(icir)) / np.sqrt(52)
-            _dv = deflated_sharpe(_sr, n_trials=max(int(round(_n_eff)), 1),
-                                  sr_std=_sr_std, n_obs=max(_nw, 2))
+            _sr = abs(float(icir))
+            _dv = _dsr_from_weekly_icir(_sr, _n_eff, _sr_std, max(_nw, 2))
             _dsr_rows.append({"fp": fp, "sr_weekly": round(_sr, 4),
                               "dsr": round(float(_dv), 4)})
         _overfit["dsr"] = {"n_eff": round(_n_eff, 1), "sr_std": round(_sr_std, 4),
                            "n_obs": _nw, "sr_std_note": _sr_note, "items": _dsr_rows}
-        # PBO：用库内最近若干条有足够周数的因子组成 (T×N) IC 矩阵
-        # 注意 ic_weekly 是 float32 BLOB（见 ledger.py:177），不是 JSON 字符串
-        _wk = ledger.conn.execute(
-            "SELECT family, ic_weekly FROM trials "
-            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
-            "ORDER BY rowid DESC LIMIT 400").fetchall()
-        # 只在「本批出现过的家族」内算 PBO：跨家族混算会把 IC 量级差异误判成"能力差异"，
-        # 导致最优因子在样本外永远最优、PBO 恒为 0（实测 60 条混合序列得 0.0）。
+        # PBO：按 (family, horizon) 分组，禁止跨家族/跨周期混算。
         _fams_now = {f for f in fam_of_fp.values() if f}
-        _series = []
-        for _r in _wk:
-            if _fams_now and _r["family"] not in _fams_now:
-                continue
-            _raw = _r["ic_weekly"]
-            try:
-                if isinstance(_raw, (bytes, bytearray, memoryview)):
-                    _arr = np.frombuffer(bytes(_raw), dtype=np.float32).astype(float)
-                elif isinstance(_raw, str):
-                    _arr = np.asarray(json.loads(_raw), dtype=float)
-                else:
-                    continue
-            except Exception:
-                continue
-            if _arr.size >= 52:
-                _series.append(_arr)
-            if len(_series) >= 60:
-                break
-        if len(_series) >= 3:
-            _m = min(len(s) for s in _series)
-            # pbo() 期望 (T 周, N 因子)，而 _series 是「每行一个因子」→ 必须转置
-            _mat = np.array([s[-_m:] for s in _series], dtype=float).T
-            _overfit["pbo"] = _pbo_fn(_mat)
-            # 诚实说明：当前库内样本混杂了大量 fast_reject（IC≈0），
-            # 能力差异远大于选择噪声，PBO 会系统性偏低（实测各家族均为 0）。
-            # 它要等到"候选池里都是过了 IC 门的同质因子"时才有判别力。
-            _overfit["pbo"]["note"] = ("同家族内计算；样本含大量弱因子，"
-                                       "PBO 偏低反映能力差异而非选择稳健，"
-                                       "待候选池同质化后再作门控依据")
+        _pbo_groups = {}
+        for _fam in sorted(_fams_now):
+            _h = _horizon_for_family(_fam)
+            _series = _load_pbo_series(
+                ledger, family=_fam, horizon=_h,
+                panel_version=panel_version, limit=60,
+            )
+            _key = f"{_fam}_{_h}d"
+            if len(_series) >= 3:
+                _m = min(len(s) for s in _series)
+                _step = _overlap_resample_step(_h)
+                _mat = np.array(
+                    [s[-_m:][::_step] for s in _series], dtype=float
+                ).T
+                _res = _pbo_fn(_mat)
+                _res["family"] = _fam
+                _res["horizon"] = _h
+                _res["panel_version"] = panel_version
+                _res["resample_step"] = _step
+                _pbo_groups[_key] = _res
+            else:
+                _pbo_groups[_key] = {
+                    "pbo": None,
+                    "family": _fam,
+                    "horizon": _h,
+                    "n_factors": len(_series),
+                    "note": f"可用序列仅 {len(_series)} 条（需 ≥3）",
+                }
+        _overfit["pbo_by_group"] = _pbo_groups
+        _valid_pbo = [v for v in _pbo_groups.values() if v.get("pbo") is not None]
+        if _valid_pbo:
+            _overfit["pbo"] = max(_valid_pbo, key=lambda x: int(x.get("n_factors", 0)))
+            _overfit["pbo"]["note"] = "按家族与 horizon 分组计算；展示样本量最大的分组"
         else:
-            _overfit["pbo"] = {"pbo": None, "note": f"可用序列仅 {len(_series)} 条（需 ≥3）"}
+            _overfit["pbo"] = {"pbo": None, "note": "各家族/周期可用序列均不足（需 ≥3）"}
         _p = _overfit.get("pbo") or {}
         _ds = _dsr_rows
         print(f"  [过拟合防线] N_eff={_n_eff:.1f} sr_std={_sr_std:.4f} | "
@@ -1269,14 +1583,51 @@ def main() -> None:
               + f" | PBO={_p.get('pbo') if _p.get('pbo') is not None else 'NA'}"
                 f"（{_p.get('n_factors', 0)} 因子 × {_p.get('n_obs', 0)} 周）")
     except Exception as _exc:
+        _overfit["error"] = str(_exc)
         print(f"  [过拟合防线] 跳过（{_exc}），不影响本批结果")
 
+    _manifest = collect_runtime_manifest(data_cutoff=args.end)
+    _catalog_run_id = ""
+    try:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        with FactorAssetCatalog(root=ROOT) as _catalog:
+            _catalog.ensure_bootstrapped(ROOT)
+            _catalog_run_id = _catalog.record_run(
+                "mine_factors",
+                manifest=_manifest,
+                inputs={
+                    "budget": args.budget,
+                    "seed": args.seed,
+                    "family": args.family,
+                    "engine": args.engine,
+                    "window": {"start": args.start, "end": args.end},
+                    "instruments": args.n_instruments,
+                    "panel_seed": args.panel_seed,
+                },
+                outputs={
+                    "n_candidates": len(fps),
+                    "n_passing": len(passing),
+                    "n_admitted": len(admitted),
+                },
+                panel_version=panel_version,
+                trial_fingerprints=fps,
+            )
+    except Exception as _catalog_exc:
+        print(f"  [资产目录] 挖掘运行血缘登记跳过（{_catalog_exc}）")
     summary_path = ROOT / "factor_data" / "mining" / f"mine_summary_{time.strftime('%Y%m%d_%H%M%S')}.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps({
+    bridge.atomic_write_text(summary_path, json.dumps({
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "manifest": _manifest,
+        "catalog_run_id": _catalog_run_id,
         "budget": args.budget, "engine": args.engine, "family": args.family,
-        "seed": args.seed, "sample_cfg": sample_cfg,
+        "seed": args.seed, "sample_cfg": sample_cfg, "panel_version": panel_version,
+        "pre_dedup": {
+            "ledger_fingerprints": len(ledger_fps),
+            "warehouse_expression_fingerprints": len(warehouse_fps),
+            "warehouse_scan": warehouse_stats,
+        },
         "n_candidates": len(fps), "n_passing": len(passing), "n_admitted": len(admitted),
         "rejected": rejected, "correction": corr,
         "revive_deferred": {"requested": int(args.revive_deferred),
@@ -1311,6 +1662,12 @@ def main() -> None:
                   "n_instruments": args.n_instruments},
         "workers": n_workers, "eval_seconds": round(t_eval, 1),
         "overfit": _overfit,
+        "correction_by_horizon": {
+            str(h): ledger.correction_level(
+                horizon=h, panel_version=panel_version
+            )
+            for h in sorted(by_h.keys())
+        },
         "ms_per_factor": round(t_eval / n_ok * 1000, 1) if n_ok else None,
         "ledger_total": total,
         "marginal_hit_rate_1000": ledger.marginal_hit_rate(1000),
@@ -1322,7 +1679,7 @@ def main() -> None:
                       "icir_5d": dual_5d.get(fp, (None, None))[1],
                       "expr": G.to_qlib(node_map[fp])}
                      for fp, ic, icir in admitted],
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, ensure_ascii=False, indent=2))
     print(f"  批次汇总: {summary_path}")
     ledger.close()
 

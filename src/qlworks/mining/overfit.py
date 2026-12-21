@@ -85,7 +85,7 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
     """Probability of Backtest Overfitting（CSCV）。
 
     入参:
-        ic_matrix: (T, N) 周频 IC 矩阵，行=周，列=因子；NaN 按列均值填补
+        ic_matrix: (T, N) 周频 IC 矩阵，行=周，列=因子；NaN 以 0 中性填补
         n_blocks:  等分块数，必须是偶数，默认 16
     出参:
         dict: pbo / n_splits / n_factors / n_obs / median_logit
@@ -99,11 +99,8 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
         return {"pbo": float("nan"), "n_splits": 0, "n_factors": 0, "n_obs": 0,
                 "median_logit": float("nan"), "note": "样本不足（需 T>=8 且 N>=2）"}
     T, N = mat.shape
-    # NaN 按列均值填补；整列全 NaN 的因子补 0（不参与排序也无害）。
-    # 不用 np.nanmean：空列会刷 "Mean of empty slice" 警告，且返回 nan 后还要再兜一次。
-    col_mean = np.array([c[np.isfinite(c)].mean() if np.isfinite(c).any() else 0.0
-                         for c in mat.T], dtype=float)
-    mat = np.where(np.isfinite(mat), mat, col_mean)
+    # NaN 用 0 中性填充，避免使用全样本列均值造成轻微跨块信息泄漏。
+    mat = np.where(np.isfinite(mat), mat, 0.0)
 
     # 块数自适应：保证每块至少 2 期
     s = int(min(n_blocks, T // 2))

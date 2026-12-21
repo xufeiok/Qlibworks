@@ -22,6 +22,63 @@ _IC_NW_MAX_LAGS_DIVISOR: int = 3             # NW 最大滞后 = n // N
 _IC_FM_MIN_SAMPLES: int = 10                 # Fama-MacBeth 最小样本数
 
 
+def _rowwise_pair_corr(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+    """逐行成对剔除缺失后的 Pearson 相关；样本不足或零方差返回 NaN。"""
+    valid = np.isfinite(X) & np.isfinite(Y)
+    n = valid.sum(axis=1).astype("float64")
+    X0 = np.where(valid, X, 0.0)
+    Y0 = np.where(valid, Y, 0.0)
+    sx = X0.sum(axis=1)
+    sy = Y0.sum(axis=1)
+    sxx = (X0 * X0).sum(axis=1)
+    syy = (Y0 * Y0).sum(axis=1)
+    sxy = (X0 * Y0).sum(axis=1)
+    safe_n = np.maximum(n, 1.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cov = sxy - sx * sy / safe_n
+        vx = sxx - sx * sx / safe_n
+        vy = syy - sy * sy / safe_n
+        corr = cov / np.sqrt(vx * vy)
+    bad = (n < 2) | (vx <= 1e-18) | (vy <= 1e-18) | ~np.isfinite(corr)
+    corr[bad] = np.nan
+    return corr
+
+
+def _calc_daily_ic_groupby(
+    df: pd.DataFrame,
+    factor_col: str,
+    label_col: str,
+    method: str,
+    min_obs: int,
+) -> pd.Series:
+    """兼容旧路径：处理重复 (datetime, instrument) 或无 instrument 列。"""
+    corr_method = "spearman" if method == "spearman" else "pearson"
+    tmp = df[[factor_col, label_col]].copy()
+    tmp["_dt"] = df["datetime"].values
+    obs_count = tmp.groupby("_dt").size()
+    valid_dates = obs_count[obs_count >= min_obs].index
+    tmp = tmp[tmp["_dt"].isin(valid_dates)]
+    if tmp.empty:
+        ic = pd.Series(dtype=float, name="ic")
+        ic.index.name = "datetime"
+        return ic
+    if corr_method == "spearman":
+        tmp[[factor_col, label_col]] = tmp.groupby("_dt")[[factor_col, label_col]].rank()
+    corr_mats = tmp.groupby("_dt")[[factor_col, label_col]].corr(method="pearson")
+    try:
+        ic = corr_mats.loc[pd.IndexSlice[:, factor_col], label_col].droplevel(1)
+    except (AssertionError, KeyError):
+        ic_vals = {}
+        for dt, g in tmp.groupby("_dt"):
+            if len(g) >= min_obs:
+                cr = g[[factor_col, label_col]].corr(method=corr_method)
+                if factor_col in cr.index and label_col in cr.columns:
+                    ic_vals[dt] = cr.loc[factor_col, label_col]
+        ic = pd.Series(ic_vals, name="ic")
+    ic.index.name = "datetime"
+    return ic
+
+
 def calc_daily_ic(
     df: pd.DataFrame,
     factor_col: str,
@@ -37,37 +94,36 @@ def calc_daily_ic(
     当某天有效样本 < min_obs 时，该天 IC 置为 NaN（避免 1-2 只股票算出虚假相关）。
     """
     corr_method = "spearman" if method == "spearman" else "pearson"
-    tmp = df[[factor_col, label_col]].copy()
-    tmp["_dt"] = df["datetime"].values
-
-    # 过滤样本过少的日期，避免 groupby corr 返回标量 NaN 导致索引结构变化
-    obs_count = tmp.groupby("_dt").size()
-    valid_dates = obs_count[obs_count >= min_obs].index
-    tmp = tmp[tmp["_dt"].isin(valid_dates)]
-
-    if tmp.empty:
-        ic = pd.Series(dtype=float, name="ic")
-        ic.index.name = "datetime"
-        return ic
-
-    if corr_method == "spearman":
-        # Spearman = rank 后的 Pearson 相关
-        tmp[[factor_col, label_col]] = tmp.groupby("_dt")[[factor_col, label_col]].rank()
-
-    corr_mats = tmp.groupby("_dt")[[factor_col, label_col]].corr(method="pearson")
-    try:
-        ic = corr_mats.loc[pd.IndexSlice[:, factor_col], label_col].droplevel(1)
-    except (AssertionError, KeyError):
-        # 兜底：少数日期 groupby corr 后索引结构异常，逐日计算
-        ic_vals = {}
-        for dt, g in tmp.groupby("_dt"):
-            if len(g) >= min_obs:
-                cr = g[[factor_col, label_col]].corr(method=corr_method)
-                if factor_col in cr.index and label_col in cr.columns:
-                    ic_vals[dt] = cr.loc[factor_col, label_col]
-        ic = pd.Series(ic_vals, name="ic")
-    ic.index.name = "datetime"
-    return ic
+    if "instrument" in df.columns:
+        try:
+            tmp = df[["datetime", "instrument", factor_col, label_col]]
+            if not tmp.duplicated(subset=["datetime", "instrument"]).any():
+                obs_count = tmp.groupby("datetime").size()
+                valid_dates = obs_count[obs_count >= min_obs].index
+                tmp = tmp[tmp["datetime"].isin(valid_dates)]
+                if tmp.empty:
+                    ic = pd.Series(dtype=float, name="ic")
+                    ic.index.name = "datetime"
+                    return ic
+                f_wide = tmp.pivot(
+                    index="datetime", columns="instrument", values=factor_col
+                )
+                y_wide = tmp.pivot(
+                    index="datetime", columns="instrument", values=label_col
+                ).reindex(index=f_wide.index, columns=f_wide.columns)
+                if corr_method == "spearman":
+                    f_wide = f_wide.rank(axis=1, method="average")
+                    y_wide = y_wide.rank(axis=1, method="average")
+                corr = _rowwise_pair_corr(
+                    f_wide.to_numpy(dtype="float64"),
+                    y_wide.to_numpy(dtype="float64"),
+                )
+                ic = pd.Series(corr, index=f_wide.index, name="ic", dtype=float)
+                ic.index.name = "datetime"
+                return ic
+        except (KeyError, ValueError, TypeError):
+            pass
+    return _calc_daily_ic_groupby(df, factor_col, label_col, method, min_obs)
 
 
 def calc_rankic_series(
@@ -83,30 +139,32 @@ def calc_rankic_series(
     返回值与 calc_daily_ic 对齐，可传入 calc_ic_stats。
     """
     tmp = df[[factor_col, label_col, group_col]].copy() if group_col else df[[factor_col, label_col]].copy()
-    tmp["_dt"] = df["datetime"].values
+    tmp["datetime"] = df["datetime"].values
 
     if group_col:
-        # 行业内 Rank，然后按 date 聚合
-        ranked = tmp.groupby(["_dt", group_col])[[factor_col, label_col]].rank()
-        tmp[[factor_col, label_col]] = ranked
-        # 每个行业-日期内的相关
-        corr_mats = tmp.groupby(["_dt", group_col])[[factor_col, label_col]].corr(method="pearson")
-        ic_all = corr_mats.loc[pd.IndexSlice[:, :, factor_col], label_col].droplevel(2)
-        ic_all = ic_all.reset_index()
-        ic_all.columns = ["_dt", "industry", "ic"]
-        # 等权聚合为每日单一 IC
-        daily = ic_all.groupby("_dt")["ic"].mean()
+        # 行业内逐日 Rank IC：按行业分块后走向量化截面计算，再等权聚合。
+        parts = []
+        for _, sub in tmp.groupby(group_col, sort=False):
+            if sub.empty:
+                continue
+            part = calc_daily_ic(
+                sub, factor_col, label_col, method="spearman", min_obs=2
+            )
+            if not part.empty:
+                parts.append(part)
+        if parts:
+            daily = pd.concat(parts, axis=1).mean(axis=1, skipna=True)
+        else:
+            daily = pd.Series(dtype=float)
     else:
-        # 全局 Rank IC
-        tmp[[factor_col, label_col]] = tmp.groupby("_dt")[[factor_col, label_col]].rank()
-        corr_mats = tmp.groupby("_dt")[[factor_col, label_col]].corr(method="pearson")
-        daily = corr_mats.loc[pd.IndexSlice[:, factor_col], label_col].droplevel(1)
+        daily = calc_daily_ic(tmp, factor_col, label_col, method="spearman")
 
     daily.index.name = "datetime"
     return daily
 
 
-def calc_ic_stats(ic_series: pd.Series, annual_factor: float = _IC_ANNUAL_FACTOR) -> dict:
+def calc_ic_stats(ic_series: pd.Series, annual_factor: float = _IC_ANNUAL_FACTOR,
+                  horizon: int = 1) -> dict:
     """计算 IC 统计量（含 Newey-West 自相关修正 ICIR）。
 
     5 日重叠标签导致 IC 序列存在强自相关，原始 ICIR (ic_mean/ic_std) 会被高估。
@@ -126,7 +184,13 @@ def calc_ic_stats(ic_series: pd.Series, annual_factor: float = _IC_ANNUAL_FACTOR
     t_stat = float(t_stat)
 
     # Newey-West 自相关修正 ICIR
-    nw_result = calc_newey_west_tstat(ic_clean) if len(ic_clean) >= _IC_NW_MIN_SAMPLES else {"nw_std": ic_std, "n_obs": 0}
+    nw_result = (
+        calc_newey_west_tstat(
+            ic_clean, min_lags=max(int(horizon or 1) - 1, 0)
+        )
+        if len(ic_clean) >= _IC_NW_MIN_SAMPLES
+        else {"nw_std": ic_std, "n_obs": 0}
+    )
     nw_se = nw_result.get("nw_std", ic_std)
     n_obs = nw_result.get("n_obs", len(ic_clean))
     # nw_std 返回的是标准误(SE of mean)，需转换回序列标准差
@@ -418,10 +482,12 @@ def calc_fama_macbeth(
 def calc_newey_west_tstat(
     series: pd.Series,
     lags: int = None,
+    min_lags: int = 0,
 ) -> dict:
     """Newey-West HAC 标准误 t 统计量。
 
-    自动选择滞后阶数（若未指定）：lags = int(4 * (n/100)**(2/9))
+    自动选择滞后阶数（若未指定）：lags = int(4 * (n/100)**(2/9))，
+    并以 min_lags 作为重叠标签周期的下限（如 20 日标签至少滞后 19）。
     """
     import numpy as np
 
@@ -432,6 +498,7 @@ def calc_newey_west_tstat(
 
     if lags is None:
         lags = int(_IC_NW_LAGS_DIVISOR_FACTOR * (n / 100) ** _IC_NW_LAGS_EXPONENT)
+    lags = max(int(lags), int(min_lags or 0))
     lags = max(1, min(lags, n // _IC_NW_MAX_LAGS_DIVISOR))
 
     mean = float(np.mean(s))

@@ -1,9 +1,10 @@
-"""候选池断链对账：以 mining_admitted.yaml 为真值源，回填 candidate_pool.json。
+"""候选池断链对账：以统一资产目录为真值源，回填 candidate_pool.json 投影。
 
 背景:
     候选池曾被整体清空一次（candidate_pool.json 的 version=v11_cleared，
     factors 归零），而已入池因子只留在 mining_admitted.yaml 存档里。
     下游训练（train_tree-doubao.py）读候选池取因子名单，池里没有 = 白挖。
+    首次访问会自动把旧 JSON/YAML 迁入统一资产目录；此后以目录为准，
     本脚本把"已入池但池里找不到"的因子补回，幂等可反复执行。
 
 判据:
@@ -39,6 +40,7 @@ from qlworks.evaluation.factor_stats import (  # noqa: E402
     normalize_factor_family,
     save_candidate_pool,
 )
+from qlworks.mining.bridge import load_admitted  # noqa: E402
 
 POOL_PATH = PROJECT_ROOT / "factor_data" / "registry" / "candidate_pool.json"
 ADMIT_PATH = PROJECT_ROOT / "factor_data" / "factor_library" / "mining_admitted.yaml"
@@ -54,6 +56,14 @@ _THRESHOLDS = {
 
 def _read_admitted(path: Path) -> list:
     """读入池存档，返回因子条目列表；文件缺失或损坏返回空列表。"""
+    if path.resolve() == ADMIT_PATH.resolve():
+        try:
+            return [
+                f for f in (load_admitted().get("factors") or [])
+                if isinstance(f, dict) and f.get("name")
+            ]
+        except Exception as exc:
+            print(f"[对账] 统一资产目录读取失败（{exc}），回退 YAML 存档")
     if not path.exists():
         return []
     try:
@@ -86,10 +96,12 @@ def _rebuild_entry(f: dict) -> dict | None:
         "meaning": f.get("meaning") or "",
         "_source_file": "",
         "expression": {"qlib": expr},
+        "horizon_profile": meta.get("horizon_profile") or {},
     }
     tier = ev.get("tier") or "satellite"
     entry = admit_entry(str(f["name"]), factor_info, {}, tier,
-                        float(ic_mean), float(icir_nw or 0.0), eval_tags=None)
+                        float(ic_mean), float(icir_nw or 0.0), eval_tags=None,
+                        label_horizon=meta.get("label_horizon"))
     if entry is None:
         return None
     # 留痕：区分正常入池与断链重建

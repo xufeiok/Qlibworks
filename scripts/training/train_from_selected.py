@@ -85,6 +85,7 @@ from qlworks.models.training import (
     predict_ensemble_models, compute_ic, compute_ic_ewma,
 )
 from qlworks.factors.filter_utils import filter_codes_post, apply_label_filter
+from qlworks.factors.registry import filter_factor_names_by_monitor
 from qlworks.config import QLIB_DATA_DIR, get_output_dir, CATEGORY_SELECTION
 from qlworks.pipeline_config import INSTRUMENTS
 import qlib
@@ -259,6 +260,11 @@ LOCAL_CONFIG = {
 
     # 精选因子 CSV 路径（select_factors.py 的输出文件）
     "factor_list": "selected_factors_20260801_010335_selected.csv",
+    "monitor_filter": {
+        "enabled": True,
+        "mode": "active_only",
+        "keep_unmonitored": True,
+    },
 
     # 输出路径：None 自动生成 score_tree_selected.csv
     "output": None,
@@ -2945,6 +2951,15 @@ def main(profile: str = "mid_low", max_folds: int | None = None, profile_start: 
     # 1. 加载精选因子列表
     print(f"\n[1] 加载精选因子列表: {CONFIG['factor_list']}")
     source_files, selected_factor_names = load_selected_factors(CONFIG["factor_list"])
+    _monitor_as_of = CONFIG["rolling_windows"][0]["train"][1]
+    _raw_n = len(selected_factor_names)
+    selected_factor_names = filter_factor_names_by_monitor(
+        selected_factor_names,
+        CONFIG.get("monitor_filter"),
+        as_of=_monitor_as_of,
+    )
+    print(f"  [当前阶段监控] {_raw_n} → {len(selected_factor_names)} 个因子，"
+          f"策略={CONFIG.get('monitor_filter')}，as_of={_monitor_as_of}")
     CONFIG["factor_files"] = source_files
 
     # 2. 初始化 Qlib

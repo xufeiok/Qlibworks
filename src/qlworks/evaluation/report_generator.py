@@ -1591,7 +1591,12 @@ table.bench-table td, table.bench-table th {{ font-size:12.5px; }}
         return html
 
     def save(self, html_content: str) -> str:
-        """保存 HTML 报告到文件（文件名含因子名+评测时间段+时间戳）。"""
+        """保存 HTML 报告到文件（文件名含因子名+评测时间段+时间戳）。
+
+        写完后自动归档同一因子的旧时间戳报告到
+        factor_data/reports/_archive/<tier>/（不删除），主目录只保留最新一份，
+        避免崩溃重跑/补评造成同因子多份报告混淆。
+        """
         safe_name = self.factor_name.replace("/", "_").replace("\\", "_").replace(" ", "_")
         period = ""
         if self.eval_start or self.eval_end:
@@ -1601,6 +1606,17 @@ table.bench-table td, table.bench-table th {{ font-size:12.5px; }}
         ts = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
         path = self.output_dir / f"{safe_name}{period}_{ts}.html"
         path.write_text(html_content, encoding="utf-8")
+        try:
+            from .report_archive import archive_previous_reports, factor_report_key
+
+            archive_previous_reports(
+                self.output_dir,
+                keep_path=path,
+                key_func=lambda name: factor_report_key(name, safe_name),
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 归档是清理动作，失败不得影响报告落盘结果
+            print(f"[报告归档] 归档跳过（{safe_name}）: {exc}")
         return str(path)
 
     def export_summary_csv(self, ic_stats: dict, ls_stats: dict, qual_status: bool, path: str,

@@ -121,11 +121,11 @@ def test_direction_inconsistent_ic_sign(data, window):
     assert "IC 方向不一致" in detail
 
 
-def test_direction_fallback_without_label(data, window):
-    """标签缺失时回退因子值符号校验（恒正因子 → 通过）。"""
+def test_direction_without_label_fails_closed(data, window):
+    """准入标签缺失时必须拒绝，不能回退因子值符号校验。"""
     passed, detail = _direction_with_series("f3", data["f3"], None, window)
-    assert passed is True
-    assert "方向一致" in detail
+    assert passed is False
+    assert "标签缺失" in detail
 
 
 # ─────────────────────── P1-2：增量 ICIR 边际贡献 ───────────────────────
@@ -203,3 +203,18 @@ def test_admit_factor_direction_reject(data, window):
     result = _admit_with_series("f2", data["f2"], info, corr_matrix, data["label"], window)
     assert result["admitted"] is False
     assert result["direction_check"]["passed"] is False
+
+
+def test_remove_from_other_pool_sections_keeps_single_status():
+    """重新准入/拒绝时必须把同一因子从其他候选池区段移走。"""
+    pool = {
+        "factors": [{"name": "M_A"}],
+        "watchlist": [{"name": "M_A"}],
+        "rejected": [{"name": "M_A"}],
+        "retired": [{"name": "M_A"}],
+    }
+    fs._remove_from_other_pool_sections(pool, "M_A", "factors")
+    assert [x["name"] for x in pool["factors"]] == ["M_A"]
+    assert pool["watchlist"] == []
+    assert pool["rejected"] == []
+    assert pool["retired"] == []

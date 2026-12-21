@@ -1,0 +1,124 @@
+{
+  "_meta": {
+    "set_version": "mining_admitted_h20",
+    "horizon": "h20",
+    "count": 3,
+    "updated_at": "2026-12-21T22:13:42",
+    "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
+    "audited_only": true,
+    "audit_registry_updated_at": "2026-12-21T22:13:42",
+    "audit_registry_oos_end": "2026-12-11",
+    "audit_skipped": [],
+    "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
+  },
+  "factors": [
+    {
+      "name": "M_F60B8F5F",
+      "category": "value",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 20,
+      "suggested_rebalance_days": 5,
+      "latest_icir": -3.5954,
+      "expression": "Rank($pe_ttm, 250)",
+      "meaning": "????????Rank($pe_ttm, 250)",
+      "admitted_at": "2026-12-20T01:05:40",
+      "_metrics": {
+        "ic_mean": -0.045575,
+        "icir_nw": -3.5954
+      },
+      "audit": {
+        "status": "通过",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.004338634239271488,
+        "resid_keep": 0.9636845924011738,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.9325802418220749,
+        "homogeneity_level": "ok",
+        "max_abs_corr": 0.1328,
+        "oos_status": "通过",
+        "oos_ic": -0.038877,
+        "oos_icir_nw": -1.9396,
+        "oos_t_nw": -3.736,
+        "oos_decay": 0.853,
+        "red_flags": [],
+        "warn_flags": [],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_6A9953E7",
+      "category": "value",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "positive",
+      "label_horizon": 20,
+      "suggested_rebalance_days": 5,
+      "latest_icir": 2.5593,
+      "expression": "EMA($dv_ttm, 120)",
+      "meaning": "自动生成表达式：EMA($dv_ttm, 120)",
+      "admitted_at": "2026-12-20T02:29:21",
+      "_metrics": {
+        "ic_mean": 0.040879,
+        "icir_nw": 2.5593
+      },
+      "audit": {
+        "status": "通过",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.008679308111174615,
+        "resid_keep": 0.8450919539811332,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8337417468504336,
+        "homogeneity_level": "ok",
+        "max_abs_corr": 0.3024,
+        "oos_status": "通过",
+        "oos_ic": 0.064231,
+        "oos_icir_nw": 2.3705,
+        "oos_t_nw": 4.566,
+        "oos_decay": 1.5712,
+        "red_flags": [],
+        "warn_flags": [],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_476DA4FA",
+      "category": "value",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "positive",
+      "label_horizon": 20,
+      "suggested_rebalance_days": 5,
+      "latest_icir": 2.2729,
+      "expression": "($circ_mv / $volume)",
+      "meaning": "自动生成表达式：($circ_mv / $volume)",
+      "admitted_at": "2026-12-20T01:17:54",
+      "_metrics": {
+        "ic_mean": 0.057044,
+        "icir_nw": 2.2729
+      },
+      "audit": {
+        "status": "通过",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.05448649972589852,
+        "resid_keep": 1.3226905613841267,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.6407240858237356,
+        "homogeneity_level": "ok",
+        "max_abs_corr": 0.3024,
+        "oos_status": "通过",
+        "oos_ic": 0.071437,
+        "oos_icir_nw": 3.504,
+        "oos_t_nw": 6.749,
+        "oos_decay": 1.2523,
+        "red_flags": [],
+        "warn_flags": [],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    }
+  ]
+}

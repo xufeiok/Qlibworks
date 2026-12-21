@@ -25,6 +25,117 @@ FACTOR_CACHE_EXPRESSIONS = {
     "price_position_20": "($close - Min($close, 20)) / (Max($close, 20) - Min($close, 20))",
 }
 
+_SCRATCH_EXPR_BATCH_SIZE = 20
+_SCRATCH_INSTRUMENT_BATCH_SIZE = 500
+
+
+def _get_training_scratch_store():
+    """获取训练回退因子 scratch 存储实例；初始化失败时降级为原 Qlib 路径。"""
+    try:
+        from qlworks.evaluation.config import DEFAULT_CONFIG
+        from qlworks.evaluation.factor_store import FactorStore
+
+        return FactorStore(DEFAULT_CONFIG)
+    except Exception as exc:
+        print(f"    [scratch 警告] 初始化训练缓存失败，回退到 Qlib 实时计算：{exc}")
+        return None
+
+
+def _compute_qlib_feature_series(
+    names: List[str],
+    expr_map: Dict[str, str],
+    instruments: Optional[List[str]],
+    start_time: str,
+    end_time: str,
+    *,
+    freq: str = "day",
+) -> Dict[str, pd.Series]:
+    """批量计算缺失因子，返回 (instrument, datetime) 索引的单因子序列。
+
+    入参:
+        names: 需要计算的因子名列表。
+        expr_map: {因子名: Qlib 表达式}。
+        instruments: 股票代码列表；为空时使用项目默认股票池。
+        start_time/end_time: 计算区间。
+        freq: 数据频率。
+    出参:
+        {因子名: Series}；计算失败或结果为空时省略对应因子。
+    边界:
+        按表达式和股票分批，避免一次性加载数百因子导致内存峰值。
+    """
+    if not names or not start_time or not end_time:
+        return {}
+    try:
+        from qlib.data import D
+    except ImportError as exc:
+        print(f"    [scratch 警告] Qlib 不可用，无法生成训练缓存：{exc}")
+        return {}
+
+    universe = list(instruments or resolve_instrument_codes(INSTRUMENTS) or [])
+    if not universe:
+        return {}
+
+    result: Dict[str, pd.Series] = {}
+    for expr_offset in range(0, len(names), _SCRATCH_EXPR_BATCH_SIZE):
+        batch_names = names[expr_offset:expr_offset + _SCRATCH_EXPR_BATCH_SIZE]
+        batch_names = [name for name in batch_names if expr_map.get(name)]
+        if not batch_names:
+            continue
+        batch_exprs = [expr_map[name] for name in batch_names]
+        parts: Dict[str, List[pd.Series]] = {name: [] for name in batch_names}
+
+        for inst_offset in range(0, len(universe), _SCRATCH_INSTRUMENT_BATCH_SIZE):
+            batch_inst = universe[inst_offset:inst_offset + _SCRATCH_INSTRUMENT_BATCH_SIZE]
+            try:
+                raw = D.features(
+                    batch_inst, batch_exprs, start_time, end_time, freq=freq
+                )
+            except Exception as exc:
+                print(
+                    f"    [scratch 警告] Qlib 批量计算失败 "
+                    f"({len(batch_names)} 因子 × {len(batch_inst)} 股票)：{exc}"
+                )
+                continue
+            if raw is None or raw.empty:
+                continue
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = [col[0] for col in raw.columns]
+            if len(raw.columns) != len(batch_names):
+                print(
+                    f"    [scratch 警告] Qlib 返回列数异常："
+                    f"期望 {len(batch_names)}，实际 {len(raw.columns)}"
+                )
+                continue
+            raw.columns = batch_names
+
+            if {"instrument", "datetime"}.issubset(raw.index.names):
+                if raw.index.names != ["instrument", "datetime"]:
+                    raw = raw.reorder_levels(["instrument", "datetime"]).sort_index()
+            else:
+                raw = raw.reset_index()
+                if not {"instrument", "datetime"}.issubset(raw.columns):
+                    continue
+                raw = raw.set_index(["instrument", "datetime"]).sort_index()
+
+            inst_lower = raw.index.get_level_values("instrument").astype(str).str.lower()
+            raw.index = pd.MultiIndex.from_arrays(
+                [inst_lower, raw.index.get_level_values("datetime")],
+                names=["instrument", "datetime"],
+            )
+            for name in batch_names:
+                series = raw[name].dropna()
+                if not series.empty:
+                    parts[name].append(series.rename(name))
+
+        for name, series_parts in parts.items():
+            if not series_parts:
+                continue
+            series = pd.concat(series_parts).sort_index()
+            series = series[~series.index.duplicated(keep="last")]
+            if not series.empty:
+                result[name] = series
+    return result
+
 
 @dataclass
 class CustomFeatureCache:
@@ -45,10 +156,17 @@ class CustomFeatureCache:
     resolved_instruments: Optional[List[str]] = None
     # [惰性按需加载] 因子 parquet 文件元信息，未合并前 warehouse_df 为空 DataFrame
     factor_parquet_meta: Optional[Dict[str, dict]] = None
+    # 训练回退因子读穿 scratch 缓存；为空时保持原 Qlib 实时计算行为
+    scratch_store: Optional[object] = None
+    cache_start_time: Optional[str] = None
+    cache_end_time: Optional[str] = None
+    cache_ttl_days: float = 14.0
 
     @property
     def factor_names(self) -> List[str]:
-        """惰性模式下可用的因子名列表"""
+        """返回全部已声明因子名，保证缺失 warehouse 的因子仍可进入训练筛选。"""
+        if self.feature_order:
+            return list(self.feature_order)
         if self.factor_parquet_meta:
             return list(self.factor_parquet_meta.keys())
         return []
@@ -124,6 +242,139 @@ class CustomFeatureCache:
         series.name = factor_name
         return series
 
+    def _register_scratch_factor(self, name: str) -> None:
+        """把已缓存的因子注册为 parquet 因子，避免后续重复触发 Qlib 回退。
+
+        入参:
+            name: 已写入或已命中 scratch 的因子名。
+        边界:
+            仅修改当前进程内元信息，不改写正式 warehouse 元数据。
+        """
+        if self.factor_parquet_meta is None:
+            self.factor_parquet_meta = {}
+        self.factor_parquet_meta[name] = {
+            "files": [self.scratch_store.get_scratch_data_path(name)],
+            "has_value_col": True,
+            "value_col_name": "value",
+            "cache_source": "scratch",
+        }
+        self.qlib_feature_expr_map.pop(name, None)
+
+    def _load_or_build_qlib_fallback(
+        self,
+        names: List[str],
+        start_time=None,
+        end_time=None,
+    ) -> Dict[str, pd.Series]:
+        """读取或首次生成训练回退因子的 scratch 数据。
+
+        入参:
+            names: 需要解析的 Qlib 回退因子名。
+            start_time/end_time: 本次数据切片区间。
+        出参:
+            {因子名: Series}；失败项保持 Qlib 回退，不中断训练。
+        注意:
+            首次计算覆盖全局训练区间并写入 scratch；后续运行直接命中。
+        """
+        if not names or self.scratch_store is None:
+            return {}
+
+        requested = list(dict.fromkeys(names))
+        instruments = (
+            list(self.resolved_instruments)
+            if self.resolved_instruments is not None
+            else None
+        )
+        resolved: Dict[str, pd.Series] = {}
+        misses: List[str] = []
+
+        for name in requested:
+            expr = self.qlib_feature_expr_map.get(name)
+            if not expr:
+                continue
+            cached = self.scratch_store.load_training_cache(
+                name,
+                expr,
+                start_time,
+                end_time,
+                instruments=instruments,
+                freq=self.freq,
+                ttl_days=self.cache_ttl_days,
+            )
+            if cached is not None and not cached.empty and "value" in cached.columns:
+                resolved[name] = cached["value"].rename(name)
+                self._register_scratch_factor(name)
+                print(f"    [scratch 命中] {name}: {expr}")
+            else:
+                misses.append(name)
+
+        if not misses:
+            return resolved
+
+        compute_start = self.cache_start_time or start_time
+        compute_end = self.cache_end_time or end_time
+        if start_time and compute_start:
+            compute_start = min(
+                pd.Timestamp(str(compute_start)[:10]),
+                pd.Timestamp(str(start_time)[:10]),
+            ).strftime("%Y-%m-%d")
+        if end_time and compute_end:
+            compute_end = max(
+                pd.Timestamp(str(compute_end)[:10]),
+                pd.Timestamp(str(end_time)[:10]),
+            ).strftime("%Y-%m-%d")
+        if not compute_start or not compute_end:
+            return resolved
+
+        expr_map = {
+            name: self.qlib_feature_expr_map[name]
+            for name in misses
+            if name in self.qlib_feature_expr_map
+        }
+        if not expr_map:
+            return resolved
+        universe = instruments or resolve_instrument_codes(INSTRUMENTS)
+        computed = _compute_qlib_feature_series(
+            list(expr_map.keys()),
+            expr_map,
+            universe,
+            compute_start,
+            compute_end,
+            freq=self.freq,
+        )
+        for name, series in computed.items():
+            try:
+                self.scratch_store.save_training_cache_frame(
+                    name,
+                    series.to_frame("value"),
+                    expr_map[name],
+                    compute_start,
+                    compute_end,
+                    instruments=universe,
+                    freq=self.freq,
+                    ttl_days=self.cache_ttl_days,
+                )
+            except Exception as exc:
+                print(
+                    f"    [scratch 警告] {name} 缓存写入失败，本次回退 Qlib：{exc}"
+                )
+                continue
+            sliced = series
+            if start_time:
+                sliced = sliced[
+                    sliced.index.get_level_values("datetime") >= pd.Timestamp(start_time)
+                ]
+            if end_time:
+                sliced = sliced[
+                    sliced.index.get_level_values("datetime") <= pd.Timestamp(end_time)
+                ]
+            if sliced.empty:
+                continue
+            self._register_scratch_factor(name)
+            print(f"    [scratch 写入] {name}: {expr_map[name]}")
+            resolved[name] = sliced.rename(name)
+        return resolved
+
     def get_warehouse_df(
         self,
         selected_names: Optional[List[str]] = None,
@@ -144,8 +395,8 @@ class CustomFeatureCache:
                 df = df.loc[start_ts:end_ts]
             return df
 
-        # 从 parquet 按需加载
-        if not self.factor_parquet_meta:
+        # 从 parquet 或训练 scratch 按需加载
+        if not self.factor_parquet_meta and not self.qlib_feature_expr_map:
             return pd.DataFrame()
 
         # 准备股票过滤集合
@@ -154,11 +405,18 @@ class CustomFeatureCache:
             instr_set = {str(inst).lower() for inst in self.resolved_instruments}
 
         # 确定要加载的因子列表
-        meta_items = list(self.factor_parquet_meta.items())
-        if selected_names is not None:
-            meta_items = [(n, m) for n, m in meta_items if n in selected_names]
-            if not meta_items:
-                return pd.DataFrame()
+        requested_names = list(
+            dict.fromkeys(
+                selected_names
+                or self.feature_order
+                or (list(self.factor_parquet_meta.keys()) if self.factor_parquet_meta else [])
+            )
+        )
+        meta_items = [
+            (name, self.factor_parquet_meta[name])
+            for name in requested_names
+            if self.factor_parquet_meta and name in self.factor_parquet_meta
+        ]
 
         # 按需加载每个因子
         series_list = []
@@ -168,6 +426,22 @@ class CustomFeatureCache:
             )
             if s is not None and not s.empty:
                 series_list.append(s)
+
+        # warehouse 缺失因子优先复用 scratch；首次使用时批量计算并落盘。
+        fallback_names = [
+            name
+            for name in requested_names
+            if (not self.factor_parquet_meta or name not in self.factor_parquet_meta)
+            and name in self.qlib_feature_expr_map
+        ]
+        if fallback_names:
+            fallback_series = self._load_or_build_qlib_fallback(
+                fallback_names, start_time=start_time, end_time=end_time
+            )
+            for name in fallback_names:
+                s = fallback_series.get(name)
+                if s is not None and not s.empty:
+                    series_list.append(s)
 
         if not series_list:
             return pd.DataFrame()
@@ -622,6 +896,7 @@ def build_custom_feature_cache(
     if not warehouse_df.empty:
         warehouse_df = warehouse_df.sort_index()
 
+    scratch_store = _get_training_scratch_store()
     return CustomFeatureCache(
         warehouse_df=warehouse_df,
         qlib_feature_expr_map=qlib_feature_expr_map,
@@ -631,6 +906,9 @@ def build_custom_feature_cache(
         feature_order=feature_order,
         resolved_instruments=resolved_instruments,
         factor_parquet_meta=factor_parquet_meta_out,
+        scratch_store=scratch_store,
+        cache_start_time=start_time,
+        cache_end_time=end_time,
     )
 
 

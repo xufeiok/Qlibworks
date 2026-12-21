@@ -15,6 +15,7 @@ factor_stats.py 负责"统计核心"（IC/ICIR/相关/三关/候选池）。统�
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,125 @@ from typing import Optional
 import pandas as pd
 
 logger = logging.getLogger("deep_eval")
+
+_DEEP_CACHE_VERSION = "deep_eval_cache_v1"
+
+
+def _deep_cache_root() -> Path:
+    """返回深评标签/暴露持久化缓存目录。"""
+    return Path(__file__).resolve().parents[3] / "factor_data" / "mining" / "cache" / "deep_eval"
+
+
+def _condition_cache_key(
+    *,
+    qlib_data_dir: Path,
+    pool: str,
+    start_time: str,
+    end_time: str,
+    horizon: int,
+    filter_enabled: bool,
+) -> str:
+    """构造深评条件缓存键；覆盖股票池、区间、周期、过滤开关与 Qlib 数据版本。"""
+    from .factor_stats import qlib_source_signature
+
+    source_sig = qlib_source_signature(Path(qlib_data_dir), str(pool))
+    payload = "|".join([
+        _DEEP_CACHE_VERSION,
+        str(pool),
+        str(start_time)[:10],
+        str(end_time)[:10],
+        str(int(horizon)),
+        "1" if filter_enabled else "0",
+        source_sig,
+    ])
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+
+
+def _cache_file(kind: str, horizon: int, key: str) -> Path:
+    """返回深评标签或暴露缓存文件路径。"""
+    prefix = "label" if kind == "label" else "aux"
+    return _deep_cache_root() / f"deep_{prefix}_h{int(horizon)}_{key}.parquet"
+
+
+def _read_cache_frame(
+    path: Path,
+    log: Optional[logging.Logger] = None,
+    expected_index: Optional[pd.Index] = None,
+) -> Optional[pd.DataFrame]:
+    """读取深评缓存；损坏或索引不匹配时返回 None 并回退重算。"""
+    if not path.exists():
+        return None
+    try:
+        frame = pd.read_parquet(path)
+        if frame is None or frame.empty:
+            return None
+        if expected_index is not None and not frame.index.equals(expected_index):
+            if log:
+                log.warning(f"[缓存] {path.name} 索引与当前标签不一致，丢弃重算")
+            return None
+        return frame
+    except Exception as exc:
+        if log:
+            log.warning(f"[缓存] {path.name} 读取失败，丢弃重算: {exc}")
+        return None
+
+
+def _write_cache_frame(
+    frame: pd.DataFrame,
+    path: Path,
+    log: Optional[logging.Logger] = None,
+) -> None:
+    """原子写入深评缓存；写失败不影响本次结果。"""
+    try:
+        from .factor_store import _atomic_write_parquet
+
+        _atomic_write_parquet(frame, path, compression="zstd")
+    except Exception as exc:
+        if log:
+            log.warning(f"[缓存] {path.name} 写入失败（不影响本次结果）: {exc}")
+
+
+def build_label_spec(horizon: int) -> tuple[str, str]:
+    """按持有期构造标签表达式与标签名。
+
+    入参:
+        horizon: 持有交易日数，例如 5 或 20。
+    出参:
+        (qlib 标签表达式, 标签列名)。
+    注意:
+        5 日标签直接复用 pipeline_config 的单一事实源，避免字符串漂移；
+        其他周期采用同一 T+1 开盘买入口径。
+    """
+    h = max(int(horizon or 5), 1)
+    if h == 5:
+        from qlworks.pipeline_config import LABEL_EXPR, LABEL_NAME
+        return LABEL_EXPR, LABEL_NAME
+    return f"Ref($close, -{h}) / Ref($open, -1) - 1", f"LABEL_{h}D"
+
+
+def factor_label_horizon(factor: dict) -> int:
+    """从因子定义中读取标签周期，缺省为 5 日。
+
+    入参:
+        factor: 因子库或挖掘队列条目。
+    出参:
+        正整数标签周期。
+    说明:
+        优先读取显式 label_horizon，其次 mining_meta，再其次 parameters，
+        兼容旧队列没有该字段的情况。
+    """
+    for value in (
+        factor.get("label_horizon"),
+        (factor.get("mining_meta") or {}).get("label_horizon"),
+        (factor.get("parameters") or {}).get("label_horizon"),
+    ):
+        try:
+            h = int(value)
+        except (TypeError, ValueError):
+            continue
+        if h > 0:
+            return h
+    return 5
 
 
 def meta_val(meta: dict, key: str, default=None):
@@ -136,8 +256,15 @@ def enrich_with_extra_fields(df: pd.DataFrame, start_time, end_time,
     try:
         import qlib
         from qlib.config import REG_CN
+        from qlib.config import C as _QCLIB_CONFIG
         from qlib.data import D
-        qlib.init(provider_uri=str(qlib_data_dir), region=REG_CN, mute_warning=True)
+        qlib.init(
+            provider_uri=str(qlib_data_dir),
+            region=REG_CN,
+            joblib_backend="threading",
+            mute_warning=True,
+        )
+        _QCLIB_CONFIG.dataloader_workers = 1
 
         fields = ["$circ_mv", "$sw_l1"]
         col_names = ["circ_mv", "sw_l1"]
@@ -204,7 +331,7 @@ def enrich_with_extra_fields(df: pd.DataFrame, start_time, end_time,
                             if df.index.names != alt_extra.index.names:
                                 alt_extra = alt_extra.swaplevel()
                             alt_extra = alt_extra.reindex(df.index)
-                            df["sw_l1"] = alt_extra[alt_fields[0]] if False else alt_extra.iloc[:, 0]
+                            df["sw_l1"] = alt_extra.iloc[:, 0]
                             n_valid_ind = int(df["sw_l1"].notna().sum())
                             ind_ok = n_valid_ind > len(df) * 0.1
                             is_numeric_ind = False
@@ -244,13 +371,18 @@ def enrich_with_extra_fields(df: pd.DataFrame, start_time, end_time,
                sw.l1_name AS sw_l1
         FROM daily_prices p
         LEFT JOIN daily_indicators i ON p.ts_code=i.ts_code AND p.trade_date=i.trade_date
-        LEFT JOIN sw_industry_members sw ON p.ts_code=sw.ts_code
+        LEFT JOIN sw_industry_members sw
+          ON p.ts_code=sw.ts_code
+         AND toDate(sw.in_date) <= toDate(p.trade_date)
+         AND (sw.out_date IS NULL
+              OR toString(sw.out_date) IN ('', '1970-01-01', '0000-00-00')
+              OR toDate(sw.out_date) >= toDate(p.trade_date))
         WHERE p.trade_date>='{start_time}' AND p.trade_date<='{end_time}'
-        ORDER BY p.ts_code, p.trade_date"""
+        ORDER BY p.ts_code, p.trade_date, sw.in_date"""
         raw = api.query(ch_sql)
         if raw is not None and not raw.empty:
             raw["datetime"] = pd.to_datetime(raw["datetime"])
-            raw = raw.drop_duplicates(subset=["instrument", "datetime"])
+            raw = raw.drop_duplicates(subset=["instrument", "datetime"], keep="last")
             raw = raw.set_index(["instrument", "datetime"])
             raw = raw.reindex(df.index)
             ch_has_sw = "sw_l1" in raw.columns and raw["sw_l1"].notna().any()
@@ -274,6 +406,62 @@ def enrich_with_extra_fields(df: pd.DataFrame, start_time, end_time,
     return df
 
 
+def _load_aux_frame(index: pd.Index, start_time, end_time,
+                    qlib_data_dir: Path,
+                    log: Optional[logging.Logger] = None) -> pd.DataFrame:
+    """按完整标签索引一次性加载深评辅助字段。
+
+    入参:
+        index: 目标 (instrument, datetime) MultiIndex。
+        start_time/end_time: 评估区间。
+        qlib_data_dir: Qlib 数据目录。
+    出参:
+        含 circ_mv、sw_l1、volume、change_pct 的 DataFrame（按需尽力加载）。
+    说明:
+        同一 horizon 的所有因子共享同一份标签索引，因此只加载一次，避免
+        N 个因子重复拉取 Qlib / ClickHouse 暴露字段。
+    """
+    base = pd.DataFrame(index=index)
+    base = enrich_with_extra_fields(base, start_time, end_time, qlib_data_dir, log)
+    try:
+        import qlib as _q
+        from qlib.config import REG_CN as _REG_CN
+        from qlib.config import C as _QCLIB_CONFIG
+        from qlib.data import D as _D
+
+        _q.init(
+            provider_uri=str(qlib_data_dir),
+            region=_REG_CN,
+            joblib_backend="threading",
+            mute_warning=True,
+        )
+        _QCLIB_CONFIG.dataloader_workers = 1
+        instruments = index.get_level_values("instrument").unique().tolist()
+        extra = _D.features(
+            instruments,
+            ["$volume", "Ref($close, 1) / $close - 1"],
+            str(start_time)[:10],
+            str(end_time)[:10],
+        )
+        if extra is not None and not extra.empty:
+            if isinstance(extra.columns, pd.MultiIndex):
+                extra.columns = extra.columns.droplevel(1)
+            extra = extra.rename(columns={
+                "$volume": "volume",
+                "Ref($close, 1) / $close - 1": "change_pct",
+            })
+            if extra.index.names != base.index.names:
+                extra = extra.swaplevel()
+            extra = extra.reindex(base.index)
+            for col in ("volume", "change_pct"):
+                if col in extra.columns:
+                    base[col] = extra[col]
+    except Exception as exc:
+        if log:
+            log.warning(f"[数据质量] volume/change_pct 批量加载失败: {exc}")
+    return base
+
+
 def evaluate_factor_list(
     factors: list[dict],
     *,
@@ -282,6 +470,7 @@ def evaluate_factor_list(
     pool: str = "main_board",
     recompute: bool = False,
     walk_forward: bool = False,
+    report_extras: bool = True,
     qlib_data_dir: Path,
     instruments_dir: Path,
     log: Optional[logging.Logger] = None,
@@ -294,6 +483,8 @@ def evaluate_factor_list(
         pool: 股票池（默认 main_board，与训练端对齐）
         recompute: 强制从 ClickHouse 重算（否则仓库优先）
         walk_forward: 启用 Walk-Forward 滚动外推验证
+        report_extras: 是否计算报告专用的稳健性/持有期/统计检验附加项；
+            准入模式可关闭，不改变 IC/ICIR/评分和准入结果
         qlib_data_dir: qlib 数据目录
         instruments_dir: instruments 目录
 
@@ -305,7 +496,7 @@ def evaluate_factor_list(
     from dataclasses import replace
     from qlworks.evaluation.runner import FactorEvaluator
     from qlworks.config import QLIB_DATA_DIR
-    from qlworks.pipeline_config import FILTER_LIMIT_UPDOWN, FILTER_SUSPENDED
+    from qlworks.pipeline_config import FILTER_LIMIT_UPDOWN, filter_df_by_instrument_periods
 
     if qlib_data_dir is None:
         qlib_data_dir = QLIB_DATA_DIR
@@ -313,31 +504,70 @@ def evaluate_factor_list(
         instruments_dir = qlib_data_dir / "instruments"
 
     store = FactorStore()
-    config = replace(DEFAULT_CONFIG, instruments=pool, start_time=start_time, end_time=end_time)
-    evaluator = FactorEvaluator(config)
+    base_config = replace(
+        DEFAULT_CONFIG,
+        instruments=pool,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    evaluators: dict[int, FactorEvaluator] = {}
+    label_cache: dict[int, Optional[pd.DataFrame]] = {}
+    aux_cache: dict[int, Optional[pd.DataFrame]] = {}
     results = []
     pool_stocks = load_pool_stocks(pool, instruments_dir, log)
 
     for i, f in enumerate(factors, 1):
         name = f["name"]
         expr = f["expr"]
+        horizon = factor_label_horizon(f)
+        label_expr, label_name = build_label_spec(horizon)
+        if horizon not in evaluators:
+            config_h = replace(
+                DEFAULT_CONFIG,
+                instruments=pool,
+                start_time=start_time,
+                end_time=end_time,
+                label_expr=label_expr,
+                label_name=label_name,
+                label_horizon=horizon,
+            )
+            evaluators[horizon] = FactorEvaluator(config_h)
+        evaluator = evaluators[horizon]
+        config = evaluator.config
         log.info(f"\n[{i}/{len(factors)}] {name}")
 
         try:
-            # [Citadel Alpha Lab] 仓库优先
-            if recompute or not store.get_warehouse_meta(name):
-                duckdb_expr = f.get("duckdb_expr", "")
-                log.info(f"{name} 仓库无数据或强制重算，从 ClickHouse 计算...")
-                store.compute_to_warehouse(name, expr, start_time, end_time,
-                                           duckdb_expr=duckdb_expr)
+            # [Citadel Alpha Lab] 正式仓库优先；缺失或未批准保留时只在 scratch 计算。
+            warehouse_meta = store.get_warehouse_meta(name)
+            wh_start = meta_val(warehouse_meta, "first_date", "") if warehouse_meta else ""
+            wh_end = meta_val(warehouse_meta, "last_date", "") if warehouse_meta else ""
+            official_available = (
+                not recompute
+                and store.has_warehouse_data(name, start_time, end_time)
+            )
+            duckdb_expr = f.get("duckdb_expr", "")
+            if official_available:
+                total_rows_val = (
+                    meta_val(warehouse_meta, "total_records", 0)
+                    or meta_val(warehouse_meta, "total_rows", 0)
+                )
+                log.info(f"{name} 从正式仓库读取 ({wh_start} ~ {wh_end}, {total_rows_val:,} 行)")
+                df = store.load_from_warehouse(name, start_time, end_time)
+                storage_source = "warehouse"
             else:
-                warehouse_meta = store.get_warehouse_meta(name)
-                wh_start = meta_val(warehouse_meta, "first_date", "")
-                wh_end = meta_val(warehouse_meta, "last_date", "")
-                total_rows_val = meta_val(warehouse_meta, "total_records", 0) or meta_val(warehouse_meta, "total_rows", 0)
-                log.info(f"{name} 从仓库读取 ({wh_start} ~ {wh_end}, {total_rows_val:,} 行)")
-
-            df = store.load_from_warehouse(name, start_time, end_time)
+                reason = (
+                    "强制重算" if recompute
+                    else "正式仓库缺失、未保留数据或日期覆盖不足"
+                )
+                log.info(f"{name} {reason}，写入深评临时区 scratch 计算...")
+                store.compute_to_scratch(
+                    name, expr, start_time, end_time,
+                    duckdb_expr=duckdb_expr,
+                    semantic_meta=f,
+                    force=bool(recompute),
+                )
+                df = store.load_from_scratch(name, start_time, end_time)
+                storage_source = "scratch"
             if df is None or df.empty:
                 log.warning(f"{name} 无数据，跳过")
                 continue
@@ -347,6 +577,10 @@ def evaluate_factor_list(
             if pool_stocks:
                 n_before = len(df)
                 df = df[df.index.get_level_values("instrument").isin(pool_stocks)]
+                df = filter_df_by_instrument_periods(
+                    df, instruments=pool,
+                    start_time=start_time, end_time=end_time,
+                )
                 log.info(f"[股票池] {pool} 过滤: {n_before:,} → {len(df):,} 行 "
                          f"({df.index.get_level_values('instrument').nunique()} 只)")
                 if df.empty:
@@ -354,69 +588,106 @@ def evaluate_factor_list(
                     continue
 
             # 标签合并
-            df_label = evaluator._load_labels(start_time, end_time)
+            if horizon not in label_cache:
+                label_col = evaluator.config.label_name
+                cond_key = _condition_cache_key(
+                    qlib_data_dir=qlib_data_dir,
+                    pool=pool,
+                    start_time=start_time,
+                    end_time=end_time,
+                    horizon=horizon,
+                    filter_enabled=bool(FILTER_LIMIT_UPDOWN),
+                )
+                label_path = _cache_file("label", horizon, cond_key)
+                df_label = _read_cache_frame(label_path, log=log)
+                if df_label is not None and label_col not in df_label.columns:
+                    df_label = None
+                if df_label is None:
+                    df_label = evaluator._load_labels(start_time, end_time)
+                    if df_label is not None and FILTER_LIMIT_UPDOWN:
+                        from qlworks.factors.filter_utils import filter_untradeable_labels
+
+                        if label_col in df_label.columns:
+                            inst_list = (
+                                df_label.index.get_level_values("instrument").unique().tolist()
+                            )
+                            try:
+                                label_clean = filter_untradeable_labels(
+                                    df_label[[label_col]].copy(),
+                                    inst_list,
+                                    str(start_time)[:10],
+                                    str(end_time)[:10],
+                                    horizon=horizon,
+                                )
+                                if label_clean is None or label_clean.empty:
+                                    raise RuntimeError("过滤结果为空")
+                                df_label = label_clean
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"标签可交易性过滤失败（horizon={horizon}）: {exc}"
+                                ) from exc
+                    if df_label is not None and label_col in df_label.columns:
+                        _write_cache_frame(df_label[[label_col]], label_path, log=log)
+                else:
+                    log.info(f"[缓存] 深评标签命中 horizon={horizon}: {label_path.name}")
+                label_cache[horizon] = df_label
+                if df_label is not None and not df_label.empty:
+                    aux_path = _cache_file("aux", horizon, cond_key)
+                    aux = _read_cache_frame(
+                        aux_path, log=log, expected_index=df_label.index
+                    )
+                    if aux is None:
+                        aux = _load_aux_frame(
+                            df_label.index, start_time, end_time, qlib_data_dir, log
+                        )
+                        if aux is not None and not aux.empty:
+                            _write_cache_frame(aux, aux_path, log=log)
+                    else:
+                        log.info(f"[缓存] 深评暴露命中 horizon={horizon}: {aux_path.name}")
+                    aux_cache[horizon] = aux
+                else:
+                    aux_cache[horizon] = None
+            df_label = label_cache[horizon]
             if df_label is not None:
                 df = df.join(df_label, how="inner")
 
-            # [数据质量] 标签可交易性过滤（涨跌停/一字板/停牌样本标签置 NaN）
-            if FILTER_LIMIT_UPDOWN:
-                from qlworks.factors.filter_utils import filter_untradeable_labels
-                label_col = evaluator.config.label_name
-                if label_col in df.columns:
-                    inst_list = df.index.get_level_values("instrument").unique().tolist()
-                    label_clean = filter_untradeable_labels(
-                        df[[label_col]].copy(), inst_list,
-                        str(start_time)[:10], str(end_time)[:10],
-                    )
-                    if label_clean is not None:
-                        df[label_col] = label_clean[label_col]
-
-            # [数据质量] volume / change_pct 补充（使 filter_ashare_constraints 生效）
-            if FILTER_SUSPENDED or evaluator.config.limit_up_pct is not None:
-                try:
-                    import qlib as _q
-                    from qlib.config import REG_CN as _REG_CN
-                    from qlib.data import D as _D
-                    if not evaluator._qinited:
-                        _q.init(provider_uri=str(qlib_data_dir), region=_REG_CN)
-                        evaluator._qinited = True
-                    inst_list = df.index.get_level_values("instrument").unique().tolist()
-                    _extra = _D.features(
-                        inst_list,
-                        ["$volume", "Ref($close, 1) / $close - 1"],
-                        str(start_time)[:10], str(end_time)[:10],
-                    )
-                    if _extra is not None and not _extra.empty:
-                        if isinstance(_extra.columns, pd.MultiIndex):
-                            _extra.columns = _extra.columns.droplevel(1)
-                        _extra = _extra.rename(columns={
-                            "$volume": "volume",
-                            "Ref($close, 1) / $close - 1": "change_pct",
-                        })
-                        if df.index.names != _extra.index.names:
-                            _extra = _extra.swaplevel()
-                        df["volume"] = _extra["volume"]
-                        df["change_pct"] = _extra["change_pct"]
-                except Exception as _e:
-                    log.warning(f"[数据质量] volume/change_pct 加载失败（{_e}），涨跌停/停牌过滤保持不生效")
-
-            # mkt_cap + industry（场景压力测试/控制变量对冲必需）
-            df = enrich_with_extra_fields(df, start_time, end_time, qlib_data_dir, log)
+            # 复用同 horizon 的辅助字段，避免每个因子重复拉取暴露与交易性数据。
+            aux = aux_cache.get(horizon)
+            if aux is not None:
+                aux_view = aux.reindex(df.index)
+                for col in ("circ_mv", "sw_l1", "volume", "change_pct"):
+                    if col in aux_view.columns:
+                        df[col] = aux_view[col]
+            else:
+                df = enrich_with_extra_fields(df, start_time, end_time, qlib_data_dir, log)
 
             # [AQR] 完整评测流水线
             if walk_forward:
                 result = evaluator.walk_forward_evaluate(
                     name, df.reset_index(),
                     config_override={"category": f.get("category", "satellite")},
+                    report_extras=report_extras,
                 )
             else:
                 result = evaluator.evaluate(
                     name, df.reset_index(),
                     category=f.get("category", "satellite"),
+                    report_extras=report_extras,
                 )
             q = result["qual_result"]
+            try:
+                meta_patch = {"evaluation_tier": q.get("tier", "")}
+                if storage_source == "scratch":
+                    store.inject_scratch_meta(name, meta_patch)
+                else:
+                    store.inject_warehouse_meta(name, meta_patch)
+            except Exception as exc:
+                log.warning(f"[仓库元数据] {name} 深评等级回写失败: {exc}")
             icon = {"core": "[OK]", "satellite": "[~]", "archive": "[ ]"}.get(q["tier"], "[ ]")
-            cur_meta = store.get_warehouse_meta(name) or {}
+            cur_meta = (
+                store.get_scratch_meta(name) if storage_source == "scratch"
+                else store.get_warehouse_meta(name)
+            ) or {}
             total_str = meta_val(cur_meta, "total_records", 0) or meta_val(cur_meta, "total_rows", 0)
             if total_str:
                 total_str = f"{total_str:,}"
@@ -432,11 +703,13 @@ def evaluate_factor_list(
                 "ic_mean": result["ic_stats"].get("ic_mean"),
                 "icir_nw": result["ic_stats"].get("icir_nw") or result["ic_stats"].get("icir"),
                 "factor_info": f,
+                "label_horizon": horizon,
+                "storage_source": storage_source,
             })
         except Exception as e:
             print(f"  [X] {name} 失败: {e}")
             import traceback
             traceback.print_exc()
 
-    print(f"\n完成! 报告: {config.report_dir}")
+    print(f"\n完成! 报告: {base_config.report_dir}")
     return results

@@ -24,6 +24,7 @@ factor_registry.py — 因子注册表查询模块（Registry）
 """
 
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -31,6 +32,123 @@ DEFAULT_REGISTRY_PATH = (
     Path(__file__).resolve().parents[3]
     / "factor_data" / "registry" / "registry.json"
 )
+
+
+def refresh_registry_meta(
+    registry: dict,
+    *,
+    asset_families: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """按实际因子资产刷新 registry.json 的 meta 计数与更新时间。
+
+    入参:
+        registry: registry.json 内容（就地更新 meta 并返回）。
+        asset_families: 统一资产目录 factor_assets 的 {因子名: 家族}；None 时回退用
+            registry.factors 的条目计数（旧口径，仅在无资产目录时使用）。
+        now: 统计时间；None 时取当前时间。
+    出参:
+        更新后的 meta 字典。
+    说明:
+        计数口径 = 实际资产条目数（不是 warehouse 目录数、也不是历史评测条目数）；
+        family_count 直接按资产的家族字段分组，家族缺失记 unknown。
+    """
+    if asset_families is None:
+        fam_of: dict = {}
+        for entry in registry.get("factors") or []:
+            if isinstance(entry, dict) and entry.get("name"):
+                fam_of[entry["name"]] = entry.get("family") or "unknown"
+        for family, names in (registry.get("family_map") or {}).items():
+            for name in names or []:
+                fam_of.setdefault(name, family)
+        source = "registry.factors"
+    else:
+        fam_of = {
+            str(name): (str(family) if family else "unknown")
+            for name, family in asset_families.items()
+            if name
+        }
+        source = "factor_assets"
+
+    family_count: dict = {}
+    for family in fam_of.values():
+        family_count[family] = family_count.get(family, 0) + 1
+
+    meta = dict(registry.get("meta") or {})
+    meta.setdefault("description", "Qlibworks 因子注册表（factor registry）")
+    meta["updated_at"] = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    meta["warehouse_factor_count"] = len(fam_of)
+    meta["family_count"] = dict(sorted(family_count.items()))
+    meta["count_source"] = source
+    registry["meta"] = meta
+    return meta
+
+
+def reconcile_registry_entries(
+    registry: dict,
+    asset_families: dict,
+    *,
+    now: Optional[datetime] = None,
+) -> dict:
+    """按 factor_assets 重建 registry.json 的 factors / family_map 并刷新 meta。
+
+    入参:
+        registry: registry.json 内容（就地更新并返回）。
+        asset_families: 统一资产目录 factor_assets 的 {因子名: 家族}（唯一事实源）。
+        now: 统计时间；None 时取当前时间。
+    出参:
+        更新后的 registry 字典。
+    说明:
+        - 因子全集以 asset_families 为准，保证 factors / family_map / meta 同源；
+        - 保留既有同 name 条目的评测字段（tier / version_history / ic_mean 等），
+          家族字段统一由资产目录覆盖，缺失记 unknown；
+        - 不在资产目录中的历史评测条目会被清理，避免出现 factors 条数与
+          meta.warehouse_factor_count 矛盾的分裂口径。
+    """
+    existing: dict[str, dict] = {}
+    for entry in registry.get("factors") or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            existing[str(entry["name"])] = dict(entry)
+
+    normalized = {
+        str(name): (str(family) if family else "unknown")
+        for name, family in (asset_families or {}).items()
+        if name
+    }
+    factors: list[dict] = []
+    family_map: dict[str, list[str]] = {}
+    for name in sorted(normalized):
+        family = normalized[name]
+        entry = existing.get(name, {"name": name})
+        entry["name"] = name
+        entry["family"] = family
+        entry.setdefault("lifecycle_stage", "active")
+        factors.append(entry)
+        family_map.setdefault(family, []).append(name)
+
+    registry["factors"] = factors
+    registry["family_map"] = {
+        fam: sorted(names) for fam, names in sorted(family_map.items())
+    }
+    refresh_registry_meta(registry, asset_families=normalized, now=now)
+    return registry
+
+
+def _asset_names_from_catalog(root: Path) -> Optional[dict]:
+    """读取统一资产目录的 {因子名: 家族}；目录库不存在时返回 None（不创建库）。"""
+    db_path = root / "factor_data" / "mining" / "trials.db"
+    if not db_path.exists():
+        return None
+    try:
+        from qlworks.asset_catalog import FactorAssetCatalog
+
+        with FactorAssetCatalog(db_path=db_path, root=root) as catalog:
+            return {
+                asset["name"]: asset.get("family") or "unknown"
+                for asset in catalog.list_assets()
+            }
+    except Exception:
+        return None
 
 
 class FactorRegistry:

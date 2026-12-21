@@ -1,0 +1,278 @@
+{
+  "_meta": {
+    "set_version": "mining_admitted_h5",
+    "horizon": "h5",
+    "count": 7,
+    "updated_at": "2026-12-21T22:13:42",
+    "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
+    "audited_only": true,
+    "audit_registry_updated_at": "2026-12-21T22:13:42",
+    "audit_registry_oos_end": "2026-12-11",
+    "audit_skipped": [],
+    "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
+  },
+  "factors": [
+    {
+      "name": "M_142835C4",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": -5.834,
+      "expression": "Std(($low / $high), 10)",
+      "meaning": "自动生成表达式：Std(($low / $high), 10)",
+      "admitted_at": "2026-12-20T17:03:21",
+      "_metrics": {
+        "ic_mean": -0.05681,
+        "icir_nw": -5.834
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.013711245995521119,
+        "resid_keep": 0.9576500316185594,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8885791813856359,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.5418,
+        "oos_status": "通过",
+        "oos_ic": -0.07624,
+        "oos_icir_nw": -5.7042,
+        "oos_t_nw": -11.029,
+        "oos_decay": 1.342,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.542)"
+        ],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_628D1775",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": -5.6165,
+      "expression": "($circ_mv / Min($circ_mv, 5))",
+      "meaning": "自动生成表达式：($circ_mv / Min($circ_mv, 5))",
+      "admitted_at": "2026-12-20T16:36:29",
+      "_metrics": {
+        "ic_mean": -0.042667,
+        "icir_nw": -5.6165
+      },
+      "audit": {
+        "status": "通过",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.005114399521495635,
+        "resid_keep": 0.9757671152271887,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8670804966614151,
+        "homogeneity_level": "ok",
+        "max_abs_corr": 0.4349,
+        "oos_status": "通过",
+        "oos_ic": -0.044279,
+        "oos_icir_nw": -5.7456,
+        "oos_t_nw": -11.109,
+        "oos_decay": 1.0378,
+        "red_flags": [],
+        "warn_flags": [],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_1B93B642",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": -5.012,
+      "expression": "($amount / Min($circ_mv, 20))",
+      "meaning": "自动生成表达式：($amount / Min($circ_mv, 20))",
+      "admitted_at": "2026-12-20T16:38:01",
+      "_metrics": {
+        "ic_mean": -0.059494,
+        "icir_nw": -5.012
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.016033062611583285,
+        "resid_keep": 0.9635374604642387,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8081407135964729,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.6576,
+        "oos_status": "通过",
+        "oos_ic": -0.083385,
+        "oos_icir_nw": -5.9751,
+        "oos_t_nw": -11.552,
+        "oos_decay": 1.4016,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.658)"
+        ],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_430D2BC5",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 40,
+      "latest_icir": -4.9673,
+      "expression": "(Log($amount) + Abs(Log($amount)))",
+      "meaning": "自动生成表达式：(Log($amount) + Abs(Log($amount)))",
+      "admitted_at": "2026-12-20T17:18:18",
+      "_metrics": {
+        "ic_mean": -0.063179,
+        "icir_nw": -4.9673
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.08544472883233262,
+        "resid_keep": 0.8806566911483399,
+        "orthogonality_ok": true,
+        "indmv_keep": 1.4820214471228814,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.5184,
+        "oos_status": "通过",
+        "oos_ic": -0.048464,
+        "oos_icir_nw": -4.7206,
+        "oos_t_nw": -9.127,
+        "oos_decay": 0.7671,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.518)"
+        ],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_9CDB87CA",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "positive",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": 4.6512,
+      "expression": "Log(Min(($low / $close), 60))",
+      "meaning": "自动生成表达式：Log(Min(($low / $close), 60))",
+      "admitted_at": "2026-12-20T17:42:24",
+      "_metrics": {
+        "ic_mean": 0.053589,
+        "icir_nw": 4.6512
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.02553180017473136,
+        "resid_keep": 0.9231213302272183,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.881090237234142,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.5147,
+        "oos_status": "通过",
+        "oos_ic": 0.073816,
+        "oos_icir_nw": 4.6736,
+        "oos_t_nw": 9.036,
+        "oos_decay": 1.3774,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.515)"
+        ],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_4BE77079",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 5,
+      "latest_icir": -3.7667,
+      "expression": "($close - $low)",
+      "meaning": "自动生成表达式：($close - $low)",
+      "admitted_at": "2026-12-20T17:04:32",
+      "_metrics": {
+        "ic_mean": -0.048388,
+        "icir_nw": -3.7667
+      },
+      "audit": {
+        "status": "通过",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.2867444757710587,
+        "resid_keep": 0.7886993457054376,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.8703771838159469,
+        "homogeneity_level": "ok",
+        "max_abs_corr": 0.4349,
+        "oos_status": "通过",
+        "oos_ic": -0.050146,
+        "oos_icir_nw": -4.9572,
+        "oos_t_nw": -9.584,
+        "oos_decay": 1.0363,
+        "red_flags": [],
+        "warn_flags": [],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    },
+    {
+      "name": "M_C01E620B",
+      "category": "momentum_price",
+      "status": "admitted",
+      "tier": "satellite",
+      "direction": "negative",
+      "label_horizon": 5,
+      "suggested_rebalance_days": 60,
+      "latest_icir": -2.7945,
+      "expression": "Ref(Mean(($amount / $circ_mv), 250), 10)",
+      "meaning": "自动生成表达式：Ref(Mean(($amount / $circ_mv), 250), 10)",
+      "admitted_at": "2026-12-20T17:54:53",
+      "_metrics": {
+        "ic_mean": -0.031828,
+        "icir_nw": -2.7945
+      },
+      "audit": {
+        "status": "观察",
+        "pre_cutoff_gate_pass": true,
+        "price_ok": true,
+        "price_r2": 0.03671750954906492,
+        "resid_keep": 0.8908098962135883,
+        "orthogonality_ok": true,
+        "indmv_keep": 0.5557380090514284,
+        "homogeneity_level": "warn",
+        "max_abs_corr": 0.6576,
+        "oos_status": "通过",
+        "oos_ic": -0.053376,
+        "oos_icir_nw": -4.2374,
+        "oos_t_nw": -8.193,
+        "oos_decay": 1.677,
+        "red_flags": [],
+        "warn_flags": [
+          "同组相关偏高(最大|corr|=0.658)"
+        ],
+        "audited_at": "2026-12-21T22:13:42"
+      }
+    }
+  ]
+}

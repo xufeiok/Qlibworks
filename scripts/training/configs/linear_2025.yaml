@@ -20,6 +20,10 @@ factor_files:
   - sentiment_factors
   - other_factors
 factor_cache_names: []
+monitor_filter:
+  enabled: true
+  mode: active_only
+  keep_unmonitored: true
 
 # 预处理开关
 normalize_features: true

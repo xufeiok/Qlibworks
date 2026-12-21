@@ -21,10 +21,59 @@ from .factor_def import DataQualityReport
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import pandas as pd
 from .factor_def import QualificationThresholds, STRICT_THRESHOLDS, RELAXED_THRESHOLDS
+
+# 拒绝主失败原因分区优先级（与准入三关执行顺序一致：相关性 → 边际贡献 → 方向一致）
+_REJECTED_CHECK_PRIORITY = (
+    ("corr_check", "rejected_corr"),
+    ("marginal_check", "rejected_marginal"),
+    ("direction_check", "rejected_direction"),
+)
+
+
+def _check_failed(entry: dict, key: str) -> bool:
+    """判断条目某关检查是否确有失败记录（存在、显式 passed=False 且未标 skipped）。"""
+    check = entry.get(key)
+    if not isinstance(check, dict):
+        return False
+    if check.get("skipped"):
+        return False
+    return check.get("passed") is False
+
+
+def classify_rejected_entry(entry: dict) -> str:
+    """返回拒绝条目唯一的确定性主失败类别（corr / marginal / direction / other）。
+
+    多关同败时按 corr > marginal > direction 取首个失败项作为主原因，
+    未执行/跳过/无检查记录等归入 other，保证互斥分区不重复计数。
+    """
+    for key, stat_key in _REJECTED_CHECK_PRIORITY:
+        if _check_failed(entry, key):
+            return stat_key[len("rejected_"):]
+    return "other"
+
+
+def rejected_stats_breakdown(rejected: Sequence[dict]) -> dict:
+    """按确定性主失败原因统计 rejected 分区，保证四项之和 == rejected_total。
+
+    入参:
+        rejected: 候选池 rejected 列表。
+    出参:
+        {rejected_corr, rejected_marginal, rejected_direction, rejected_other, rejected_total}。
+    """
+    out = {
+        "rejected_corr": 0,
+        "rejected_marginal": 0,
+        "rejected_direction": 0,
+        "rejected_other": 0,
+        "rejected_total": len(rejected),
+    }
+    for entry in rejected:
+        out[f"rejected_{classify_rejected_entry(entry)}"] += 1
+    return out
 
 
 class CandidatePool:
@@ -43,33 +92,58 @@ class CandidatePool:
         self._pool_path = self.registry_dir / "candidate_pool.json"
         self._ensure_pool()
 
+    def _uses_catalog(self) -> bool:
+        """标准 registry 路径通过统一资产目录读写，临时目录保持文件模式。"""
+        path = self._pool_path.resolve()
+        return (
+            len(path.parts) >= 3
+            and tuple(path.parts[-3:]) == (
+                "factor_data", "registry", "candidate_pool.json",
+            )
+        )
+
     def _ensure_pool(self):
         if not self._pool_path.exists():
-            with open(self._pool_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "_meta": {
-                        "version": "2.0",
-                        "set_version": "v1",
-                        "description": "多因子准入候选池（Alpha Book）— 仅由 factor_screen.py --admit 四关检验写入，下游 train_tree-doubao.py 从此读取因子名单",
-                        "pipeline_note": "单一准入通道：evaluate() 只写 registry + qualified_factors 分档，不直接写候选池",
-                        "updated_at": str(datetime.now()),
-                        "admit_thresholds": {
-                            "max_correlation_existing": 0.70,
-                            "min_oos_icir": 0.5,
-                            "direction_consistency_required": True,
-                        },
+            payload = {
+                "_meta": {
+                    "version": "2.0",
+                    "set_version": "v1",
+                    "description": "多因子准入候选池（Alpha Book）— 仅由 factor_screen.py --admit 四关检验写入，下游 train_tree-doubao.py 从此读取因子名单",
+                    "pipeline_note": "单一准入通道：evaluate() 只写 registry + qualified_factors 分档，不直接写候选池",
+                    "updated_at": str(datetime.now()),
+                    "admit_thresholds": {
+                        "max_correlation_existing": 0.70,
+                        "min_oos_icir": 0.5,
+                        "direction_consistency_required": True,
                     },
-                    "factors": [],
-                    "rejected": [],
-                    "stats": {"total_candidates": 0, "admitted": 0,
-                              "rejected_corr": 0, "rejected_marginal": 0, "rejected_direction": 0},
-                }, f, ensure_ascii=False, indent=2)
+                },
+                "factors": [],
+                "rejected": [],
+                "stats": {"total_candidates": 0, "admitted": 0,
+                          "rejected_corr": 0, "rejected_marginal": 0, "rejected_direction": 0},
+            }
+            if self._uses_catalog():
+                from .factor_stats import save_candidate_pool
+
+                save_candidate_pool(payload, self._pool_path)
+            else:
+                with open(self._pool_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
 
     def _save(self, data: dict):
+        if self._uses_catalog():
+            from .factor_stats import save_candidate_pool
+
+            save_candidate_pool(data, self._pool_path)
+            return
         with open(self._pool_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
     def _load(self) -> dict:
+        if self._uses_catalog():
+            from .factor_stats import load_candidate_pool
+
+            return load_candidate_pool(self._pool_path, {})
         with open(self._pool_path, "r", encoding="utf-8") as f:
             return json.load(f)
 

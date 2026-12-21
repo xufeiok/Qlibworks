@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, sys_path)
 
 from qlworks.mining.ledger import Ledger
+from qlworks.evaluation.factor_stats import load_candidate_pool, save_candidate_pool
 
 NAME = "M_1F34B8C3"
 FP = "1f34b8c36b324f69"
@@ -29,7 +30,7 @@ bak = POOL.with_suffix(f".json.bak_{datetime.now():%Y%m%d_%H%M%S}")
 shutil.copy2(POOL, bak)
 print(f"候选池已备份 → {bak.name}")
 
-data = json.loads(POOL.read_text(encoding="utf-8"))
+data = load_candidate_pool(POOL, {})
 before = len(data.get("factors") or [])
 data["factors"] = [f for f in (data.get("factors") or []) if f.get("name") != NAME]
 removed = before - len(data["factors"])
@@ -61,7 +62,7 @@ stats["total_candidates"] = len(data["factors"])
 stats["admitted"] = sum(1 for f in data["factors"] if f.get("status") == "admitted")
 stats["retired"] = len(data["retired"])
 data["updated_at"] = datetime.now().isoformat(timespec="seconds")
-POOL.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+save_candidate_pool(data, POOL)
 print(f"候选池：移除 {removed} 条，剩 {len(data['factors'])} 条；retired 队列 {len(data['retired'])} 条")
 
 # 2) 账本回写

@@ -24,6 +24,10 @@ factor_cache_names: []
 # 因子集合（训练与选股唯一因子名单来源：候选池 JSON 或精选 CSV），
 # factor_files 仅提供表达式；缺名会直接报错，不再静默回退全量。
 factor_set: factor_data/factor_sets/custom_combo_v1.json
+monitor_filter:
+  enabled: true
+  mode: active_only
+  keep_unmonitored: true
 
 # 预处理开关（树模型：截面分位数化 + 不中性化）
 # [AQR修正] 树模型不推荐特征中性化：可通过特征交互自动学习行业/市值效应
