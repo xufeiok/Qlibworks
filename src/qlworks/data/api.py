@@ -578,12 +578,13 @@ class QuantDataAPI:
             )
         use_ann = FINANCIAL_USE_ANNOUNCEMENT_DATE if use_ann_date is None else use_ann_date
         
+        # 注意：stk_holdernumber / pledge_ratio / eps_forecast 在
+        # financial_indicators 表中不存在（ClickHouse code 47），已移除
         base_fields = [
             'ts_code', 'ann_date', 'end_date',
             'roe', 'roa', 'grossprofit_margin', 'netprofit_margin',
             'debt_to_assets', 'current_ratio', 'eps', 'ocfps',
-            'netprofit_yoy', 'dt_netprofit_yoy', 'basic_eps_yoy',
-            'tr_yoy', 'stk_holdernumber', 'pledge_ratio', 'eps_forecast'
+            'netprofit_yoy', 'dt_netprofit_yoy', 'basic_eps_yoy', 'tr_yoy'
         ]
         # 确保 ann_date 和 ts_code 总是被包含（用于日期处理和数据合并）
         if fields is None:
