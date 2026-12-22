@@ -5233,6 +5233,22 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_21356DBE": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5267331
+  },
   "M_2542ED5B": {
     "status": "metadata_only",
     "data_retained": false,
@@ -5272,6 +5288,24 @@
     "start_date": "",
     "end_date": "",
     "total_records": 0
+  },
+  "M_27AE9327": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2018-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 6039600
   },
   "M_2858500E": {
     "status": "metadata_only",
@@ -5578,6 +5612,22 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_592F40C2": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5267621
+  },
   "M_5BCEF98F": {
     "status": "ok",
     "data_retained": true,
@@ -5793,6 +5843,22 @@
     "end_date": "2026-12-11",
     "total_records": 5266156
   },
+  "M_7BB909F7": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5271168
+  },
   "M_7F77B5D7": {
     "status": "metadata_only",
     "data_retained": false,
@@ -5828,6 +5894,14 @@
     "total_records": 0
   },
   "M_83BED488": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "",
+    "end_date": "",
+    "total_records": 0
+  },
+  "M_85408DA9": {
     "status": "metadata_only",
     "data_retained": false,
     "years": [],
