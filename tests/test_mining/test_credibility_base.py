@@ -437,8 +437,8 @@ def test_marginal_contribution_isolates_horizon():
         warehouse_root=None,
         horizon=5,
     )
-    assert passed is True
-    assert "同周期" in detail
+    assert passed is False
+    assert "标签缺失" in detail
 
     passed2, detail2 = fs.check_marginal_contribution(
         "new20",

@@ -8,17 +8,19 @@
 """
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-sys.path.insert(0, r"E:\Quant\Qlibworks\src")
+ROOT = str(Path(__file__).resolve().parents[2])
+sys.path.insert(0, str(Path(ROOT) / "src"))
 from qlworks.mining import grammar as G
 from qlworks.mining.lite_eval import LiteEval
 
 N_INST = int(sys.argv[1]) if len(sys.argv) > 1 else 120
-ROOT = r"E:\Quant\Qlibworks"
+ROOT = str(Path(__file__).resolve().parents[2])
 TRUTH = json.load(open(rf"{ROOT}\factor_data\mining\truth_collect.json", encoding="utf-8"))
 
 # 档位与 |deep_icir|（来自账本 gate_json，已知的 17 条）

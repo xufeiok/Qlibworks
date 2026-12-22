@@ -5,11 +5,13 @@
 判定条件与 mine_factors.py 完全一致。
 """
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, r"E:\Quant\Qlibworks\src")
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 
 from qlworks.mining import grammar as G
 from qlworks.mining.lite_eval import LiteEval

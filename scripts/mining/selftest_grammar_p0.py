@@ -1,13 +1,16 @@
 """P0-3 回归验证：收紧后的量纲/嵌套/季频规则，既拦住废品又不过度误杀。
 
-用例分三组：
+用例分四组：
   A. 上一批放行的 6 条——看新规则各自落在哪
   B. 经典有效因子——必须全部通过（防过度收紧）
   C. 已知废品——必须全部被拒
+  D. 季频窗口的嵌套边界（防误杀/防绕过）
 """
 import sys
+from pathlib import Path
 
-sys.path.insert(0, r"E:\Quant\Qlibworks\src")
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 
 from qlworks.mining import grammar as G
 
@@ -57,8 +60,16 @@ good = [
     "Std(($close / Ref($close, 5)), 20)",
     "Mean($debt_to_assets, 60)",
     "($eps / $close)",
+    "Delta($close, 20)",
+    "WMA($close, 20)",
+    "Med($close, 20)",
+    "Resi($close, 20)",
+    "Rsquare($close, 20)",
+    "Power($close, 2)",
+    "Greater($close, Mean($close, 20))",
+    "Less($close, Mean($close, 20))",
 ]
-print("（注：MAX_DEPTH=4 为历史设定，会挡住 Std(收益率,20) 这类 5 层结构，属已知限制）")
+print("（注：当前 MAX_DEPTH=5，结构性上限以 grammar 常量为准）")
 bad_good = 0
 for e in good:
     ok, why = check(e)
@@ -77,6 +88,8 @@ bad = [
     ("Sign 套 Std", "Sign(Std($close, 20))"),
     ("季频字段 250 日窗口", "Std($debt_to_assets, 250)"),
     ("季频字段 120 日窗口", "Mean($roa, 120)"),
+    ("新增算子季频 120 日窗口", "Delta($roe, 120)"),
+    ("Quantile 仍保留 P1", "Quantile($close, 20, 0.5)"),
     ("价格减成交额", "($close - $amount)"),
     ("× 两侧 level", "($close * $amount)"),
 ]
@@ -107,7 +120,13 @@ edge = [
     ("Ge($current_ratio, Rank($basic_eps_yoy, 10))", False, "根节点是比较算子，只有 0/1 两档，应拦"),
     ("Sum(Ge($close, Mean($close, 20)), 20)", False, "累加窗口 20 档位不足，应拦"),
     ("Sum(Ge($close, Mean($close, 20)), 60)", True, "长窗累加得 61 档，合法"),
+    ("Mean(Delta($roe, 5), 120)", True, "内层 Delta 已日频化，外层长窗合法"),
 ]
+for op in ("Delta", "WMA", "Med", "Resi", "Rsquare"):
+    edge.append((f"{op}($roe, 60)", True, "新增窗口算子季频 60 日窗口，应过"))
+    edge.append((f"{op}($roe, 120)", False, "新增窗口算子季频 120 日窗口，应拦"))
+    edge.append((f"{op}($roe, 250)", False, "新增窗口算子季频 250 日窗口，应拦"))
+
 edge_fail = 0
 for e, expect, note in edge:
     ok, why = check(e)
@@ -118,5 +137,31 @@ for e, expect, note in edge:
     if not good:
         print(f"        └ {why}")
 
-print("\n结论：" + ("规则生效且无过度误杀" if (bad_good == 0 and bad_pass == 0 and edge_fail == 0)
+print("\n" + "=" * 84)
+print("E. P0 新算子：Quantile 仍拒绝，季频 60 通过、120/250 拒绝")
+print("=" * 84)
+p0_new_ops = ("Delta", "WMA", "Med", "Resi", "Rsquare")
+p0_accept = [
+    "Power($close, 2)",
+    "Greater($close, $open)",
+    "Less($close, $open)",
+] + [f"{op}($roe, 60)" for op in p0_new_ops]
+p0_reject = [("Quantile 仍保留 P1", "Quantile($close, 20, 0.5)")]
+for op in p0_new_ops:
+    for w in (120, 250):
+        p0_reject.append((f"{op} 季频 {w} 日", f"{op}($roe, {w})"))
+p0_fail = 0
+for e in p0_accept:
+    ok, why = check(e)
+    if not ok:
+        p0_fail += 1
+        print(f"  误杀! {e}\n        └ {why}")
+for label, e in p0_reject:
+    ok, why = check(e)
+    if ok:
+        p0_fail += 1
+        print(f"  漏放! {label}: {e}")
+print(f"  {len(p0_accept)} 条通过用例 / {len(p0_reject)} 条拒绝用例，不符合预期 {p0_fail} 条")
+
+print("\n结论：" + ("规则生效且无过度误杀" if (bad_good == 0 and bad_pass == 0 and edge_fail == 0 and p0_fail == 0)
                   else "需调整阈值"))

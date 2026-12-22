@@ -152,10 +152,27 @@ def main() -> None:
             pass
     eval_s = time.time() - t0
     per_expr = eval_s / max(ok, 1)
-    print(f"\n  求值: {ok}/{len(nodes)} 条成功，{eval_s:.1f}s，单条 {per_expr * 1000:.0f} ms")
+    print(f"\n  求值+to_series: {ok}/{len(nodes)} 条成功，{eval_s:.1f}s，单条 {per_expr * 1000:.0f} ms")
     print(f"  单进程吞吐: {3600 / max(per_expr, 1e-6):,.0f} 条/小时 "
           f"（8 进程线性外推 {8 * 3600 / max(per_expr, 1e-6):,.0f} 条/小时）")
     print(f"  1 万条单进程预计: {10000 * per_expr / 60:.1f} 分钟")
+
+    # 生产主路径：批量求值 + metrics_from_wide（mine_factors._eval_payload 走的就是这条）
+    items = [(f"B{i}", n) for i, n in enumerate(nodes)]
+    t0 = time.time()
+    try:
+        lite.evaluate_batch(items, indmv_names=None)
+        batch_ok = len(items)
+    except Exception as exc:
+        batch_ok = 0
+        print(f"  [告警] evaluate_batch 失败: {exc}")
+    batch_s = time.time() - t0
+    per_batch_expr = batch_s / max(batch_ok, 1)
+    print(f"  批量求值+快筛指标(含indmv): {batch_ok} 条，{batch_s:.1f}s，单条 {per_batch_expr * 1000:.0f} ms")
+    print(f"  生产路径单进程吞吐: {3600 / max(per_batch_expr, 1e-6):,.0f} 条/小时 "
+          f"（8 进程线性外推 {8 * 3600 / max(per_batch_expr, 1e-6):,.0f} 条/小时）")
+    sc = lite._sub_cache
+    print(f"  子树缓存: hits={sc.hits} misses={sc.misses} nbytes={sc.nbytes / 1048576:.1f}MB")
 
     parity = []
     if not args.skip_parity:
@@ -186,6 +203,14 @@ def main() -> None:
         "per_hour_single": int(3600 / max(per_expr, 1e-6)),
         "per_hour_8proc_estimate": int(8 * 3600 / max(per_expr, 1e-6)),
         "minutes_for_10k_single": round(10000 * per_expr / 60, 2),
+        "batch_eval_seconds": round(batch_s, 2),
+        "batch_per_expr_seconds": round(per_batch_expr, 4),
+        "batch_per_hour_single": int(3600 / max(per_batch_expr, 1e-6)),
+        "batch_per_hour_8proc_estimate": int(8 * 3600 / max(per_batch_expr, 1e-6)),
+        "batch_minutes_for_10k_single": round(10000 * per_batch_expr / 60, 2),
+        "subtree_cache_hits": int(sc.hits),
+        "subtree_cache_misses": int(sc.misses),
+        "subtree_cache_nbytes": int(sc.nbytes),
         "parity": parity,
         "parity_pass": all(r["status"] == "ok" for r in parity) if parity else None,
     }

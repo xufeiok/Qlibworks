@@ -8,11 +8,12 @@ ic_stats 内：
 本脚本只数交易日，不做重计算。
 """
 import numpy as np
+from pathlib import Path
 
 import qlib
 from qlib.data import D
 
-qlib.init(provider_uri=r"E:\Quant\Qlibworks\qlib_data", region="cn")
+qlib.init(provider_uri=str(Path(__file__).resolve().parents[2] / "qlib_data"), region="cn")
 
 cal = D.calendar(start_time="2020-01-01", end_time="2025-12-31", freq="day")
 n = len(cal)

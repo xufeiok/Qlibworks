@@ -13,7 +13,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(r"E:\Quant\Qlibworks")
+ROOT = Path(__file__).resolve().parents[2]
 sys_path = str(ROOT / "src")
 import sys
 sys.path.insert(0, sys_path)

@@ -825,12 +825,13 @@ ORDER BY p.ts_code, p.trade_date"""
         valid_days = config.wf_valid_months * 21
         step_days = config.wf_step_months * 21
         total_days = len(all_dates)
-        if total_days < train_days + valid_days:
+        horizon = max(int(getattr(config, "label_horizon", 5) or 5), 1)
+        purge_days = max(int(getattr(config, "wf_purge_days", 5) or 0), horizon)
+        embargo_days = max(int(getattr(config, "wf_embargo_days", 10) or 0), 0)
+        if total_days < train_days + valid_days + purge_days + embargo_days:
             return self.evaluate(factor_name, df, report_extras=report_extras)
         windows = []
         start_idx = 0
-        purge_days = int(getattr(config, "wf_purge_days", 5))
-        embargo_days = int(getattr(config, "wf_embargo_days", 10))
         while start_idx + train_days + valid_days <= total_days:
             # [P1-4] Purging + Embargo：train 尾剔除标签重叠窗（purge），valid 起点后推冷却期（embargo）
             train_end_pos = start_idx + train_days - 1 - purge_days

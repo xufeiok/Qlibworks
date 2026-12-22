@@ -93,6 +93,15 @@ CREATE TABLE IF NOT EXISTS trials (
 CREATE INDEX IF NOT EXISTS idx_trials_family  ON trials(family);
 CREATE INDEX IF NOT EXISTS idx_trials_verdict ON trials(verdict);
 CREATE INDEX IF NOT EXISTS idx_trials_split   ON trials(split);
+CREATE TABLE IF NOT EXISTS oos_access_log (
+    access_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    script         TEXT NOT NULL DEFAULT '',
+    window_start   TEXT DEFAULT '',
+    window_end     TEXT DEFAULT '',
+    n_factors      INTEGER DEFAULT 0,
+    note           TEXT DEFAULT '',
+    created_at     TEXT NOT NULL
+);
 """
 
 
@@ -237,10 +246,29 @@ class Ledger:
                 args.append(str(panel_version))
         return int(self.conn.execute(sql, args).fetchone()["c"])
 
-    def fingerprints(self) -> set:
-        """全部已试指纹，供生成阶段直接跳过，省掉重复解析与求值。"""
-        return {r["fingerprint"] for r in
-                self.conn.execute("SELECT fingerprint FROM trials").fetchall()}
+    def fingerprints(self, panel_version: Optional[str] = None) -> set:
+        """返回已试指纹集合。
+
+        入参:
+            panel_version: 非空时仅返回当前面板版本的指纹；None 返回全历史。
+        出参:
+            fingerprint 字符串集合。
+        边界:
+            仅供生成阶段跳过“当前版本已评估”表达式；跨版本重评由
+            mine_factors 在 record 返回重复后调用 refresh。
+        异常:
+            SQLite 查询失败时向上抛出。
+        注意:
+            仍保留全历史查询作为旧调用方兼容行为。
+        """
+        if panel_version:
+            rows = self.conn.execute(
+                "SELECT fingerprint FROM trials WHERE panel_version = ?",
+                (str(panel_version),),
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT fingerprint FROM trials").fetchall()
+        return {r["fingerprint"] for r in rows}
 
     # ── 写入 ──
 
@@ -625,12 +653,65 @@ class Ledger:
         return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
     def oos_access_count(self) -> int:
-        """样本外访问次数（split='oos' 的试次条数），用于监控 OOS 被反复偷看。"""
-        return int(
+        """样本外访问次数（试次 + 显式访问日志）。
+
+        入参: 无。
+        出参: split='oos' 试次数与 oos_access_log 记录数之和。
+        边界: 兼容旧账本仅写 split='oos' 的历史口径。
+        异常: SQLite 查询失败时向上抛出，避免掩盖账本损坏。
+        注意: 生产审计脚本必须在实际读取 OOS 后调用 record_oos_access。
+        """
+        legacy = int(
             self.conn.execute(
                 "SELECT COUNT(*) AS c FROM trials WHERE split = 'oos'"
             ).fetchone()["c"]
         )
+        logged = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS c FROM oos_access_log"
+            ).fetchone()["c"]
+        )
+        return legacy + logged
+
+    def record_oos_access(
+        self,
+        script: str,
+        window_start: str,
+        window_end: str,
+        *,
+        n_factors: int = 0,
+        note: str = "",
+        commit: bool = True,
+    ) -> int:
+        """记录一次样本外数据访问。
+
+        入参:
+            script: 访问入口脚本名。
+            window_start/window_end: 绝对日期边界。
+            n_factors: 本次访问涉及的因子数量。
+            note: 可审计说明。
+            commit: 是否立即提交。
+        出参: 新增日志主键。
+        边界: 只记录访问事实，不授权、不改变候选池状态。
+        异常: SQLite 写入失败时向上抛出，由调用方 fail-closed。
+        注意: 任何 2023+ 生产审计都应留下记录。
+        """
+        cur = self.conn.execute(
+            """INSERT INTO oos_access_log(
+                   script, window_start, window_end, n_factors, note, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                str(script or ""),
+                str(window_start or "")[:10],
+                str(window_end or "")[:10],
+                int(n_factors or 0),
+                str(note or ""),
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        if commit:
+            self.conn.commit()
+        return int(cur.lastrowid)
 
     def summary(self) -> List[Dict]:
         """按家族 × 状态汇总，用于计算边际发现率。"""

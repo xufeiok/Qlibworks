@@ -253,6 +253,281 @@ def _overlap_resample_step(horizon: int) -> int:
     return max(int(np.ceil(max(int(horizon or 5), 1) / 5.0)), 1)
 
 
+def _apply_overfit_gate(
+    passing: List[Tuple[str, float, float]],
+    ledger,
+    fam_of_fp: Dict[str, str],
+    h_of_fp: Dict[str, int],
+    panel_version: str,
+    min_dsr: float,
+    max_pbo: float,
+    rejected: dict,
+) -> Tuple[List[Tuple[str, float, float]], dict]:
+    """DSR/PBO 硬门：DSR 不足或家族 PBO 过热时拦截 alpha 候选。
+
+    入参:
+        passing: 已通过前序门的候选 [(fp, ic, icir), ...]。
+        ledger: 账本实例，调用前须已 flush 本批试次。
+        fam_of_fp/h_of_fp: 指纹到家族/标签周期的映射。
+        panel_version: 当前快筛面板版本。
+        min_dsr: 允许准入的最低 DSR。
+        max_pbo: 超过即冻结该家族/周期分组的 PBO 上限。
+        rejected: 拒绝计数（就地累加 overfit）。
+    出参:
+        (通过候选, 过拟合报告)；计算异常或证据不足时 fail-closed 拦截 alpha。
+    异常:
+        计算异常会转为空结果；账本回写异常只记录在报告，不再次向外抛出。
+    注意:
+        risk 家族走独立风险备选池，不参与 alpha 的 DSR/PBO 硬门。
+    """
+    from qlworks.mining.overfit import pbo as _pbo_fn
+
+    overfit: dict = {"min_dsr": float(min_dsr), "max_pbo": float(max_pbo)}
+
+    def _safe_mark(fp: str, payload: dict) -> Optional[str]:
+        """回写拒绝状态；账本故障时返回错误文本，不向主流程继续抛出。"""
+        try:
+            ledger.mark_verdict(
+                fp, "fast_reject", commit=False, overfit_gate=payload
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return str(exc)
+
+    try:
+        risk_items = [x for x in passing if fam_of_fp.get(x[0]) == "risk"]
+        alpha_items = [x for x in passing if fam_of_fp.get(x[0]) != "risk"]
+        if not alpha_items:
+            overfit["dsr"] = {"items": []}
+            overfit["pbo_by_group"] = {}
+            overfit["pbo"] = {"pbo": None, "note": "本批无 alpha 候选"}
+            return risk_items, overfit
+
+        # DSR 先按 (family, horizon) 统计样本长度、N_eff 和历史离散度；
+        # 避免 5 日/20 日标签混算，也避免风险候选被 alpha 过拟合门误杀。
+        group_stats: Dict[Tuple[str, int], dict] = {}
+        dsr_rows: List[dict] = []
+        dsr_kept: List[Tuple[str, float, float]] = []
+        dsr_fails: List[Tuple[Tuple[str, float, float], dict, float]] = []
+        for item in alpha_items:
+            fp, _ic, icir = item
+            fam = fam_of_fp.get(fp) or "other"
+            h = int(h_of_fp.get(fp) or _horizon_for_family(fam))
+            key = (fam, h)
+            if key not in group_stats:
+                rows = ledger.conn.execute(
+                    "SELECT n_weeks FROM trials WHERE n_weeks IS NOT NULL "
+                    "AND n_weeks > 0 AND family = ? AND horizon = ? "
+                    "AND panel_version IN (?, ?, '') ORDER BY trial_id DESC LIMIT 200",
+                    (fam, h, panel_version, LEGACY_PANEL_VERSION),
+                ).fetchall()
+                nw = int(np.median([r[0] for r in rows])) if rows else 0
+                n_eff = float(
+                    ledger.effective_n(
+                        family=fam, horizon=h, panel_version=panel_version
+                    ) or 0.0
+                )
+                hist = ledger.icir_history(
+                    limit=2000, family=fam, horizon=h,
+                    panel_version=panel_version,
+                )
+                sr_std = _sr_std_from_signed_history(hist, nw)
+                group_stats[key] = {
+                    "n_weeks": nw,
+                    "n_eff": n_eff,
+                    "sr_std": sr_std,
+                    "history_n": len(hist),
+                }
+            gs = group_stats[key]
+            nw = int(gs["n_weeks"])
+            n_eff = float(gs["n_eff"])
+            sr_std = float(gs["sr_std"])
+            dv = np.nan
+            if nw >= 2 and n_eff > 0 and icir is not None and np.isfinite(icir):
+                dv = _dsr_from_weekly_icir(
+                    abs(float(icir)), n_eff, sr_std, nw
+                )
+            row = {
+                "fp": fp,
+                "family": fam,
+                "horizon": h,
+                "sr_weekly": round(abs(float(icir)), 4)
+                if icir is not None and np.isfinite(icir) else None,
+                "n_eff": round(n_eff, 1),
+                "sr_std": round(sr_std, 4),
+                "n_obs": nw,
+                "dsr": round(float(dv), 4) if np.isfinite(dv) else None,
+            }
+            dsr_rows.append(row)
+            if np.isfinite(dv) and float(dv) >= float(min_dsr):
+                dsr_kept.append(item)
+            else:
+                dsr_fails.append((item, row, float(dv)))
+
+        grouped_report = {
+            f"{fam}_{h}d": {
+                "n_eff": round(float(v["n_eff"]), 1),
+                "sr_std": round(float(v["sr_std"]), 4),
+                "n_obs": int(v["n_weeks"]),
+                "history_n": int(v["history_n"]),
+            }
+            for (fam, h), v in sorted(group_stats.items())
+        }
+        overfit["dsr"] = {"groups": grouped_report, "items": dsr_rows}
+        if len(group_stats) == 1:
+            only = next(iter(group_stats.values()))
+            overfit["dsr"].update({
+                "n_eff": round(float(only["n_eff"]), 1),
+                "sr_std": round(float(only["sr_std"]), 4),
+                "n_obs": int(only["n_weeks"]),
+            })
+
+        mark_errors: Dict[str, str] = {}
+        for item, row, raw_dv in dsr_fails:
+            rejected["overfit"] += 1
+            reason = (
+                "dsr_below_min" if np.isfinite(raw_dv)
+                else "dsr_not_estimable"
+            )
+            err = _safe_mark(
+                item[0],
+                {
+                    "reason": reason,
+                    "dsr": row["dsr"],
+                    "min_dsr": float(min_dsr),
+                    "family": row["family"],
+                    "horizon": row["horizon"],
+                },
+            )
+            if err:
+                mark_errors[item[0]] = err
+
+        # PBO 以 (family, horizon) 为单位；证据不足或 PBO 不可估计时同样冻结，
+        # 不把“算不出来”伪装成“没有过拟合”。
+        pbo_groups: Dict[str, dict] = {}
+        frozen_groups = set()
+        kept_groups = sorted({
+            (
+                fam_of_fp.get(item[0]) or "other",
+                int(h_of_fp.get(item[0]) or _horizon_for_family(
+                    fam_of_fp.get(item[0]) or "other"
+                )),
+            )
+            for item in dsr_kept
+        })
+        for fam, h in kept_groups:
+            series = _load_pbo_series(
+                ledger, family=fam, horizon=h,
+                panel_version=panel_version, limit=60,
+            )
+            key = f"{fam}_{h}d"
+            if len(series) >= 3:
+                m = min(len(s) for s in series)
+                step = _overlap_resample_step(h)
+                mat = np.array(
+                    [s[-m:][::step] for s in series], dtype=float
+                ).T
+                res = _pbo_fn(mat)
+                raw_pbo = res.get("pbo")
+                valid_pbo = raw_pbo is not None and np.isfinite(raw_pbo)
+                res["frozen"] = bool(
+                    (valid_pbo and float(raw_pbo) > float(max_pbo))
+                    or not valid_pbo
+                )
+                res["reason"] = (
+                    "pbo_above_max" if valid_pbo and float(raw_pbo) > float(max_pbo)
+                    else ("pbo_not_estimable" if not valid_pbo else "ok")
+                )
+                res["family"] = fam
+                res["horizon"] = h
+                res["panel_version"] = panel_version
+                res["resample_step"] = step
+                pbo_groups[key] = res
+            else:
+                pbo_groups[key] = {
+                    "pbo": None,
+                    "family": fam,
+                    "horizon": h,
+                    "n_factors": len(series),
+                    "frozen": True,
+                    "reason": "pbo_insufficient_series",
+                    "note": f"可用序列仅 {len(series)} 条（需 ≥3）",
+                }
+            if pbo_groups[key].get("frozen"):
+                frozen_groups.add((fam, h))
+
+        overfit["pbo_by_group"] = pbo_groups
+        valid_pbo = [
+            v for v in pbo_groups.values()
+            if v.get("pbo") is not None and np.isfinite(v.get("pbo"))
+        ]
+        if valid_pbo:
+            overfit["pbo"] = dict(
+                max(valid_pbo, key=lambda x: int(x.get("n_factors", 0)))
+            )
+            overfit["pbo"]["note"] = "按家族与 horizon 分组计算；展示样本量最大的分组"
+        else:
+            overfit["pbo"] = {
+                "pbo": None,
+                "note": "各家族/周期均缺少可估计 PBO，已按 fail-closed 处理",
+            }
+
+        final: List[Tuple[str, float, float]] = []
+        rejected_pbo = 0
+        for item in dsr_kept:
+            fp = item[0]
+            fam = fam_of_fp.get(fp) or "other"
+            h = int(h_of_fp.get(fp) or _horizon_for_family(fam))
+            if (fam, h) in frozen_groups:
+                rejected["overfit"] += 1
+                rejected_pbo += 1
+                err = _safe_mark(
+                    fp,
+                    {
+                        "reason": pbo_groups.get(f"{fam}_{h}d", {}).get(
+                            "reason", "pbo_family_frozen"
+                        ),
+                        "family": fam,
+                        "horizon": h,
+                        "max_pbo": float(max_pbo),
+                    },
+                )
+                if err:
+                    mark_errors[fp] = err
+            else:
+                final.append(item)
+
+        overfit["rejected_dsr"] = len(dsr_fails)
+        overfit["rejected_pbo"] = rejected_pbo
+        if mark_errors:
+            overfit["mark_errors"] = mark_errors
+        p = overfit.get("pbo") or {}
+        print(
+            f"  [过拟合硬门] DSR 分组={len(group_stats)} "
+            f"门槛={min_dsr:.2f} 拦下 {len(dsr_fails)} 条 | "
+            f"PBO 冻结分组="
+            f"{sorted(f'{f}_{h}d' for f, h in frozen_groups) if frozen_groups else '无'}"
+            f"（{p.get('pbo') if p.get('pbo') is not None else 'NA'}）"
+        )
+        return risk_items + final, overfit
+    except Exception as exc:  # noqa: BLE001
+        # fail-closed：计算异常时拦截全部候选，但账本回写失败不得二次崩溃。
+        overfit["error"] = str(exc)
+        mark_errors = {}
+        for fp, _ic, _icir in passing:
+            rejected["overfit"] += 1
+            err = _safe_mark(
+                fp,
+                {"reason": "overfit_gate_error", "error": str(exc)},
+            )
+            if err:
+                mark_errors[fp] = err
+        if mark_errors:
+            overfit["mark_errors"] = mark_errors
+        print(f"  [过拟合硬门] 计算失败（{exc}），按 fail-closed 全部拦截")
+        return [], overfit
+
+
 def _available_memory_mb() -> Optional[float]:
     """返回当前可用物理内存（MB）；无法获取时返回 None。"""
     try:
@@ -669,6 +944,10 @@ def main() -> None:
                     help="template=按深度枚举（有家族配额，覆盖偏前段）；random=随机语法树采样（分布更均匀）")
     ap.add_argument("--quota", type=int, default=10,
                     help="放行至全量计算的条数上限（alpha 家族）；默认与日批深评吞吐匹配")
+    ap.add_argument("--min-dsr", type=float, default=0.95,
+                    help="过拟合硬门：Deflated Sharpe Ratio 最低准入概率（默认 0.95）")
+    ap.add_argument("--max-pbo", type=float, default=0.5,
+                    help="过拟合硬门：家族 PBO 超过该值即冻结该家族（默认 0.5）")
     ap.add_argument("--risk-quota", type=int, default=2,
                     help="risk 家族单独的放行名额，不占用 --quota。"
                          "risk 在准入阶段转投风控备选池，与 alpha 名额无关；0 表示不放行 risk")
@@ -781,7 +1060,7 @@ def main() -> None:
     print("=" * 70)
 
     # ── 1. 生成候选（账本与 warehouse 已有表达式均在求值前跳过）──
-    ledger_fps = ledger.fingerprints()
+    ledger_fps = ledger.fingerprints(panel_version=panel_version)
     warehouse_fps, warehouse_stats = _load_warehouse_expression_fps()
     existing = ledger_fps | warehouse_fps
     print(f"  账本已有试次: {len(ledger_fps):,}")
@@ -967,7 +1246,7 @@ def main() -> None:
     # coverage，导致日志把"序列近乎恒定"误报成"数据缺失"，掩盖真实损耗来源。
     rejected = {"coverage": 0, "constant": 0, "ic": 0, "icir": 0, "quantile": 0,
                 "redundant": 0, "error": 0, "size": 0, "price": 0, "l2": 0,
-                "panel": 0, "neut": 0, "gate": 0}
+                "panel": 0, "neut": 0, "gate": 0, "overfit": 0}
     passing: List[Tuple[str, float, float]] = []
 
     ref_weekly_by_h: Dict[int, Optional[pd.DataFrame]] = {}
@@ -1254,7 +1533,16 @@ def main() -> None:
             ledger.refresh(_rec, commit=False)   # [P2-1] 复活：覆盖旧行指标与状态
             revive_probe[verdict] = revive_probe.get(verdict, 0) + 1
         else:
-            ledger.record(_rec, commit=False)
+            inserted = ledger.record(_rec, commit=False)
+            if not inserted:
+                prev = ledger.seen(fp)
+                if (
+                    prev is not None
+                    and str(prev.get("panel_version") or "") != str(panel_version)
+                ):
+                    # 数据/协议版本变化时允许覆盖旧评估快照，避免 fingerprint
+                    # 单键阻断同一表达式的可复现重评。
+                    ledger.refresh(_rec, commit=False)
         if verdict == "deferred":
             # 记录与判定口径一致的 IC（quality/value 为 indmv_ic），
             # 供 3.5 步多面板复核比较，避免"正交 vs 裸"错配
@@ -1335,6 +1623,11 @@ def main() -> None:
     # 不能按原始 |ICIR| 排：20 日标签的 |ICIR| 天然高于 5 日（分母是 20 日收益的波动），
     # 混排会让慢变量家族吃光配额。族内分位已经是同族同周期的相对强弱，可直接比较。
     ledger.flush()   # 批量写入统一提交（逐行 commit 的 fsync 是主要耗时）
+    # ── 4.5 过拟合硬门（DSR/PBO）必须在配额截断前生效，被拦下的名额回补给后续候选 ──
+    passing, _overfit = _apply_overfit_gate(
+        passing, ledger, fam_of_fp, h_of_fp, panel_version,
+        args.min_dsr, args.max_pbo, rejected,
+    )
     t_judge = time.time() - t0 - t_eval
     print(f"  判定+记账耗时 {t_judge:.1f}s")
     admitted = sorted(passing, key=lambda x: (comb.get(x[0], 0.0), abs(x[2])),
@@ -1398,6 +1691,7 @@ def main() -> None:
           f"/ |ICIR|不足 {rejected['icir']} / 分位不足 {rejected['quantile']} "
           f"/ L2不可交易 {rejected['l2']} "
           f"/ 面板复核 {rejected['panel']} "
+          f"/ 过拟合 {rejected['overfit']} "
           f"/ 冗余 {rejected['redundant']} / 异常 {rejected['error']}")
 
     # ── 5. 落地桥 ──
@@ -1510,81 +1804,6 @@ def main() -> None:
                   f"IC 保留率中位 {np.median(_keeps):.3f}，"
                   f"裸 IC 虚高≥30% 的 {_neut_stat['n_inflated_30pct']} 条"
                   f"（缺失 {_n_miss} 条）")
-
-    # [D2] 过拟合防线：DSR 回答"在试了 N 条的前提下这个 SR 还有多少概率是真信号"，
-    # PBO 回答"筛选流程本身多容易被噪声骗"。两者都是概率化结论，
-    # 比 Bonferroni 的单点 t 门槛信息量大得多（后者只抬门槛、不给概率）。
-    _overfit = {}
-    try:
-        from qlworks.mining.overfit import pbo as _pbo_fn
-        _n_eff = float(ledger.effective_n(panel_version=panel_version) or 0.0)
-        # 周频 ICIR 已是 mean/std（未年化），DSR 直接使用该单位。
-        _nw = int(_nw_med or 0)
-        _hist_values = ledger.icir_history(
-            limit=2000, panel_version=panel_version
-        )
-        _sr_std = _sr_std_from_signed_history(_hist_values, _nw)
-        _sr_note = (
-            f"sr_std 取账本近 {len(_hist_values)} 条带符号 ICIR 的 1%/99% 截尾分布，"
-            f"并以纯噪声下界 1/sqrt(n_obs)={1/np.sqrt(max(_nw, 2)):.4f} 兜底"
-        )
-        _dsr_rows = []
-        for fp, ic, icir in admitted:
-            if icir is None or not np.isfinite(icir):
-                continue
-            _sr = abs(float(icir))
-            _dv = _dsr_from_weekly_icir(_sr, _n_eff, _sr_std, max(_nw, 2))
-            _dsr_rows.append({"fp": fp, "sr_weekly": round(_sr, 4),
-                              "dsr": round(float(_dv), 4)})
-        _overfit["dsr"] = {"n_eff": round(_n_eff, 1), "sr_std": round(_sr_std, 4),
-                           "n_obs": _nw, "sr_std_note": _sr_note, "items": _dsr_rows}
-        # PBO：按 (family, horizon) 分组，禁止跨家族/跨周期混算。
-        _fams_now = {f for f in fam_of_fp.values() if f}
-        _pbo_groups = {}
-        for _fam in sorted(_fams_now):
-            _h = _horizon_for_family(_fam)
-            _series = _load_pbo_series(
-                ledger, family=_fam, horizon=_h,
-                panel_version=panel_version, limit=60,
-            )
-            _key = f"{_fam}_{_h}d"
-            if len(_series) >= 3:
-                _m = min(len(s) for s in _series)
-                _step = _overlap_resample_step(_h)
-                _mat = np.array(
-                    [s[-_m:][::_step] for s in _series], dtype=float
-                ).T
-                _res = _pbo_fn(_mat)
-                _res["family"] = _fam
-                _res["horizon"] = _h
-                _res["panel_version"] = panel_version
-                _res["resample_step"] = _step
-                _pbo_groups[_key] = _res
-            else:
-                _pbo_groups[_key] = {
-                    "pbo": None,
-                    "family": _fam,
-                    "horizon": _h,
-                    "n_factors": len(_series),
-                    "note": f"可用序列仅 {len(_series)} 条（需 ≥3）",
-                }
-        _overfit["pbo_by_group"] = _pbo_groups
-        _valid_pbo = [v for v in _pbo_groups.values() if v.get("pbo") is not None]
-        if _valid_pbo:
-            _overfit["pbo"] = max(_valid_pbo, key=lambda x: int(x.get("n_factors", 0)))
-            _overfit["pbo"]["note"] = "按家族与 horizon 分组计算；展示样本量最大的分组"
-        else:
-            _overfit["pbo"] = {"pbo": None, "note": "各家族/周期可用序列均不足（需 ≥3）"}
-        _p = _overfit.get("pbo") or {}
-        _ds = _dsr_rows
-        print(f"  [过拟合防线] N_eff={_n_eff:.1f} sr_std={_sr_std:.4f} | "
-              f"DSR: " + (", ".join(f"{d['fp'][:10]}={d['dsr']:.3f}" for d in _ds)
-                          if _ds else "本批无放行候选")
-              + f" | PBO={_p.get('pbo') if _p.get('pbo') is not None else 'NA'}"
-                f"（{_p.get('n_factors', 0)} 因子 × {_p.get('n_obs', 0)} 周）")
-    except Exception as _exc:
-        _overfit["error"] = str(_exc)
-        print(f"  [过拟合防线] 跳过（{_exc}），不影响本批结果")
 
     _manifest = collect_runtime_manifest(data_cutoff=args.end)
     _catalog_run_id = ""

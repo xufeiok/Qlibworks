@@ -252,7 +252,7 @@ def test_lite_eval_cache_hit_uses_memmap_and_skips_parquet(tmp_path, monkeypatch
     label_wide = pd.DataFrame(
         np.linspace(-0.1, 0.2, 20).reshape(5, 4), index=dates, columns=cols
     )
-    ev = LiteEval(n_instruments=4, cache_dir=str(tmp_path))
+    ev = LiteEval(n_instruments=4, cache_dir=str(tmp_path), eligibility_filter=False)
     ev._save_panel_fast(panel)
     ev._save_label_wide_fast(label_wide, 5)
     ev._panel_path().touch()
@@ -262,7 +262,9 @@ def test_lite_eval_cache_hit_uses_memmap_and_skips_parquet(tmp_path, monkeypatch
         raise AssertionError("memmap 命中时不应读取长表 parquet")
 
     monkeypatch.setattr("pandas.read_parquet", fail_read_parquet)
-    loaded = LiteEval(n_instruments=4, cache_dir=str(tmp_path))
+    loaded = LiteEval(
+        n_instruments=4, cache_dir=str(tmp_path), eligibility_filter=False
+    )
     loaded.prepare()
     assert loaded.instruments == ["a", "b", "c", "d"]
     assert np.allclose(loaded.panel["$close"].to_numpy(), panel["$close"].to_numpy())
@@ -327,10 +329,12 @@ def test_label_frame_persistent_cache_skips_qlib_recompute(tmp_path, monkeypatch
     first = fs.load_label_frame(
         "LABEL", "LABEL_5D", "main_board", qlib_dir,
         str(dates[0].date()), str(dates[-1].date()), horizon=5, cache_dir=cache_dir,
+        apply_eligibility_filter=False,
     )
     second = fs.load_label_frame(
         "LABEL", "LABEL_5D", "main_board", qlib_dir,
         str(dates[0].date()), str(dates[-1].date()), horizon=5, cache_dir=cache_dir,
+        apply_eligibility_filter=False,
     )
     assert first is not None and second is not None
     assert calls["n"] == 1

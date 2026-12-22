@@ -1152,6 +1152,21 @@ def main(argv=None) -> int:
     oos = {} if args.skip_oos else run_oos_audit(
         groups, assets, cached=cached_factors if args.incremental else None,
         instruments=pool, qlib_data_dir=qdir)
+    if oos:
+        try:
+            from qlworks.mining.ledger import Ledger
+
+            _led = Ledger(str(ROOT / "factor_data" / "mining" / "trials.db"))
+            _led.record_oos_access(
+                "audit_admitted_factors",
+                str(oos.get("oos_start") or OOS_START),
+                str(oos.get("oos_end") or ""),
+                n_factors=len(oos.get("records") or {}),
+                note="2023+ 样本外审计访问",
+            )
+            _led.close()
+        except Exception as exc:
+            raise RuntimeError(f"OOS 访问账本写入失败，已中止审计: {exc}") from exc
 
     verdicts = assemble_verdicts(groups, assets, exposure, homogeneity, oos)
     generated_at = datetime.now().isoformat(timespec="seconds")

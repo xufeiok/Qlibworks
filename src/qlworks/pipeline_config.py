@@ -12,6 +12,9 @@ pipeline_config.py — 全流程单一事实源配置（Single Source of Truth�
     select_factors 的每类 top_k 等）留在各脚本本地。
 """
 
+import hashlib
+import json
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -164,6 +167,62 @@ ADMISSION_START_DATE = _ADMISSION_START.isoformat()
 MINING_START_DATE = "2010-01-01"       # 快筛挖掘起点
 MINING_END_DATE = (_ADMISSION_START - timedelta(days=1)).isoformat()
 
+
+@dataclass(frozen=True)
+class ResearchProtocol:
+    """因子研究的冻结时间协议。
+
+    入参: 各阶段起止日期由模块级常量注入。
+    出参: 不可变协议对象；version() 返回协议内容摘要。
+    边界: 时间为左闭右端口径；2023+ 已被历史审计访问，标记为 touched_validation。
+    异常: 无；字段类型由 dataclass 构造时校验。
+    注意: 本协议只冻结研究窗口，不替代因子计算与准入实现。
+    """
+
+    mining_start: str
+    mining_end: str
+    admission_start: str
+    admission_cutoff: str
+    validation_start: str
+    validation_status: str = "touched_validation"
+    require_walk_forward: bool = True
+
+    def purge_days(self, horizon: int) -> int:
+        """返回该标签周期所需的最小 purge 交易日数。
+
+        入参: horizon 为标签持有交易日数；None 按 1 处理。
+        出参: 不小于 1 的整数交易日数。
+        边界: 契约要求 purge >= horizon，避免标签跨训练/验证边界。
+        异常: int() 转换失败时直接抛出 ValueError。
+        注意: 调用方应优先使用真实交易日历计算边界。
+        """
+        return max(int(horizon or 1), 1)
+
+    def version(self) -> str:
+        """返回协议内容摘要，用于缓存与试次版本隔离。
+
+        入参: 无。
+        出参: 12 位十六进制 SHA1 摘要。
+        边界: 字段顺序通过 sort_keys 固定，修改任一协议字段会改变摘要。
+        异常: JSON 序列化失败时不捕获，确保协议错误尽早暴露。
+        注意: 仅作为版本标识，不包含数据文件内容摘要。
+        """
+        payload = json.dumps(asdict(self), ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+
+
+RESEARCH_PROTOCOL = ResearchProtocol(
+    mining_start=MINING_START_DATE,
+    mining_end=MINING_END_DATE,
+    admission_start=ADMISSION_START_DATE,
+    admission_cutoff=ADMISSION_CUTOFF_DATE,
+    validation_start=ADMISSION_CUTOFF_DATE,
+)
+RESEARCH_PROTOCOL_VERSION = RESEARCH_PROTOCOL.version()
+COST_BPS = (25.0, 50.0)
+MIN_NET_LONG_SHORT = 0.0
+REQUIRE_WALK_FORWARD = True
+
 # ── 因子家族核心门槛（快筛与深评共用，避免两处漂移）──
 FAMILY_CORE_THRESHOLDS = {
     "quality": {"ic_min": 0.015, "icir_min": 0.30, "win_rate_min": 0.52},
@@ -249,7 +308,7 @@ TOP_K = 60                    # 粗筛阶段一候选数 = 训练端每窗口精
 
 # ── 准入阈值（run_eval.py --admit 三关，2026-10-12 admit 合并）──
 CORR_THRESHOLD = 0.70         # 第一关：与已有池因子相关性上限
-ICIR_IMPROVE_MIN = 0.0        # 第二关：增量 ICIR 边际贡献下限（加入后组合 ICIR 须不降）
+ICIR_IMPROVE_MIN = 0.05       # 第二关：分时段平均增量 ICIR_NW 下限
 
 # ── 可交易性过滤（全链路统一：粗筛 / 评测 / 精选 / 训练 / 实盘 / 回测）──
 # 7 个环节必须引用同一组开关，杜绝"4 种设置并存"的口径分裂。

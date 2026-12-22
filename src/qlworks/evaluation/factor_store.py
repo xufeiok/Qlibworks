@@ -2845,12 +2845,17 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
             return None
         e = expr.strip()
 
+        # 负偏移表示未来数据；SQL 路径此前用 abs 吞掉符号，会静默把
+        # Ref($x,-5)/Delta($x,-5) 变成滞后项。存在负偏移时直接回退 Qlib。
+        if re.search(r"(?<![A-Za-z_])(?:Ref|Delta)\(\s*\$\w+\s*,\s*-\s*\d+\s*\)", e):
+            return None
+
         def _r(m):
             f = m.group(1).lstrip("$")
-            off = abs(int(m.group(2)))
+            off = int(m.group(2))
             return f"LAG({f},{off}) OVER (PARTITION BY ts_code ORDER BY trade_date)"
 
-        e = re.sub(r"(?<![A-Za-z_])Ref\((\$\w+),\s*(-?\d+)\)", _r, e)
+        e = re.sub(r"(?<![A-Za-z_])Ref\(\s*(\$\w+)\s*,\s*(\d+)\s*\)", _r, e)
 
         def _m(m):
             f = m.group(1).lstrip("$")
@@ -2879,24 +2884,23 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
         # Delta($field, N) -> field - LAG(field, N) OVER (...)
         def _delta(m):
             f = m.group(1).lstrip("$")
-            off = abs(int(m.group(2)))
+            off = int(m.group(2))
             return f"{f} - LAG({f},{off}) OVER (PARTITION BY ts_code ORDER BY trade_date)"
 
-        e = re.sub(r"(?<![A-Za-z_])Delta\((\$\w+),\s*(-?\d+)\)", _delta, e)
+        e = re.sub(r"(?<![A-Za-z_])Delta\(\s*(\$\w+)\s*,\s*(\d+)\s*\)", _delta, e)
 
         # If(cond, then, else) -> CASE WHEN cond THEN then ELSE else END
         e = re.sub(r"(?<![A-Za-z_])If\((.+?),\s*(.+?),\s*(.+?)\)", r"CASE WHEN \1 THEN \2 ELSE \3 END", e)
-        # Greater(a, b) -> CASE WHEN a > b THEN 1 ELSE 0 END
-        e = re.sub(r"(?<![A-Za-z_])Greater\((.+?),\s*(.+?)\)", r"CASE WHEN \1 > \2 THEN 1 ELSE 0 END", e)
-        # Less(a, b) -> CASE WHEN a < b THEN 1 ELSE 0 END
-        e = re.sub(r"(?<![A-Za-z_])Less\((.+?),\s*(.+?)\)", r"CASE WHEN \1 < \2 THEN 1 ELSE 0 END", e)
+        # 注意：Greater/Less 在 Qlib 里是逐元素取大/取小（等价 np.maximum/np.minimum），
+        # 不是布尔比较（布尔比较是 Gt/Lt）。这里不做 SQL 翻译，交给下方白名单回退 Qlib。
         # Abs($field) -> ABS(field)
         e = re.sub(r"(?<![A-Za-z_])Abs\((\$\w+)\)", r"ABS(\1)", e)
         # Sign($field) -> SIGN(field)
         e = re.sub(r"(?<![A-Za-z_])Sign\((\$\w+)\)", r"SIGN(\1)", e)
 
         # 转换 Log($field) → ln(nullif(field, 0)) 防止 log(0) 报错
-        e = re.sub(r"(?<![A-Za-z_])Log\((\$\w+)\)", r"ln(nullif(\1, 0))", e)
+        # 旧实现未拦负值：DuckDB ln(负数) 与 Qlib 的 NaN/异常口径不一致，且空值处理
+        # 也不同。为保持与深评同口径，Log 一律回退 Qlib（见下方白名单）。
         e = re.sub(r"\$(\w+)", r"\1", e)
         # 如果有 Qlib 特有函数无法翻译为 DuckDB，退回 Qlib
         qlib_specific = ['Mean(', 'Std(', 'Corr(', 'Rank(', 'Ts_Rank(', 'Ts_Max(', 'Ts_Min(', 'Ts_Sum(',
@@ -2905,7 +2909,7 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
                          'HighDay(', 'LowDay(', 'RegIn(', 'RegBeta(', 'RegResi(',
                          'COUNT(', 'Count(', 'SumIf(', 'SUMIF(',
                          'Sequence(', 'SEQUENCE(', 'FILTER(', 'BANCHMARKINDEX',
-                         'Less(', 'Greater(', 'Gt(', 'Lt(', 'Ge(', 'Le(', 'Eq(', 'And(', 'Or(', 'EMA(']
+                         'Less(', 'Greater(', 'Log(', 'Gt(', 'Lt(', 'Ge(', 'Le(', 'Eq(', 'And(', 'Or(', 'EMA(']
         for kw in qlib_specific:
             if kw.upper() in e.upper():
                 return None

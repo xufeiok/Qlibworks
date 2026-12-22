@@ -107,6 +107,8 @@ from qlworks.pipeline_config import (
     FAMILY_CORE_THRESHOLDS, FAMILY_DEFAULT_HORIZON, HORIZON_SCAN,
     admission_window_years_for_horizon,
     FILTER_LIMIT_UPDOWN, FILTER_SUSPENDED,
+    REQUIRE_WALK_FORWARD,
+    ICIR_IMPROVE_MIN, COST_BPS, MIN_NET_LONG_SHORT,
 )
 # [单脚本化 2026-10-12] 深评 + 准入（模块 B/C）——唯一评测脚本 = 本文件。
 # factor_stats.py：唯一统计口径（IC/ICIR-NW/相关矩阵/三关/候选池 v2 读写）。
@@ -1503,6 +1505,9 @@ def _run_deep_eval_mode(args, cfg):
     # ── 模块 B：深评（仅统计，不建任何树模型；机构：单因子评测阶段无模型）──
     if args.admit_only:
         print("\n[准入模式] 跳过深评，直接从 registry 读取 IC 指标执行三关准入...")
+        if REQUIRE_WALK_FORWARD:
+            print("  [准入提示] --admit-only 不提供 Walk-Forward 结果，"
+                  "当前协议将按 fail-closed 拒绝；请改用 --deep-eval --admit")
         results = []
         for f in factors:
             results.append({"name": f["name"], "factor_info": f,
@@ -1548,7 +1553,13 @@ def _run_deep_eval_mode(args, cfg):
             "max_correlation_existing": CONFIG["redundancy_threshold"],  # 0.70（WW self-corr 拒收红线）
             "min_oos_icir": 0.5,  # 准入窗样本外 |ICIR_NW| 下限（强度闸，防弱因子入库）
             "direction_consistency_required": True,
-            "icir_improve_min": 0.0,
+            "icir_improve_min": float(ICIR_IMPROVE_MIN),
+            "cost_bps": tuple(COST_BPS),
+            "min_net_long_short": float(MIN_NET_LONG_SHORT),
+            "require_walk_forward": bool(REQUIRE_WALK_FORWARD),
+            "min_wf_icir": 0.5,
+            "min_wf_direction_match": 0.55,
+            "min_wf_windows": 2,
             "admission_cutoff_date": ADMISSION_CUTOFF_DATE,
             "admission_window_years": ADMISSION_WINDOW_YEARS,
         }
@@ -1557,6 +1568,7 @@ def _run_deep_eval_mode(args, cfg):
         warehouse_root = _fd_root / "warehouse"
         # 准入窗口标签（严格早于 ADMISSION_CUTOFF_DATE；20 日等慢周期使用更长前置窗口）
         label_frames: dict[tuple[int, str, str], object] = {}
+        raw_label_frames: dict[tuple[int, str, str], object] = {}
         warehouse_series_cache: dict = {}
         admission_store = _FactorStore(_DEFAULT_CONFIG)
 
@@ -1597,6 +1609,27 @@ def _run_deep_eval_mode(args, cfg):
                     horizon=h,
                 )
             return label_frames[key]
+
+        def _admission_raw_label_frame(horizon: int, window: dict | None = None):
+            """加载准入窗口原始可交易标签，专供成本后多空收益检验。
+
+            入参: horizon 为因子持有交易日数；window 为可选准入窗口。
+            出参: 原始收益 Series；数据缺失时返回 None 并由准入 fail-closed。
+            边界: 与 DK_L 标签共用同一资格掩码，但不做中性化。
+            异常: 底层 Qlib/标签异常由 load_label_frame 捕获后返回 None。
+            注意: 纯 alpha ICIR 仍使用中性化标签，不能用本标签替代。
+            """
+            h = max(int(horizon or 5), 1)
+            win = window or _admission_window_for(h)
+            key = (h, str(win["corr_start"])[:10], str(win["corr_end"])[:10])
+            if key not in raw_label_frames:
+                lexpr, lname = _deep_eval.build_label_spec(h)
+                raw_label_frames[key] = _fs_load_label_frame(
+                    lexpr, lname, cfg["instruments"],
+                    QLIB_DATA_DIR, win["corr_start"], win["corr_end"],
+                    horizon=h, neutralize=False,
+                )
+            return raw_label_frames[key]
 
         # ── [seed-quota] 首批建池种子配额（机构 seed alpha 策略）──
         # 仅当候选池为空（种子阶段）且启用配额时生效：每家族最多 N 个、按 |ICIR_NW| 降序截断，
@@ -1843,6 +1876,8 @@ def _run_deep_eval_mode(args, cfg):
                 pool_path, thresholds, warehouse_root,
                 name, factor_info, tier, ic_mean, icir_nw,
                 label_frame=_admission_label_frame(factor_horizon), eval_tags=eval_tags,
+                return_frame=_admission_raw_label_frame(factor_horizon),
+                walk_forward=((r.get("result") or {}).get("walk_forward")),
                 label_horizon=factor_horizon,
                 admission_window=_admission_window_for(factor_horizon),
                 series_cache=warehouse_series_cache,
@@ -2314,6 +2349,9 @@ def main(argv=None):
     parser.add_argument("--pre-admit-cache-dir", default=None,
                         help="准入前审计的暴露缓存目录（默认 factor_data/mining/cache/pre_admit）")
     args = parser.parse_args(argv)
+    if args.admit:
+        # 准入主路径默认启用 Walk-Forward，避免“报告有、门禁用”的伪严格。
+        args.walk_forward = True
 
     cfg = dict(CONFIG)
     cfg.update(vars(args))

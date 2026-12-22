@@ -267,17 +267,15 @@ def _build_tradeable_mask(cache, dates, filter_new_stocks: bool, filter_st: bool
     """
     if not (filter_new_stocks or filter_st):
         return None
-    from qlworks.factors.filter_utils import filter_codes_post
+    from qlworks.factors.filter_utils import build_tradeable_mask
     all_inst = list(cache.resolved_instruments)
-    mask: dict = {}
-    for dt in dates:
-        try:
-            ok = filter_codes_post(all_inst, str(pd.Timestamp(dt).date()),
-                                   filter_new_stocks=filter_new_stocks, filter_st=filter_st)
-            mask[dt] = set(ok)
-        except Exception:
-            mask[dt] = None  # 该日过滤失败则视为不过滤（防御降级）
-    print(f"      [可交易掩码] 逐日 ST/次新过滤完成：{len(mask)} 个交易日")
+    mask = build_tradeable_mask(
+        all_inst,
+        dates,
+        filter_new_stocks=filter_new_stocks,
+        filter_st=filter_st,
+    )
+    print(f"      [可交易掩码] 逐日 ST/次新过滤完成：{len(mask or {})} 个交易日")
     return mask
 
 

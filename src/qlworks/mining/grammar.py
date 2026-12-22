@@ -19,9 +19,12 @@
     3) 行业编码字段（is_categorical=True，如 $sw_l1）不得出现在算术/逻辑节点。
     4) 滚动算子口径与 qlib 一致：允许不完整窗口（min_periods=1，NaN 视为缺失跳过），
    Std 为样本标准差（ddof=1）；Greater/Less 在 qlib 中是取大/取小，布尔比较用 Gt/Lt/Ge/Le。
+       Delta 为 feature - feature.shift(N)；
+       WMA 按窗口权重 1..len(x) 归一化后取 np.nanmean(w * x)（不按有效值重归一化）；
+       Med 为滚动中位数；Resi/Rsquare 对齐 qlib 的滚动回归残差/R²（R² 在滚动标准差≈0 时置 NaN）。
     5) 求值结束后统一把 inf 置为 NaN（除零、零取对数），避免污染 IC。
-    6) P0 求值器不实现 Rank/Quantile/Resi/Rsquare/IdxMax/IdxMin，
-       这些算子在校验阶段标记为 unsupported，生成器不会选中。
+    6) P0 已覆盖 Rank/IdxMax/IdxMin/Delta/WMA/Med/Resi/Rsquare 等时序算子；
+       Quantile 等后续批次算子在校验阶段标记为 unsupported，生成器不会选中。
 
 [注意]
     qlib 的 Rank 是"时序滚动 rank"，不是截面 rank。截面变换必须放在后置处理
@@ -33,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -45,8 +49,12 @@ import pandas as pd
 
 # 时序窗口算子：(序列, 窗口/偏移)
 # EMA 与 Mean 同形但权重按衰减分配，更贴近实战的滚动窗口权重，且 qlib 原生支持。
-TS_WINDOW_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Skew", "Kurt", "Rank", "EMA")
-# 极值位置算子：(序列, 窗口) → 窗口内最大值/最小值距今天数（0=当日）
+# 新增 P0 窗口算子：Delta/WMA/Med/Resi/Rsquare 均为 qlib 0.9.7 原生二参数接口。
+TS_WINDOW_OPS = (
+    "Ref", "Mean", "Std", "Sum", "Max", "Min", "Skew", "Kurt", "Rank", "EMA",
+    "Delta", "WMA", "Med", "Resi", "Rsquare",
+)
+# 极值位置算子：(序列, 窗口) → 窗口内最大值/最小值位置 + 1（qlib 0.9.7 口径，1 起）
 # 语义: qlib 原生支持（2026-12-15 探测通过），是"距 N 日高点/低点多少天"这类
 #       经典量价形态的直接表达，此前躺在 UNSUPPORTED_OPS 里白扔掉。
 IDX_OPS = ("IdxMax", "IdxMin")
@@ -78,11 +86,10 @@ COMPARE_OPS = ("Gt", "Ge", "Lt", "Le", "Eq")
 _ACCUMULATE_OPS = ("Sum", "Mean", "EMA")
 # 布尔比较被累加所需的最短窗口：窗口 w 给出约 w+1 个档位。
 _COMPARE_ACCUM_MIN_WINDOW = 60
-# 已登记但暂不求值（qlib 表达式层未注册对应算子，做了也进不了深评闭环：
-# CSRank/CSZScore/DecayLinear 在 qlib 0.9.7 均 "not registered"，2026-12-15 实测）
-UNSUPPORTED_OPS = ("Quantile", "Resi", "Rsquare")
+# 已注册但本批次暂不启用：Quantile 为三参数分位算子，按 P1 排期；Resi/Rsquare 已转入 P0。
+UNSUPPORTED_OPS = ("Quantile",)
 
-COMMUTATIVE_OPS = ("+", "*", "And", "Or")
+COMMUTATIVE_OPS = ("+", "*", "And", "Or", "Greater", "Less")
 
 # 结构上限（超过即判违规，防止表达式爆炸导致求值成本失控）
 # MAX_DEPTH=5：取 4 时 `Std(收益率, 20)` 这类 5 层结构直接被挡，导致挖出来全是浅结构。
@@ -357,6 +364,7 @@ class _Parser:
         raise ParseError(f"无法解析的记号: {tok!r}")
 
 
+@lru_cache(maxsize=8192)
 def parse(expr: str) -> Node:
     """把 qlib 表达式字符串解析为 AST。
 
@@ -366,6 +374,9 @@ def parse(expr: str) -> Node:
         Node
     异常:
         ParseError：语法错误时抛出。
+    注意:
+        结果带 lru_cache（Node 为 frozen dataclass，可安全共享）；
+        枚举/复活路径会重复解析同一表达式，缓存后省掉重复分词。
     """
     if not expr or not expr.strip():
         raise ParseError("空表达式")
@@ -447,8 +458,8 @@ def _dim_of(node: "Node", registry: Dict[str, FieldMeta]) -> str:
         return "const"
     op, args = node.op, node.args
     if op in TS_WINDOW_OPS or op in TS_SLOPE_OPS or op == "Abs":
-        if op == "Rank":
-            return "ratio"  # 时序排名输出 0~1 百分位，不透传输入量纲
+        if op in ("Rank", "Rsquare"):
+            return "ratio"  # 时序排名/R² 为无量纲比例，不透传输入量纲
         return _dim_of(args[0], registry) if args else ""
     if op in IDX_OPS:
         return "count"      # 输出"距极值天数"，与输入量纲无关
@@ -459,6 +470,14 @@ def _dim_of(node: "Node", registry: Dict[str, FieldMeta]) -> str:
         da = _dim_of(args[1], registry)
         db = _dim_of(args[2], registry)
         return da if da == db else "ratio"
+    if op in ("Greater", "Less"):
+        da = _dim_of(args[0], registry)
+        db = _dim_of(args[1], registry)
+        if da == "const":
+            return db
+        if db == "const":
+            return da
+        return da if da == db else ""
     if op == "+" or op == "-":
         da, db = _dim_of(args[0], registry), _dim_of(args[1], registry)
         if da == "const":
@@ -819,14 +838,20 @@ def _rolling_cumsum(a: np.ndarray, w: int) -> np.ndarray:
 
 
 def _rolling_idx_extreme(x: pd.DataFrame, w: int, is_max: bool = True) -> pd.DataFrame:
-    """滚动极值位置：窗口内最大值/最小值的位置，从 1 起（1=窗口最早那天，len=当日）。
+    """滚动极值位置：窗口内最大值/最小值的位置，从 1 起（min_periods=1）。
 
-    [功能] 与 qlib 完全一致：`rolling(w, min_periods=1).apply(lambda x: argmax(x) + 1)`。
+    [功能] 与 qlib 0.9.7 完全一致：
+          qlib `IdxMax._load_internal` = `series.rolling(w, min_periods=1).apply(lambda a: a.argmax() + 1, raw=True)`
+          （IdxMin 用 argmin），注意 qlib 未剔除 NaN，而是直接 numpy argmax/argmin：
+          NaN 在两者中都按“最值”参与比较，窗口内存在 NaN 时返回**首个 NaN 的位置 +1**；
+          窗口内全 NaN（有效计数 0 < min_periods=1）→ 该行返回 NaN。
+          [修正 2026-12-22] 旧实现把 NaN 当作 -inf 跳过，且预热区把左填充 NaN 计入位置：
+          对含内部 NaN 的序列（停牌/财务缺失字段）与预热区（前 w-1 行）均与 qlib 不一致，现修正。
     [入参] x: 宽表 (index=datetime, columns=instrument)；w: 窗口；is_max: 取最大还是最小。
-    [出参] 同形状 DataFrame，取值 1~w；当日值缺失处为 NaN。
-    [口径] 2026-12-15 读 qlib 0.9.7 源码确认：返回的是 **位置+1**，不是"距今天数"。
-          窗口不足 w 时窗口为实际长度（min_periods=1），位置相对该实际窗口起点。
-    [性能] 滑动窗口视图向量化，避免 pandas rolling.apply 的 Python 回调（单条约 30~50ms）。
+    [出参] 同形状 DataFrame，取值 1~w；窗口内全 NaN 或当日全缺失处为 NaN。
+    [口径] 2026-12-15 读 qlib 0.9.7 源码确认：返回的是 **位置+1**，不是"距今天数"；
+          2026-12-22 再读 ops.py 确认 NaN 参与极值比较、预热区窗口为实际长度（无左填充）。
+    [性能] 滑动窗口视图向量化；预热区仅 w-1 行单独处理。
     """
     arr = x.to_numpy(dtype=float)
     t, n = arr.shape
@@ -834,22 +859,37 @@ def _rolling_idx_extreme(x: pd.DataFrame, w: int, is_max: bool = True) -> pd.Dat
     if t == 0 or n == 0:
         return pd.DataFrame(out, index=x.index, columns=x.columns)
     w = max(int(w), 1)
+    filled = arr if is_max else -arr          # 统一按“找最大”处理（NaN 取负仍为 NaN）
 
-    filled = arr if is_max else -arr          # 统一按"找最大"处理
-    # 左侧补 w-1 行 NaN，使第 i 行的窗口正好是 [i-w+1, i]（不足部分自然为缺失）
-    padded = np.vstack([np.full((w - 1, n), np.nan), filled])
-    view = np.lib.stride_tricks.sliding_window_view(padded, w, axis=0)   # (t, n, w)，视图不复制
-    # 按内存预算分块（单块约 150MB），避免 w=250 时一次性展开 5GB
-    chunk = max(1, int(1.5e8 / max(1, n * w * 8)))
-    for s in range(0, t, chunk):
-        e = min(s + chunk, t)
-        blk = view[s:e]                                    # (m, n, w)
-        nanm = np.isnan(blk)
-        cand = np.where(nanm, -np.inf, blk)
-        pos = np.argmax(cand, axis=-1)                     # (m, n)，左侧 NaN 恒不被选中
-        idx = (pos + 1).astype(float)                      # qlib 口径：位置从 1 起
-        idx[nanm.all(axis=-1)] = np.nan                    # 窗口内全缺失 → NaN
-        out[s:e] = idx
+    # 预热区 i < w-1：qlib 的窗口是实际长度 i+1（不含左填充），位置相对实际窗口起点
+    for i in range(min(w - 1, t)):
+        seg = filled[: i + 1]
+        nanm = np.isnan(seg)
+        has_nan = nanm.any(axis=0)
+        all_nan = nanm.all(axis=0)
+        pos = np.argmax(np.where(nanm, -np.inf, seg), axis=0)
+        pos = np.where(has_nan, np.argmax(nanm, axis=0), pos)  # 首个 NaN 胜出
+        val = (pos + 1).astype(float)
+        val[all_nan] = np.nan
+        out[i] = val
+
+    # 满窗区 i >= w-1：窗口长度固定 w = [i-w+1, i]
+    m = t - w + 1
+    if m > 0:
+        view = np.lib.stride_tricks.sliding_window_view(filled, w, axis=0)   # (m, n, w)，视图不复制
+        # 按内存预算分块（单块约 150MB），避免 w=250 时一次性展开 5GB
+        chunk = max(1, int(1.5e8 / max(1, n * w * 8)))
+        for s in range(0, m, chunk):
+            e = min(s + chunk, m)
+            blk = view[s:e]                                    # (k, n, w)
+            nanm = np.isnan(blk)
+            has = nanm.any(axis=-1)
+            alln = nanm.all(axis=-1)
+            pos = np.argmax(np.where(nanm, -np.inf, blk), axis=-1)
+            pos = np.where(has, np.argmax(nanm, axis=-1), pos)  # 首个 NaN 胜出
+            idx = (pos + 1).astype(float)
+            idx[alln] = np.nan                                 # 全缺失窗口 → NaN
+            out[s + w - 1 : e + w - 1] = idx
     return pd.DataFrame(out, index=x.index, columns=x.columns)
 
 
@@ -907,6 +947,130 @@ def _rolling_rank_pct(x: pd.DataFrame, w: int) -> pd.DataFrame:
     return pd.DataFrame(out, index=x.index, columns=x.columns)
 
 
+def _prefix_sum(a: np.ndarray) -> np.ndarray:
+    """沿时间轴构造带前导零的前缀和。
+
+    入参: a 为二维数组 (time, instrument)。
+    出参: (time+1, instrument) 数组，首行为 0。
+    边界: 输入为空时返回仅含首行的零数组。
+    """
+    return np.cumsum(np.vstack([np.zeros((1, a.shape[1])), a]), axis=0)
+
+
+def _rolling_ols_stats(y: pd.DataFrame, w: int):
+    """计算滚动 OLS 的公共前缀统计量。
+
+    入参: y 为宽表 (index=datetime, columns=instrument)；w 为窗口长度。
+    出参: (vals, cnt, s_pos, s_pos2, s_y, s_yy, s_posy, t_index)。
+    边界: 窗口不足 w 时按实际行数统计；NaN 不计入有效样本，不抛异常。
+    """
+    vals = y.to_numpy(dtype=float)
+    t_len, n_cols = vals.shape
+    # 先按标的减去首个有限值。对 slope/R² 是平移不变的，对 resi 会同时平移
+    # 因变量与拟合值，残差保持不变，同时避免大市值/成交额下的前缀和相消。
+    valid = np.isfinite(vals)
+    offsets = np.zeros(n_cols, dtype=float)
+    for j in range(n_cols):
+        finite = np.flatnonzero(valid[:, j])
+        if finite.size:
+            offsets[j] = vals[finite[0], j]
+    centered = vals - offsets[None, :]
+    centered[~valid] = np.nan
+    safe = np.where(valid, centered, 0.0)
+    pos = np.arange(t_len, dtype=float)[:, None]
+    p_cnt = _prefix_sum(valid.astype(float))
+    p_pos = _prefix_sum(np.where(valid, pos, 0.0))
+    p_pos2 = _prefix_sum(np.where(valid, pos * pos, 0.0))
+    p_y = _prefix_sum(safe)
+    p_yy = _prefix_sum(safe * safe)
+    p_posy = _prefix_sum(np.where(valid, pos * centered, 0.0))
+
+    t_index = np.arange(t_len)
+    start = np.maximum(0, t_index - w + 1)
+    cnt = p_cnt[t_index + 1] - p_cnt[start]
+    s_pos = p_pos[t_index + 1] - p_pos[start]
+    s_pos2 = p_pos2[t_index + 1] - p_pos2[start]
+    s_y = p_y[t_index + 1] - p_y[start]
+    s_yy = p_yy[t_index + 1] - p_yy[start]
+    s_posy = p_posy[t_index + 1] - p_posy[start]
+    return centered, cnt, s_pos, s_pos2, s_y, s_yy, s_posy, t_index
+
+
+def _rolling_wma(y: pd.DataFrame, w: int) -> pd.DataFrame:
+    """按 qlib 0.9.7 口径计算滚动 WMA。
+
+    入参: y 为宽表；w 为窗口长度。
+    出参: 同形 DataFrame；不完整窗口按 min_periods=1 计算。
+    边界: 窗口全 NaN 返回 NaN；NaN 位置保留时间权重，并按有效个数求均值。
+    注意: qlib 在权重归一化后使用 np.nanmean(w*x)，不是加权和。
+    """
+    vals = y.to_numpy(dtype=float)
+    t_len, _ = vals.shape
+    valid = np.isfinite(vals)
+    safe = np.where(valid, vals, 0.0)
+    pos = np.arange(1, t_len + 1, dtype=float)[:, None]
+    p_cnt = _prefix_sum(valid.astype(float))
+    p_y = _prefix_sum(safe)
+    p_posy = _prefix_sum(np.where(valid, pos * safe, 0.0))
+
+    t_index = np.arange(t_len)
+    start = np.maximum(0, t_index - w + 1)
+    cnt = p_cnt[t_index + 1] - p_cnt[start]
+    s_y = p_y[t_index + 1] - p_y[start]
+    s_posy = p_posy[t_index + 1] - p_posy[start]
+    win_len = (t_index - start + 1)[:, None].astype(float)
+    weight_sum = win_len * (win_len + 1.0) / 2.0
+    weighted = s_posy - start[:, None] * s_y
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = weighted / (weight_sum * cnt)
+    out[cnt == 0] = np.nan
+    return pd.DataFrame(out, index=y.index, columns=y.columns)
+
+
+def _rolling_resi(y: pd.DataFrame, w: int) -> pd.DataFrame:
+    """滚动时间回归残差（对应 qlib Resi）。
+
+    入参: y 为宽表；w 为窗口长度。
+    出参: 同形 DataFrame；当前值减窗口时间回归拟合值。
+    边界: 有效样本少于 2、时间自变量退化或当前值为 NaN 时返回 NaN。
+    """
+    vals, cnt, s_pos, s_pos2, s_y, _, s_posy, t_index = _rolling_ols_stats(y, w)
+    denom = cnt * s_pos2 - s_pos ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slope = (cnt * s_posy - s_pos * s_y) / denom
+        x_mean = s_pos / cnt
+        y_mean = s_y / cnt
+        pred = y_mean + slope * (t_index[:, None] - x_mean)
+        resi = vals - pred
+    resi[(cnt < 2) | (denom == 0) | np.isnan(vals)] = np.nan
+    return pd.DataFrame(resi, index=y.index, columns=y.columns)
+
+
+def _rolling_rsquare(y: pd.DataFrame, w: int) -> pd.DataFrame:
+    """滚动时间回归 R²（对应 qlib Rsquare）。
+
+    入参: y 为宽表；w 为窗口长度。
+    出参: 同形 DataFrame；数值范围通常为 [0,1]。
+    边界: 有效样本少于 2、分母为 0 或滚动标准差接近 0（atol=2e-5）时返回 NaN；
+          当前行可为 NaN，仍按窗口内有效样本计算（与 qlib 一致）。
+    """
+    _, cnt, s_pos, s_pos2, s_y, s_yy, s_posy, _ = _rolling_ols_stats(y, w)
+    denom_x = cnt * s_pos2 - s_pos ** 2
+    denom_y = cnt * s_yy - s_y ** 2
+    num = cnt * s_posy - s_pos * s_y
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        rvalue = num / np.sqrt(denom_x * denom_y)
+        r2 = rvalue * rvalue
+    r2[(cnt < 2) | (denom_x <= 0) | (denom_y <= 0)] = np.nan
+    safe_y = y.astype(float).where(np.isfinite(y))
+    std = safe_y.rolling(w, min_periods=1).std()
+    mask = np.isclose(std.to_numpy(dtype=float), 0.0, atol=2e-5)
+    r2[mask] = np.nan
+    finite_r2 = np.isfinite(r2)
+    r2[finite_r2] = np.clip(r2[finite_r2], 0.0, 1.0)
+    return pd.DataFrame(r2, index=y.index, columns=y.columns)
+
+
 def _rolling_slope(y: pd.DataFrame, w: int) -> pd.DataFrame:
     """窗口内 y 对时间位置的 OLS 斜率。
 
@@ -918,34 +1082,106 @@ def _rolling_slope(y: pd.DataFrame, w: int) -> pd.DataFrame:
     实现用累计和闭式解（满窗时与 qlib 完全同式）：
         slope = (n·Σ(x·y) − Σx·Σy) / (n·Σx² − (Σx)²)
     """
-    vals = y.to_numpy(dtype=float)
-    t_len, n_col = vals.shape
-    valid = ~np.isnan(vals)
-    pos = np.arange(t_len, dtype=float)[:, None]
-
-    def _pref(a: np.ndarray) -> np.ndarray:
-        """前缀和，行 0 为 0，故前缀[r] 表示前 r 行之和。"""
-        return np.cumsum(np.vstack([np.zeros((1, n_col)), a]), axis=0)
-
-    p_cnt = _pref(valid.astype(float))
-    p_i = _pref(np.where(valid, pos, 0.0))
-    p_ii = _pref(np.where(valid, pos * pos, 0.0))
-    p_y = _pref(np.where(valid, vals, 0.0))
-    p_iy = _pref(np.where(valid, pos * vals, 0.0))
-
-    t1 = np.arange(t_len)
-    start = np.maximum(0, t1 - w + 1)            # 窗口起点（不完整窗口从 0 开始）
-    cnt = p_cnt[t1 + 1] - p_cnt[start]
-    s_i = p_i[t1 + 1] - p_i[start]
-    s_ii = p_ii[t1 + 1] - p_ii[start]
-    s_y = p_y[t1 + 1] - p_y[start]
-    s_iy = p_iy[t1 + 1] - p_iy[start]
-
+    _, cnt, s_i, s_ii, s_y, _, s_iy, _ = _rolling_ols_stats(y, w)
     denom = cnt * s_ii - s_i ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
         slope = (cnt * s_iy - s_i * s_y) / denom
     slope[(cnt < 2) | (denom == 0)] = np.nan
     return pd.DataFrame(slope, index=y.index, columns=y.columns)
+
+
+# ───────────────────── 求值加速：公共子式缓存与同轴快路径（P0） ─────────────────────
+
+
+class SubtreeCache:
+    """表达式子树结果的有界 LRU 缓存（公共子式复用）。
+
+    [功能] 同一子树（如 ``Mean($close, 20)``）在批量枚举/随机采样里会被反复求值，
+           缓存其宽表结果避免重复计算。
+    [入参] max_bytes: 缓存字节上限（按 DataFrame 内存占用估算）；<=0 关闭缓存。
+    [边界] 单条结果超过上限一半则不缓存，避免一条大结果清空整个缓存。
+    [注意] 缓存值是只读共享的：下游算子一律返回新对象，不得对入参原地修改。
+    """
+
+    def __init__(self, max_bytes: int = 128 * 1024 * 1024):
+        """max_bytes 默认 128MB：生产 500 只面板单帧约 12.6MB，可容约 10 个节点；
+        每个 worker 独立一份（不跨进程共享），设 0 可关闭。"""
+        self.max_bytes = int(max_bytes)
+        self._store: "OrderedDict[str, Tuple[pd.DataFrame, int]]" = OrderedDict()
+        self._bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: str) -> Optional[pd.DataFrame]:
+        """取缓存；未命中返回 None 并累计 misses。"""
+        item = self._store.get(key)
+        if item is None:
+            self.misses += 1
+            return None
+        self._store.move_to_end(key)
+        self.hits += 1
+        return item[0]
+
+    def put(self, key: str, df: pd.DataFrame) -> None:
+        """写入缓存并按字节上限淘汰最久未用项。"""
+        if self.max_bytes <= 0 or key in self._store:
+            return
+        nbytes = int(df.memory_usage(deep=False).sum())
+        if nbytes * 2 > self.max_bytes:
+            return
+        self._store[key] = (df, nbytes)
+        self._bytes += nbytes
+        while self._bytes > self.max_bytes and self._store:
+            _, (_, old) = self._store.popitem(last=False)
+            self._bytes -= old
+
+    def clear(self) -> None:
+        """清空缓存（面板重建后必须调用，否则命中旧面板结果）。"""
+        self._store.clear()
+        self._bytes = 0
+
+    @property
+    def nbytes(self) -> int:
+        return self._bytes
+
+
+def _is_pure_const(node: Node) -> bool:
+    """是否为纯常量节点（无字段、无运算、无子节点、常量非空）。"""
+    return (not node.field) and (not node.op) and (not node.args) and node.const is not None
+
+
+def _const_float(node: Node) -> float:
+    """取纯常量节点的数值；调用前须经 ``_is_pure_const`` 判定。"""
+    assert node.const is not None, "非纯常量节点"
+    return float(node.const)
+
+
+def _align2(a: pd.DataFrame, b: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """两宽表对齐：同 index 同 columns 直接返回（免去 align 的索引重建），否则 outer 对齐。"""
+    if a.index.equals(b.index) and a.columns.equals(b.columns):
+        return a, b
+    return a.align(b, join="outer")
+
+
+def _arrays2(a: pd.DataFrame, b: pd.DataFrame):
+    """取两宽表的对齐 numpy 视图，返回 (av, bv, index, columns)。
+
+    快路径: 同轴时跳过 union/reindex（原实现每次 union+reindex 都是全表复制）。
+    """
+    if a.index.equals(b.index) and a.columns.equals(b.columns):
+        return a.to_numpy(), b.to_numpy(), a.index, a.columns
+    idx = a.index.union(b.index)
+    cols = a.columns.union(b.columns)
+    return (a.reindex(index=idx, columns=cols).to_numpy(),
+            b.reindex(index=idx, columns=cols).to_numpy(), idx, cols)
+
+
+def _sanitize_inf(out: pd.DataFrame) -> pd.DataFrame:
+    """inf/-inf 统一置 NaN；无 inf 时直接返回原对象（省掉 replace 的全表复制）。"""
+    arr = out.to_numpy()
+    if np.isinf(arr).any():
+        return out.mask(np.isinf(arr))
+    return out
 
 
 def _to_frame(value, panel: Panel) -> pd.DataFrame:
@@ -961,7 +1197,21 @@ def _to_frame(value, panel: Panel) -> pd.DataFrame:
     raise TypeError(f"无法求值的节点: {value}")
 
 
-def _eval(node: Node, panel: Panel) -> pd.DataFrame:
+def _eval(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) -> pd.DataFrame:
+    """求值入口：memo 非空时按规范化字符串复用已算子树的宽表结果（仅运算节点）。"""
+    if memo is None or not node.op:
+        return _eval_impl(node, panel, memo)
+    key = _canon(node)
+    hit = memo.get(key)
+    if hit is not None:
+        return hit
+    out = _eval_impl(node, panel, memo)
+    memo.put(key, out)
+    return out
+
+
+def _eval_impl(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) -> pd.DataFrame:
+    """递归求值实现；memo 透传给子节点以共享子树缓存。"""
     if node.field or node.const is not None:
         return _to_frame(node, panel)
 
@@ -969,16 +1219,32 @@ def _eval(node: Node, panel: Panel) -> pd.DataFrame:
     args = node.args
 
     if op in ARITH_OPS:
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        a, b = a.align(b, join="outer")
+        lc, rc = _is_pure_const(args[0]), _is_pure_const(args[1])
+        if lc != rc:
+            # 一侧是纯常量：用标量广播，省掉整表常量节点与对齐
+            if lc:
+                a, b = _const_float(args[0]), _eval(args[1], panel, memo)
+            else:
+                a, b = _eval(args[0], panel, memo), _const_float(args[1])
+        else:
+            a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+            a, b = _align2(a, b)
         with np.errstate(divide="ignore", invalid="ignore"):
-            return {"+": a + b, "-": a - b, "*": a * b, "/": a / b}[op]
+            if op == "+":
+                return a + b
+            if op == "-":
+                return a - b
+            if op == "*":
+                return a * b
+            return a / b
 
     if op in TS_WINDOW_OPS:
-        x = _eval(args[0], panel)
+        x = _eval(args[0], panel, memo)
         w = int(args[1].const)
         if op == "Ref":
             return x.shift(w)
+        if op == "Delta":
+            return x - x.shift(w)
         roll = x.rolling(w, min_periods=1)  # 与 qlib Rolling(min_periods=1) 一致：允许不完整窗口
         if op == "Mean":
             return roll.mean()
@@ -997,6 +1263,14 @@ def _eval(node: Node, panel: Panel) -> pd.DataFrame:
             # 与 qlib 对齐：ewm(span=w, min_periods=1).mean()，adjust 取 pandas 默认 True
             # （2026-12-15 读源码确认；写成 adjust=False 会与 qlib 差 0.6% 量级）
             return x.ewm(span=w, min_periods=1).mean()
+        if op == "Med":
+            return roll.median()
+        if op == "WMA":
+            return _rolling_wma(x, w)
+        if op == "Resi":
+            return _rolling_resi(x, w)
+        if op == "Rsquare":
+            return _rolling_rsquare(x, w)
         if op == "Rank":
             # 语义与 qlib 的 Rolling.rank(pct=True) 完全一致（2026-12-14 实测锁定）：
             # 分母为窗口内非缺失个数，并列取 average 排名。曾用 (x <= 当日x).mean()
@@ -1005,14 +1279,14 @@ def _eval(node: Node, panel: Panel) -> pd.DataFrame:
             return _rolling_rank_pct(x, w)
 
     if op in IDX_OPS:
-        # qlib 语义：(窗口内最大值/最小值的位置) 折算为"距今天数"，0 = 当日即为极值
-        x = _eval(args[0], panel)
+        # qlib 语义：返回窗口内极值的位置 + 1（argmax/argmin + 1，1 起，NaN 参与比较）
+        x = _eval(args[0], panel, memo)
         w = int(args[1].const)
         return _rolling_idx_extreme(x, w, is_max=(op == "IdxMax"))
 
     if op in TS_PAIR_OPS:
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        a, b = a.align(b, join="outer")
+        a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+        a, b = _align2(a, b)
         w = int(args[2].const)
         roll = a.rolling(w, min_periods=1)  # 与 qlib PairRolling(min_periods=1) 一致
         if op == "Cov":
@@ -1024,10 +1298,10 @@ def _eval(node: Node, panel: Panel) -> pd.DataFrame:
         return res.mask(zero)
 
     if op in TS_SLOPE_OPS:
-        return _rolling_slope(_eval(args[0], panel), int(args[1].const))
+        return _rolling_slope(_eval(args[0], panel, memo), int(args[1].const))
 
     if op in UNARY_OPS:
-        x = _eval(args[0], panel)
+        x = _eval(args[0], panel, memo)
         with np.errstate(divide="ignore", invalid="ignore"):
             if op == "Abs":
                 return x.abs()
@@ -1036,67 +1310,87 @@ def _eval(node: Node, panel: Panel) -> pd.DataFrame:
             return np.sign(x)
 
     if op in POWER_OPS:
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        a, b = a.align(b, join="outer")
+        # 指数通常是常量：标量广播，免掉整表常量节点（Power($close, 2) 高频路径）
+        if _is_pure_const(args[1]) and not _is_pure_const(args[0]):
+            a, b = _eval(args[0], panel, memo), _const_float(args[1])
+        else:
+            a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+            a, b = _align2(a, b)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             return a ** b
 
     if op == "If":
-        cond = _eval(args[0], panel)
-        a = _eval(args[1], panel)
-        b = _eval(args[2], panel)
-        # 三者共同对齐，避免 a/b 各自与 cond 对齐后形状不一致
-        idx = cond.index.union(a.index).union(b.index)
-        cols = cond.columns.union(a.columns).union(b.columns)
-        cond, a, b = (x.reindex(index=idx, columns=cols) for x in (cond, a, b))
+        cond = _eval(args[0], panel, memo)
+        a = _eval(args[1], panel, memo)
+        b = _eval(args[2], panel, memo)
+        # 三者共同对齐，避免 a/b 各自与 cond 对齐后形状不一致；同轴时跳过 union/reindex
+        if (cond.index.equals(a.index) and a.index.equals(b.index)
+                and cond.columns.equals(a.columns) and a.columns.equals(b.columns)):
+            idx, cols = cond.index, cond.columns
+        else:
+            idx = cond.index.union(a.index).union(b.index)
+            cols = cond.columns.union(a.columns).union(b.columns)
+            cond, a, b = (x.reindex(index=idx, columns=cols) for x in (cond, a, b))
         # qlib 语义：np.where(cond, a, b)，条件 NaN 视为真（取左）
         mask = cond.to_numpy() != 0
         out = np.where(mask, a.to_numpy(), b.to_numpy())
         return pd.DataFrame(out, index=idx, columns=cols)
 
     if op in ("Greater", "Less"):
-        # qlib: np.maximum / np.minimum，逐元素取大取小
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        idx = a.index.union(b.index)
-        cols = a.columns.union(b.columns)
-        av, bv = a.reindex(index=idx, columns=cols).to_numpy(), b.reindex(index=idx, columns=cols).to_numpy()
+        # qlib: np.maximum / np.minimum，逐元素取大取小；同轴时跳过 union/reindex
+        a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+        av, bv, idx, cols = _arrays2(a, b)
         out = np.maximum(av, bv) if op == "Greater" else np.minimum(av, bv)
         return pd.DataFrame(out, index=idx, columns=cols)
 
     if op in ("Gt", "Lt", "Ge", "Le"):
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        idx = a.index.union(b.index)
-        cols = a.columns.union(b.columns)
-        av, bv = a.reindex(index=idx, columns=cols).to_numpy(), b.reindex(index=idx, columns=cols).to_numpy()
+        a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+        av, bv, idx, cols = _arrays2(a, b)
         raw = {"Gt": av > bv, "Lt": av < bv, "Ge": av >= bv, "Le": av <= bv}[op]
         # qlib 用 np.greater 等，NaN 参与比较结果为 False（不是 NaN），故不置 NaN
         return pd.DataFrame(raw.astype(float), index=idx, columns=cols)
 
     if op in ("And", "Or"):
-        a, b = _eval(args[0], panel), _eval(args[1], panel)
-        idx = a.index.union(b.index)
-        cols = a.columns.union(b.columns)
-        av = a.reindex(index=idx, columns=cols).to_numpy() != 0
-        bv = b.reindex(index=idx, columns=cols).to_numpy() != 0
-        res = (av & bv) if op == "And" else (av | bv)
+        a, b = _eval(args[0], panel, memo), _eval(args[1], panel, memo)
+        av, bv, idx, cols = _arrays2(a, b)
+        avb, bvb = av != 0, bv != 0
+        res = (avb & bvb) if op == "And" else (avb | bvb)
         return pd.DataFrame(res.astype(float), index=idx, columns=cols)
 
     raise NotImplementedError(f"求值器未实现算子: {op}")
 
 
-def evaluate(node: Node, panel: Panel) -> pd.DataFrame:
+def evaluate(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) -> pd.DataFrame:
     """本地向量化求值，返回宽表 (index=datetime, columns=instrument)。
 
+    入参:
+        node: 已解析的 AST
+        panel: 字段 → 宽表
+        memo: 可选子树缓存；批量求值时传入同一个实例可复用公共子树结果。
     注意:
         inf 统一置 NaN；全 NaN 列保留（由下游覆盖率门槛淘汰）。
     """
-    out = _eval(node, panel)
-    out = out.replace([np.inf, -np.inf], np.nan)
-    return out
+    out = _eval(node, panel, memo)
+    return _sanitize_inf(out)
 
 
 def to_series(wide: pd.DataFrame) -> pd.Series:
-    """宽表 → (instrument, datetime) MultiIndex Series，与既有标签/因子面板对齐。"""
+    """宽表 → (instrument, datetime) MultiIndex Series，与既有标签/因子面板对齐。
+
+    出参顺序: 先按 instrument 升序、再按 datetime 升序（等价 sort_index 结果）。
+    注意:
+        NaN 一律保留（对应 stack(future_stack=True) 语义）。
+        快路径: index/columns 均单调递增、columns 无重复且列 dtype 全为 float64 时，
+        目标顺序本就等于"转置后按行扁平"，直接构造 MultiIndex 而无需 stack + 全量比较排序
+        （实测单条省约 60ms）；条件不满足时回退原实现，结果逐位一致。
+    """
+    if (wide.index.is_monotonic_increasing and wide.columns.is_monotonic_increasing
+            and wide.columns.is_unique and len(wide.columns) > 0
+            and all(dt == np.float64 for dt in wide.dtypes)):
+        vals = wide.to_numpy(copy=False).T.ravel()
+        idx = pd.MultiIndex.from_product(
+            [wide.columns, wide.index], names=["instrument", "datetime"])
+        return pd.Series(vals, index=idx, name="value")
     try:
         s = wide.stack(future_stack=True)  # pandas>=2.1 新实现，保留 NaN
     except TypeError:  # 兼容旧版本

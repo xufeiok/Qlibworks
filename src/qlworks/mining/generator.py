@@ -9,7 +9,7 @@
     sample(n, seed)                 随机语法树采样（结构受 grammar 约束）
 
 [约束]
-    - 只生成 grammar 能校验通过的表达式（深度≤4、节点≤12、窗口取自允许集合）。
+    - 只生成 grammar 能校验通过的表达式（深度≤5、节点≤12、窗口取自允许集合）。
     - 生成阶段即做规范化去重，避免同一表达式换皮进入账本。
     - 显式排除 x-x / x/x 这类退化结构（对截面 IC 恒为常数或 NaN，白耗算力）。
 
@@ -31,9 +31,11 @@ from qlworks.mining import grammar as G
 # 注意：这里必须与 grammar 的算子白名单同步。2026-12-14 发现 Rank 已进 grammar
 # 的 TS_WINDOW_OPS，但生成器漏了它，导致 600 条批次里 Rank 出现 0 次。
 _TS_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Rank", "Skew", "Kurt",
-           "Corr", "Cov", "Slope", "EMA", "IdxMax", "IdxMin")
+           "Corr", "Cov", "Slope", "EMA", "IdxMax", "IdxMin",
+           "Delta", "WMA", "Med", "Resi", "Rsquare")
 _PAIR_OPS = ("Corr", "Cov")
 _ARITH = ("+", "-", "*", "/")
+_POWER_EXPONENTS = (2, 3)
 
 
 class Generator:
@@ -79,8 +81,8 @@ class Generator:
             return self._leaf(rng)
 
         kind = rng.choices(
-            ["ts1", "ts2", "arith", "cmp", "unary"],
-            weights=[34, 10, 30, 12, 14], k=1,
+            ["ts1", "ts2", "arith", "cmp", "unary", "pow", "maxmin"],
+            weights=[30, 9, 26, 11, 14, 5, 5], k=1,
         )[0]
 
         if kind == "ts1":
@@ -106,6 +108,18 @@ class Generator:
             if G.to_qlib(left) == G.to_qlib(right):
                 right = self._leaf(rng)
             return G.op_node(rng.choice(["Gt", "Lt", "Ge", "Le"]), left, right)
+        if kind == "pow":
+            # 幂指数固定为小常量集合，避免引入额外配置和无界参数搜索。
+            return G.op_node("Power", self._make(rng, depth + 1),
+                             G.const_node(rng.choice(_POWER_EXPONENTS)))
+        if kind == "maxmin":
+            # Greater/Less 为逐元素取大/取小，不是布尔比较。
+            left = self._make(rng, depth + 1)
+            right = self._make(rng, depth + 1)
+            if G.to_qlib(left) == G.to_qlib(right):
+                # 保证两侧是不同子表达式：用同序列短窗均值作为另一侧
+                right = G.op_node("Mean", left, G.const_node(5))
+            return G.op_node(rng.choice(["Greater", "Less"]), left, right)
         return G.op_node(rng.choice(["Abs", "Log", "Sign"]), self._make(rng, depth + 1))
 
     def one(self, rng: random.Random) -> Optional[G.Node]:
@@ -173,10 +187,30 @@ class Generator:
                 out.append(G.op_node(op, base))
         return out
 
-    def estimate_universe_size(self) -> Dict[str, int]:
-        """解析法估算 level<=2 的唯一表达式数量（不构造节点，常数内存）。
+    def _p0_binary_templates(self) -> List[G.Node]:
+        """P0 二元算子的最小模板覆盖。
 
-        口径与 enumerate_universe 的构造规则一致：
+        入参: 无，使用实例的 fields 与 windows。
+        出参: 每个字段 4 条确定性模板（Power 两档指数、Greater/Less 对自身均值）。
+        边界: 不改变 depth/node 上限，也不进入核心两两配对空间估算。
+        """
+        win = 20 if 20 in self.windows else (
+            self.windows[0] if self.windows else G.DEFAULT_WINDOWS[0]
+        )
+        out: List[G.Node] = []
+        for field in self.fields:
+            base = G.field_node(field)
+            for exponent in _POWER_EXPONENTS:
+                out.append(G.op_node("Power", base, G.const_node(exponent)))
+            mean = G.op_node("Mean", base, G.const_node(win))
+            out.append(G.op_node("Greater", base, mean))
+            out.append(G.op_node("Less", base, mean))
+        return out
+
+    def estimate_universe_size(self) -> Dict[str, int]:
+        """解析法估算核心 level<=2 的唯一表达式数量（不构造节点，常数内存）。
+
+        口径与 enumerate_universe 的核心两两构造规则一致（不含 P0 最小二元模板补充）：
             + 和 * 允许同序列（x+x、x*x 合法），- 和 / 仅不同序列；
             比较（Sum(Gt/Lt, w≥60) 形式）与 Corr 仅不同序列；
             Slope 只依赖单操作数（去重后为 lv1×窗口）。
@@ -233,6 +267,12 @@ class Generator:
         lv1 = self._level1()
         lv1_str = [G.to_qlib(n) for n in lv1]
         for node in lv1:
+            if not push(node):
+                return out
+
+        # P0 二元算子最小模板覆盖：置于两两配对之前，预算较小时也能命中；
+        # 这些有界模板不纳入 estimate_universe_size 的核心两两估算。
+        for node in self._p0_binary_templates():
             if not push(node):
                 return out
 

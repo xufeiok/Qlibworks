@@ -46,20 +46,28 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 from qlworks.mining import grammar as G
-from qlworks.pipeline_config import INSTRUMENTS, MINING_START_DATE, MINING_END_DATE
+from qlworks.pipeline_config import (
+    FILTER_LIMIT_UPDOWN,
+    FILTER_NEW_STOCKS,
+    FILTER_ST,
+    INSTRUMENTS,
+    MINING_END_DATE,
+    MINING_START_DATE,
+    RESEARCH_PROTOCOL_VERSION,
+)
 
 # 抽样与窗口默认值（冻结口径：定了之后不许改，否则历史 IC 不可比）
 DEFAULT_N = 500
 DEFAULT_START = MINING_START_DATE
 DEFAULT_END = MINING_END_DATE
 DEFAULT_SEED = 7
-SAMPLE_ALGO_VERSION = "pit_multi_snapshot_v2"
+SAMPLE_ALGO_VERSION = "pit_multi_snapshot_v3"
 
 # 辅助轴字段：必须进面板供中性化使用，但绝不能进 G.numeric_fields()
 # （那是生成器的算术原子池，行业编码参与加减乘除会产出无意义表达式）。
@@ -364,6 +372,35 @@ def _ref_worker_one(name: str):
         return name, None
 
 
+def exposure_ok_series(expo: pd.DataFrame,
+                       indmv_names: Optional[Sequence[str]]) -> pd.Series:
+    """按因子粒度计算暴露门是否通过。
+
+    入参:
+        expo: _exposure_metrics_wide 的输出，index=因子键，含
+              price_r2/resid_keep/indmv_ic 列。
+        indmv_names: 本批次需要 indmv_ic 的因子键；None=全部。
+    出参:
+        与 expo.index 对齐的 bool Series；价格门列缺失时为 False（fail-closed）。
+    说明:
+        未在 indmv_names 里的因子 indmv_ic 本来就是 NaN，不能连带判失败。
+    """
+    if not {"price_r2", "resid_keep"}.issubset(expo.columns):
+        return pd.Series(False, index=expo.index, dtype=bool)
+    ok = expo[["price_r2", "resid_keep"]].notna().all(axis=1)
+    if indmv_names is None:
+        ok &= expo["indmv_ic"].notna() if "indmv_ic" in expo.columns else False
+    else:
+        selected = expo.index.isin(list(indmv_names))
+        if selected.any():
+            col_ok = (
+                expo["indmv_ic"].notna() if "indmv_ic" in expo.columns
+                else pd.Series(False, index=expo.index)
+            )
+            ok &= (~selected) | col_ok
+    return ok
+
+
 class LiteEval:
     """抽样快筛器。
 
@@ -376,11 +413,15 @@ class LiteEval:
 
     def __init__(self, n_instruments: int = DEFAULT_N, start: str = DEFAULT_START,
                  end: str = DEFAULT_END, cache_dir: Optional[str] = None,
-                 seed: int = DEFAULT_SEED):
+                 seed: int = DEFAULT_SEED, subtree_cache_mb: int = 128,
+                 eligibility_filter: bool = True):
         self.n = int(n_instruments)
         self.start = start
         self.end = end
         self.seed = int(seed)
+        # 子树结果缓存（公共子式复用）；<=0 关闭。worker 各自持有，按字节上限淘汰。
+        self._sub_cache = G.SubtreeCache(max_bytes=int(subtree_cache_mb) * 1024 * 1024)
+        self.eligibility_filter = bool(eligibility_filter)
         self.cache_dir = Path(cache_dir) if cache_dir else (_project_root() / "factor_data" / "mining" / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.panel: Dict[str, pd.DataFrame] = {}
@@ -388,6 +429,8 @@ class LiteEval:
         self.instruments: List[str] = []
         self._prepared = False
         self._dates: Optional[pd.DatetimeIndex] = None
+        self._eligibility_wide: Optional[pd.DataFrame] = None
+        self._sample_sig_value: Optional[str] = None
         # 按标签周期分桶的对照池周频 IC（5 日与 20 日标签不可混用）；
         # 键 = (horizon, 排序后的因子名单元组)，避免不同名单互相误命中
         self._ref_weekly_memo: Dict[tuple, pd.DataFrame] = {}
@@ -420,7 +463,9 @@ class LiteEval:
         return hashlib.sha1("|".join(sorted(all_fields)).encode()).hexdigest()[:8]
 
     def _sample_sig(self) -> str:
-        """股票池内容与抽样算法版本签名，防止池更新后误命中旧缓存。"""
+        """股票池、研究协议与数据快照签名，防止池/数据更新后误命中旧缓存。"""
+        if self._sample_sig_value:
+            return self._sample_sig_value
         import hashlib
         from qlworks.config import QLIB_DATA_DIR
 
@@ -429,11 +474,79 @@ class LiteEval:
             raw = pool.read_bytes()
         except Exception:
             raw = str(pool).encode("utf-8")
+        try:
+            from qlworks.evaluation.factor_stats import qlib_source_signature
+
+            data_sig = qlib_source_signature(Path(QLIB_DATA_DIR), INSTRUMENTS)
+        except Exception:
+            data_sig = "data_unavailable"
         h = hashlib.sha1()
         h.update(SAMPLE_ALGO_VERSION.encode("ascii"))
         h.update(b"|")
         h.update(raw)
-        return h.hexdigest()[:8]
+        h.update(f"|protocol={RESEARCH_PROTOCOL_VERSION}".encode("ascii"))
+        h.update(
+            f"|elig={int(FILTER_ST)}:{int(FILTER_NEW_STOCKS)}:"
+            f"{int(FILTER_LIMIT_UPDOWN)}:{int(self.eligibility_filter)}".encode("ascii")
+        )
+        h.update(f"|data={data_sig}".encode("ascii"))
+        self._sample_sig_value = h.hexdigest()[:8]
+        return self._sample_sig_value
+
+    def _ensure_eligibility_wide(self) -> None:
+        """构建与面板同轴的逐日 ST/次新股资格掩码。
+
+        入参: 无，使用 self.instruments 与 self._dates。
+        出参: 无；结果写入 self._eligibility_wide。
+        边界: eligibility_filter=False 或数据未就绪时保持 None。
+        异常: ST/IPO 基础数据缺失时向上抛出，按 fail-closed 中止。
+        注意: 掩码只作用于标签/IC，不删除原始因子面板。
+        """
+        if not self.eligibility_filter or self._eligibility_wide is not None:
+            return
+        if not self.instruments or self._dates is None:
+            return
+        from qlworks.factors.filter_utils import build_tradeable_mask
+        from qlworks.config import QLIB_DATA_DIR
+
+        mask = build_tradeable_mask(
+            self.instruments,
+            self._dates,
+            filter_new_stocks=FILTER_NEW_STOCKS,
+            filter_st=FILTER_ST,
+            data_dir=Path(QLIB_DATA_DIR),
+        )
+        arr = np.zeros((len(self._dates), len(self.instruments)), dtype=bool)
+        col_pos = {str(c).lower(): i for i, c in enumerate(self.instruments)}
+        for di, dt in enumerate(self._dates):
+            allowed = mask.get(pd.Timestamp(dt), set()) if mask is not None else set()
+            for code in allowed:
+                pos = col_pos.get(str(code).lower())
+                if pos is not None:
+                    arr[di, pos] = True
+        self._eligibility_wide = pd.DataFrame(
+            arr, index=self._dates, columns=self.instruments
+        )
+
+    def _apply_eligibility_wide(self) -> None:
+        """将资格掩码应用到当前标签宽表。
+
+        入参: 无。
+        出参: 无；就地更新当前及缓存宽表。
+        边界: 未启用过滤或宽表为空时不操作。
+        异常: 无。
+        注意: 使用 where 将不合格样本标签置 NaN，不修改因子面板。
+        """
+        if self._label_wide is None or self._eligibility_wide is None:
+            return
+        eligibility = self._eligibility_wide.reindex(
+            index=self._label_wide.index,
+            columns=self._label_wide.columns,
+        ).fillna(False).astype(bool)
+        masked = self._label_wide.where(eligibility)
+        self._label_wide = masked
+        h = int(getattr(self, "_active_horizon", 5) or 5)
+        self._label_wide_cache[h] = masked
 
     def _panel_path(self) -> Path:
         return self.cache_dir / (
@@ -705,6 +818,8 @@ class LiteEval:
         """
         if self._prepared and not force:
             return
+        # 面板可能重建/重载：旧缓存值已与新面板不对应，必须先清空
+        self._sub_cache.clear()
         if not force and self._panel_path().exists() and self._label_path().exists():
             self._load_cache()
             self._ensure_label_wide()
@@ -764,7 +879,8 @@ class LiteEval:
             raw = raw.rename(columns={raw.columns[0]: LABEL_NAME})
             try:
                 filt = filter_untradeable_labels(
-                    raw, self._q(), self.start, self.end, horizon=5
+                    raw, self._q(), self.start, self.end, horizon=5,
+                    filter_st=FILTER_ST,
                 )
                 if filt is None or filt.empty:
                     raise RuntimeError("过滤结果为空")
@@ -823,7 +939,8 @@ class LiteEval:
             raw = raw.rename(columns={raw.columns[0]: f"LABEL_{horizon}D"})
             try:
                 filt = filter_untradeable_labels(
-                    raw, self._q(), self.start, self.end, horizon=horizon
+                    raw, self._q(), self.start, self.end, horizon=horizon,
+                    filter_st=FILTER_ST,
                 )
                 if filt is None or filt.empty:
                     raise RuntimeError("过滤结果为空")
@@ -855,7 +972,9 @@ class LiteEval:
         """
         h = int(horizon)
         if getattr(self, "_active_horizon", None) == h and self._label_wide is not None:
+            self._apply_eligibility_wide()
             return
+        self._ensure_eligibility_wide()
         cache = self._label_wide_cache.setdefault(h, None)
         if cache is None:
             cache = self._load_label_wide_fast(h)
@@ -871,6 +990,7 @@ class LiteEval:
             self._save_label_wide_fast(cache, h)
         self._label_wide = cache
         self._active_horizon = h
+        self._apply_eligibility_wide()
 
     def _load_cache(self) -> None:
         """缓存命中路径：从 parquet 装配面板与标签，不碰 qlib。
@@ -913,7 +1033,9 @@ class LiteEval:
 
     def _ensure_label_wide(self) -> None:
         """构建标签宽表与逐日秩（一次性，供 _daily_ic_fast 复用）。"""
+        self._ensure_eligibility_wide()
         if self._label_wide is not None:
+            self._apply_eligibility_wide()
             return
         h = int(getattr(self, "_active_horizon", 5) or 5)
         cache = self._label_wide_cache.get(h)
@@ -928,6 +1050,7 @@ class LiteEval:
             self._save_label_wide_fast(cache, h)
         self._label_wide_cache[h] = cache
         self._label_wide = cache
+        self._apply_eligibility_wide()
 
     @staticmethod
     def _rowwise_corr(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
@@ -957,6 +1080,8 @@ class LiteEval:
         口径: 在"因子与标签同时非缺失"的样本子集内取平均秩后算 Pearson（等价 Spearman）。
               实现上对每个因子先把非子集位置置 NaN 再 rank(axis=1)——pandas 的 rank 会跳过 NaN，
               因此得到的正是子集内的平均秩，且一次向量化完成所有交易日，无逐日循环。
+        [实测备忘] 曾尝试自研 numpy 逐行平均秩替代 pandas.rank：结果一致但慢约 20%
+              （pandas.rank 为 Cython 实现，argsort+分组平均的多趟 numpy 抵不过），已放弃，勿重复尝试。
         """
         self._ensure_label_wide()
         y_df = self._label_wide
@@ -1092,7 +1217,8 @@ class LiteEval:
                 head = gr[:cut]
                 head = head[np.isfinite(head)]
                 d = -1.0 if (head.size and float(np.mean(head)) < 0) else 1.0
-            net = d * gr - tr * 2.0 * c
+            # tr 为多空两腿平均单边换手；两腿买卖合计交易名义为 4*tr。
+            net = d * gr - tr * 4.0 * c
             net_oos = net[cut:]
             sd = float(np.std(net, ddof=1)) if net.size > 1 else np.nan
             sharpe = (float(np.mean(net)) / sd * np.sqrt(ppy)) if sd and sd > 1e-12 else np.nan
@@ -1484,7 +1610,7 @@ class LiteEval:
         """单表达式求值，返回 (instrument, datetime) MultiIndex Series。"""
         if not self._prepared:
             self.prepare()
-        wide = G.evaluate(node, self.panel)
+        wide = G.evaluate(node, self.panel, memo=self._sub_cache)
         return G.to_series(wide)
 
     def evaluate_batch(self, items: Sequence[Tuple[str, G.Node]],
@@ -1511,7 +1637,8 @@ class LiteEval:
         cols_done: Dict[str, pd.DataFrame] = {}
         for fp, node in items:
             try:
-                cols_done[fp] = G.evaluate(node, self.panel)  # 直接保留宽表，避免 stack 往返
+                # 直接保留宽表，避免 stack 往返；同一批共用子树缓存
+                cols_done[fp] = G.evaluate(node, self.panel, memo=self._sub_cache)
             except Exception as exc:  # 单条失败不拖垮整批
                 if progress:
                     print(f"  [跳过] {fp} 求值失败: {exc}")
@@ -1580,9 +1707,7 @@ class LiteEval:
                     and all(c in expo.columns for c in ("price_r2", "resid_keep"))
                 )
                 if expo_ok:
-                    expo_ok_s = expo[["price_r2", "resid_keep"]].notna().all(axis=1)
-                    if need_indmv:
-                        expo_ok_s &= expo["indmv_ic"].notna()
+                    expo_ok_s = exposure_ok_series(expo, indmv_names)
                     metrics["exposure_ok"] = expo_ok_s
         except Exception as exc:
             print(f"  [警告] 暴露指标计算失败，按 fail-closed 处理: {exc}", file=sys.stderr)

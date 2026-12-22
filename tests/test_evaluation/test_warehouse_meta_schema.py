@@ -499,6 +499,7 @@ def test_deep_eval_uses_scratch_when_warehouse_missing(tmp_path, monkeypatch):
         qlib_data_dir=tmp_path,
         instruments_dir=inst_dir,
         report_extras=False,
+        apply_eligibility_filter=False,
     )
     assert calls == {"scratch": 1, "warehouse": 0, "scratch_meta": 1}
     assert results[0]["storage_source"] == "scratch"

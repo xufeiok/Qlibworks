@@ -99,7 +99,26 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
         return {"pbo": float("nan"), "n_splits": 0, "n_factors": 0, "n_obs": 0,
                 "median_logit": float("nan"), "note": "样本不足（需 T>=8 且 N>=2）"}
     T, N = mat.shape
-    # NaN 用 0 中性填充，避免使用全样本列均值造成轻微跨块信息泄漏。
+    finite = np.isfinite(mat)
+    min_finite = min(T, max(8, int(np.ceil(T * 0.5))))
+    valid_cols = np.zeros(N, dtype=bool)
+    for j in range(N):
+        if int(finite[:, j].sum()) < min_finite:
+            continue
+        col_vals = mat[finite[:, j], j]
+        if float(np.std(col_vals)) > 1e-12:
+            valid_cols[j] = True
+    mat = mat[:, valid_cols]
+    if mat.shape[1] < 2:
+        return {
+            "pbo": float("nan"),
+            "n_splits": 0,
+            "n_factors": int(mat.shape[1]),
+            "n_obs": int(T),
+            "median_logit": float("nan"),
+            "note": "有效非退化列不足（需至少 2 条有限且非常数序列）",
+        }
+    # 保留足够有限的列后，再对局部缺失按中性 0 填充。
     mat = np.where(np.isfinite(mat), mat, 0.0)
 
     # 块数自适应：保证每块至少 2 期
@@ -107,12 +126,13 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
     if s % 2:
         s -= 1
     if s < 4:
-        return {"pbo": float("nan"), "n_splits": 0, "n_factors": N, "n_obs": T,
+        return {"pbo": float("nan"), "n_splits": 0, "n_factors": int(mat.shape[1]), "n_obs": T,
                 "median_logit": float("nan"), "note": f"期数过少（T={T}）"}
     edges = np.linspace(0, T, s + 1).astype(int)
-    bsum = np.zeros((s, N))
-    bsq = np.zeros((s, N))
-    bcnt = np.zeros((s, N))
+    n_valid = int(mat.shape[1])
+    bsum = np.zeros((s, n_valid))
+    bsq = np.zeros((s, n_valid))
+    bcnt = np.zeros((s, n_valid))
     for i in range(s):
         blk = mat[edges[i]:edges[i + 1]]
         bsum[i] = blk.sum(axis=0)
@@ -136,7 +156,7 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
         sr_te = _sr(te_sum, te_sq, te_cnt)
         # 测试集排名：1=最差，N=最好
         rank = int((sr_te <= sr_te[best]).sum())
-        omega = rank / (N + 1.0)
+        omega = rank / (n_valid + 1.0)
         omega = min(max(omega, 1e-6), 1 - 1e-6)
         logits.append(math.log(omega / (1 - omega)))
 
@@ -144,7 +164,7 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
     return {
         "pbo": float((logits <= 0).mean()),
         "n_splits": int(len(logits)),
-        "n_factors": int(N),
+        "n_factors": int(mat.shape[1]),
         "n_obs": int(T),
         "median_logit": float(np.median(logits)) if len(logits) else float("nan"),
         "n_blocks": int(s),

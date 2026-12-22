@@ -4,12 +4,14 @@
 如果残差 IC 塌到 0，说明这条入池因子本质是价格/市值伪装。
 """
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-sys.path.insert(0, r"E:\Quant\Qlibworks\src")
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
 from qlworks.mining import grammar as G
 from qlworks.mining.lite_eval import LiteEval
 

@@ -94,7 +94,7 @@ def build_admission_window(cutoff_date: str, years: int) -> dict:
 # 标签与因子序列加载（warehouse 单文件 data.parquet，instrument 统一小写）
 # ══════════════════════════════════════════════════════════════════════
 
-_LABEL_CACHE_VERSION = "admission_label_cache_v2"
+_LABEL_CACHE_VERSION = "admission_label_cache_v3"
 
 
 def _default_label_cache_dir() -> Path:
@@ -184,6 +184,8 @@ def _label_cache_path(
     end: str,
     horizon: int,
     source_sig: str,
+    neutralize: bool = True,
+    apply_eligibility_filter: bool = True,
 ) -> Path:
     """构造准入标签缓存路径；键包含完整口径与数据源版本。"""
     payload = "|".join([
@@ -196,6 +198,8 @@ def _label_cache_path(
         str(end)[:10],
         str(int(horizon)),
         str(source_sig),
+        "neutralize=1" if neutralize else "neutralize=0",
+        "eligibility=1" if apply_eligibility_filter else "eligibility=0",
     ])
     digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
     root = Path(cache_dir) if cache_dir is not None else _default_label_cache_dir()
@@ -222,7 +226,9 @@ def _atomic_write_parquet(df: pd.DataFrame, path: Path) -> None:
 
 def load_label_frame(label_expr: str, label_name: str, instruments: str,
                      qlib_data_dir: Path, start: str, end: str,
-                     horizon: int = 5, cache_dir: Optional[Path] = None) -> Optional[pd.Series]:
+                     horizon: int = 5, cache_dir: Optional[Path] = None,
+                     neutralize: bool = True,
+                     apply_eligibility_filter: bool = True) -> Optional[pd.Series]:
     """准入窗口标签（DK_L 中性化 + 可交易过滤）。qlib.init 幂等。
 
     口径对齐深评 B 与训练端：标签先做行业+市值截面中性化（纯 alpha 残差），
@@ -253,6 +259,8 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             end=end,
             horizon=horizon,
             source_sig=source_sig,
+            neutralize=neutralize,
+            apply_eligibility_filter=apply_eligibility_filter,
         )
         if cache_path.exists():
             try:
@@ -277,8 +285,16 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         from qlib.config import REG_CN
         from qlib.config import C as _QCLIB_CONFIG
         from qlib.data import D
-        from qlworks.factors.filter_utils import filter_untradeable_labels
-        from qlworks.pipeline_config import filter_df_by_instrument_periods
+        from qlworks.factors.filter_utils import (
+            build_tradeable_mask,
+            filter_untradeable_labels,
+            mask_label_frame_by_tradeable_mask,
+        )
+        from qlworks.pipeline_config import (
+            FILTER_NEW_STOCKS,
+            FILTER_ST,
+            filter_df_by_instrument_periods,
+        )
         from .label_pipeline import build_dk_label
 
         qlib.init(
@@ -297,7 +313,10 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             raw.columns = raw.columns.droplevel(1)
         col_names = [label_name, "sw_l1", "circ_mv"][:len(raw.columns)]
         raw.columns = col_names
-        raw = filter_untradeable_labels(raw, insts, start, end, horizon=horizon)
+        raw = filter_untradeable_labels(
+            raw, insts, start, end, horizon=horizon, filter_st=FILTER_ST,
+            data_dir=Path(qlib_data_dir),
+        )
         if raw is None or raw.empty:
             return None
         raw = filter_df_by_instrument_periods(
@@ -306,23 +325,38 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         if raw is None or raw.empty:
             return None
 
+        if apply_eligibility_filter:
+            trade_mask = build_tradeable_mask(
+                insts,
+                raw.index.get_level_values("datetime").unique(),
+                filter_new_stocks=FILTER_NEW_STOCKS,
+                filter_st=FILTER_ST,
+                data_dir=Path(qlib_data_dir),
+            )
+            raw = mask_label_frame_by_tradeable_mask(
+                raw, trade_mask, label_name
+            )
+
         flat = raw.reset_index()
         flat["instrument"] = flat["instrument"].str.lower()
         flat["datetime"] = pd.to_datetime(flat["datetime"])
 
         # 标签 DK_L 中性化（行业+市值）；失败按缺失处理，不退回原始标签。
-        try:
-            neu = build_dk_label(
-                flat, label_name, "sw_l1", "circ_mv",
-                quantile_norm=False, strict_exposures=True,
-            )
-            if neu.notna().sum() < 30:
-                logger.error("[factor_stats] 准入标签中性化样本不足，返回 None")
+        if neutralize:
+            try:
+                neu = build_dk_label(
+                    flat, label_name, "sw_l1", "circ_mv",
+                    quantile_norm=False, strict_exposures=True,
+                )
+                if neu.notna().sum() < 30:
+                    logger.error("[factor_stats] 准入标签中性化样本不足，返回 None")
+                    return None
+                flat[label_name] = neu
+            except Exception as e:
+                logger.error(f"[factor_stats] 准入标签中性化失败({e})，返回 None")
                 return None
-            flat[label_name] = neu
-        except Exception as e:
-            logger.error(f"[factor_stats] 准入标签中性化失败({e})，返回 None")
-            return None
+        else:
+            flat[label_name] = pd.to_numeric(flat[label_name], errors="coerce")
 
         series = flat.set_index(["instrument", "datetime"]).sort_index()[label_name]
         try:
@@ -612,7 +646,7 @@ def compute_correlation_matrix(
         len(sorted_codes),
     ]
     corr_sum = np.zeros((n_cols, n_cols), dtype="float64")
-    n_dates = 0
+    corr_cnt = np.zeros((n_cols, n_cols), dtype="float64")
     for left, right in zip(boundaries[:-1], boundaries[1:]):
         positions = order[left:right]
         block = values[positions]
@@ -632,11 +666,14 @@ def compute_correlation_matrix(
         else:
             # 缺测时 Pandas 会按两两公共样本重新秩化，保留该口径确保结果一致。
             corr = ranked.corr(method="spearman").to_numpy(dtype="float64")
-        corr_sum += np.nan_to_num(corr, nan=0.0)
-        n_dates += 1
-    if n_dates == 0:
+        finite = np.isfinite(corr)
+        corr_sum[finite] += corr[finite]
+        corr_cnt[finite] += 1.0
+    if not np.isfinite(corr_cnt).any() or corr_cnt.max() <= 0:
         return pd.DataFrame()
-    return pd.DataFrame(corr_sum / n_dates, index=cols, columns=cols)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = corr_sum / corr_cnt
+    return pd.DataFrame(out, index=cols, columns=cols)
 
 
 def check_correlation(new_factor: str, existing_factors: list[dict],
@@ -720,6 +757,88 @@ def _cross_sectional_residual(
     return pd.Series(out_vals, index=frame.index, dtype=float)
 
 
+def _long_short_gross_turnover(
+    signal: pd.Series,
+    label: pd.Series,
+    horizon: int = 5,
+    quantile: float = 0.2,
+) -> tuple[float, float]:
+    """计算多空组合的毛收益与单边换手（用于成本后边际贡献检验）。
+
+    入参:
+        signal: 因子/组合得分序列，MultiIndex(instrument, datetime)。
+        label: 未来收益标签序列，索引与 signal 对齐。
+        horizon: 调仓间隔（交易日），按非重叠采样降低标签重叠。
+        quantile: 多头/空头各自选取的截面分位比例。
+    出参:
+        (平均每期方向对齐后的毛多空收益, 平均单腿单边换手)。
+        样本不足时返回 (nan, nan)。
+    边界:
+        首期从空仓建仓按满换手 1.0 计费，这是真实初始交易成本，
+        不做稳态换手平滑；`horizon=None` 按 5 日处理。
+    说明:
+        多空各 1 单位名义：若单腿单边换手为 t，多空两腿买卖合计
+        交易名义为 4t，故调用方应按 `4 × 换手 × 单边费率` 扣费。
+    """
+    if signal is None or label is None:
+        return float("nan"), float("nan")
+    frame = pd.concat({"sig": signal, "ret": label}, axis=1).dropna()
+    if frame.empty or not isinstance(frame.index, pd.MultiIndex):
+        return float("nan"), float("nan")
+    if "datetime" not in frame.index.names:
+        return float("nan"), float("nan")
+    dates = frame.index.get_level_values("datetime").unique().sort_values()
+    step = max(int(horizon or 5), 1)
+    rebal_dates = dates[::step]
+    prev_long: Optional[set] = None
+    prev_short: Optional[set] = None
+    raw_gross: list[float] = []
+    turn_list: list[float] = []
+    for dt in rebal_dates:
+        try:
+            day = frame.xs(dt, level="datetime")
+        except KeyError:
+            continue
+        vals = day["sig"].to_numpy(dtype="float64")
+        rets = day["ret"].to_numpy(dtype="float64")
+        valid = np.isfinite(vals) & np.isfinite(rets)
+        n_valid = int(valid.sum())
+        if n_valid < 20:
+            continue
+        vals = vals[valid]
+        rets = rets[valid]
+        names = day.index.to_numpy()[valid]
+        n = max(int(n_valid * float(quantile)), 1)
+        if n * 2 >= n_valid:
+            n = max(n_valid // 4, 1)
+        order = np.argsort(vals, kind="stable")
+        short_idx = order[:n]
+        long_idx = order[-n:]
+        gross = float(rets[long_idx].mean() - rets[short_idx].mean())
+        long_set = set(names[long_idx].tolist())
+        short_set = set(names[short_idx].tolist())
+        if prev_long is None or prev_short is None:
+            turn = 1.0
+        else:
+            turn = 0.5 * (
+                len(long_set - prev_long) / max(n, 1)
+                + len(short_set - prev_short) / max(n, 1)
+            )
+        raw_gross.append(gross)
+        turn_list.append(float(turn))
+        prev_long, prev_short = long_set, short_set
+    if len(raw_gross) < 3:
+        return float("nan"), float("nan")
+    # 用前 60% 调仓期确定方向，避免用全样本收益方向制造前视偏差。
+    cut = max(1, int(round(len(raw_gross) * 0.6)))
+    head = np.asarray(raw_gross[:cut], dtype="float64")
+    head = head[np.isfinite(head)]
+    direction = -1.0 if (head.size and float(np.mean(head)) < 0.0) else 1.0
+    return float(np.mean(direction * np.asarray(raw_gross, dtype="float64"))), float(
+        np.mean(turn_list)
+    )
+
+
 def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                                 label_frame: Optional[pd.Series],
                                 corr_matrix: Optional[pd.DataFrame],
@@ -728,21 +847,22 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                                 improve_min: float = 0.0,
                                 warehouse_root: Optional[Path] = None,
                                 horizon: int = 5,
-                                series_cache: Optional[dict] = None) -> tuple[bool, str]:
-    """第二关：同标签周期候选池的增量 ICIR 边际贡献。"""
-    if not existing_factors:
-        return True, "候选池为空，无需边际检验"
+                                series_cache: Optional[dict] = None,
+                                cost_bps: Sequence[float] = (25.0, 50.0),
+                                min_net_long_short: float = 0.0,
+                                return_frame: Optional[pd.Series] = None) -> tuple[bool, str]:
+    """第二关：同标签周期候选池的增量 ICIR 与成本后多空边际贡献。"""
     new_horizon = int(horizon or 5)
     same_horizon = [
         f for f in existing_factors
         if _resolve_factor_horizon(f, f.get("label_horizon")) == new_horizon
     ]
-    if not same_horizon:
-        return True, f"同周期（{new_horizon}日）候选池为空，无需边际检验"
     if label_frame is None:
         return False, "准入标签缺失，边际贡献无法检验"
     if warehouse_root is None:
         return False, "无 warehouse 根路径，边际贡献无法检验"
+    if not cost_bps:
+        return False, "成本门槛未配置，无法进行成本后检验"
     existing_names = [f["name"] for f in same_horizon]
     factor_frames = {}
     missing = []
@@ -763,6 +883,67 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
             f"候选池因子缺少仓库数据，无法检验增量: "
             f"{', '.join(missing_existing[:5])}"
         )
+    cost_label = return_frame if return_frame is not None else label_frame
+
+    def _cost_stats(score: pd.Series) -> list[tuple[float, float]]:
+        """按子区间计算方向对齐后的毛收益与单腿单边换手。
+
+        入参: score 为因子或组合得分序列。
+        出参: [(毛多空收益, 单腿单边换手), ...]；不足 3 期的区间跳过。
+        边界: 使用原始可交易收益标签做成本检验，缺失时调用方已拒绝。
+        异常: 不捕获下游索引错误，交由准入主流程 fail-closed。
+        注意: 成本计算统一由调用方按 4 * turn * fee 扣除。
+        """
+        out_stats: list[tuple[float, float]] = []
+        for _label, ys, ye in sub_periods:
+            g, t = _long_short_gross_turnover(
+                slice_period(score, ys, ye),
+                slice_period(cost_label, ys, ye),
+                horizon=new_horizon,
+            )
+            if np.isfinite(g) and np.isfinite(t):
+                out_stats.append((float(g), float(t)))
+        return out_stats
+
+    def _cost_gate(stats: list[tuple[float, float]], baseline: Optional[list[tuple[float, float]]] = None) -> tuple[bool, str]:
+        """计算单边费率下的成本后净多空收益与边际变化。
+
+        入参: stats 为候选/组合统计，baseline 为原池统计（冷启动为空）。
+        出参: (是否通过, 中文说明)。
+        边界: 所有费率档位均须严格高于阈值；非冷启动还须不低于原池。
+        异常: 无。
+        注意: 单边费率下多空两腿买卖总交易名义为 4t。
+        """
+        parts: list[str] = []
+        for bp in cost_bps:
+            fee = float(bp) / 10000.0
+            net_new = float(np.mean([g - 4.0 * t * fee for g, t in stats]))
+            if baseline is None:
+                ok = net_new > float(min_net_long_short)
+                parts.append(f"{float(bp):.0f}bp 净多空 {net_new:+.2%}")
+            else:
+                net_base = float(np.mean([g - 4.0 * t * fee for g, t in baseline]))
+                ok = net_new > float(min_net_long_short) and net_new >= net_base
+                parts.append(
+                    f"{float(bp):.0f}bp 净多空 {net_new:+.2%}"
+                    f"（原池 {net_base:+.2%}，Δ{net_new - net_base:+.2%}）"
+                )
+            if not ok:
+                return False, "成本后边际贡献未通过: " + "，".join(parts)
+        return True, "，".join(parts)
+
+    # 冷启动不能绕过绝对成本门；空池只豁免“与原池比较”，不豁免净收益阈值。
+    if not same_horizon:
+        seed_stats = _cost_stats(factor_frames[new_factor])
+        if not seed_stats:
+            return False, "同周期候选池为空，且候选成本后收益样本不足"
+        cost_ok, cost_detail = _cost_gate(seed_stats)
+        if not cost_ok:
+            return False, cost_detail
+        return True, (
+            f"同周期（{new_horizon}日）候选池为空，"
+            f"按候选绝对成本门通过；{cost_detail}"
+        )
     base = pd.DataFrame({n: factor_frames[n] for n in have_existing})
     base_rank = base.groupby(level="datetime").rank(pct=True)
     s0 = base_rank.mean(axis=1)
@@ -780,8 +961,8 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
         ic1 = daily_ic_series(slice_period(s1, ys, ye), slice_period(label_frame, ys, ye))
         if len(ic0) < 10 or len(ic1) < 10:
             continue
-        icir0 = nw_icir(ic0, horizon=horizon)
-        icir1 = nw_icir(ic1, horizon=horizon)
+        icir0 = nw_icir(ic0, horizon=new_horizon)
+        icir1 = nw_icir(ic1, horizon=new_horizon)
         deltas.append(icir1 - icir0)
         details.append(f"{label} ICIR_NW {icir0:.3f}→{icir1:.3f} (Δ{icir1 - icir0:+.3f})")
         try:
@@ -790,7 +971,7 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                 slice_period(label_frame, ys, ye),
             )
             if len(ric) >= 10:
-                residual_icirs.append(nw_icir(ric, horizon=horizon))
+                residual_icirs.append(nw_icir(ric, horizon=new_horizon))
         except Exception:
             pass
     if not deltas:
@@ -805,9 +986,23 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
             f"增量 ICIR 边际贡献为负: {avg_delta:+.3f} "
             f"({'; '.join(details)}){residual_note}"
         )
+
+    # 成本后多空收益门：基准 25bp 与压力 50bp 均须为正，且加入新因子后不得
+    # 低于原池组合（成本后边际贡献非负）；冷启动另走绝对成本门。
+    base_stats = _cost_stats(s0)
+    comb_stats = _cost_stats(s1)
+    if not base_stats or not comb_stats:
+        return False, "成本后多空收益样本不足，无法检验"
+    cost_ok, cost_detail = _cost_gate(comb_stats, base_stats)
+    cost_note = "；成本后: " + cost_detail
+    if not cost_ok:
+        return False, (
+            f"成本后边际贡献未通过: {avg_delta:+.3f} "
+            f"({'; '.join(details)}){cost_note}"
+        )
     return True, (
         f"增量 ICIR 边际贡献: {avg_delta:+.3f} "
-        f"({'; '.join(details)}){residual_note}"
+        f"({'; '.join(details)}){residual_note}{cost_note}"
     )
 
 
@@ -987,6 +1182,52 @@ def build_factor_horizon_profile(
     }
 
 
+def check_walk_forward_gate(
+    walk_forward: Optional[dict],
+    *,
+    min_icir: float = 0.5,
+    min_direction_match: float = 0.55,
+    min_windows: int = 2,
+) -> tuple[bool, str]:
+    """检查 Walk-Forward 估计-外推结果是否达到准入底线。
+
+    入参:
+        walk_forward: FactorEvaluator 输出的 walk_forward 字典。
+        min_icir: 外推对齐 ICIR 最低值。
+        min_direction_match: 有效窗口方向兑现率最低值。
+        min_windows: 最少有效外推窗口数。
+    出参:
+        (是否通过, 中文说明)；缺少结果或字段异常时 fail-closed。
+    边界:
+        只消费样本内/外推窗口结果，不读取 2023+ 最终测试数据。
+    异常:
+        不抛出；字段缺失或无法转 float 时直接拒绝。
+    注意:
+        wf_icir 已按训练段方向对齐，必须为正，不能再次取绝对值。
+    """
+    if not isinstance(walk_forward, dict) or not walk_forward:
+        return False, "缺少 Walk-Forward 结果"
+    try:
+        n_eval = int(walk_forward.get("n_evaluated") or 0)
+        wf_icir = float(walk_forward.get("wf_icir"))
+        match = float(walk_forward.get("direction_match_ratio"))
+    except (TypeError, ValueError):
+        return False, "Walk-Forward 结果字段非法"
+    if n_eval < int(min_windows):
+        return False, f"Walk-Forward 有效窗口不足: {n_eval} < {int(min_windows)}"
+    if not np.isfinite(wf_icir) or wf_icir < float(min_icir):
+        return False, f"Walk-Forward ICIR 不足: {wf_icir:.3f} < {float(min_icir):.3f}"
+    if not np.isfinite(match) or match < float(min_direction_match):
+        return False, (
+            f"Walk-Forward 方向兑现率不足: {match:.3f} "
+            f"< {float(min_direction_match):.3f}"
+        )
+    return True, (
+        f"Walk-Forward 通过: ICIR={wf_icir:.3f}, "
+        f"方向兑现={match:.1%}, 窗口={n_eval}"
+    )
+
+
 def admit_factor(new_factor_name: str, new_factor_info: dict,
                  existing_factors: list[dict], corr_matrix: pd.DataFrame,
                  label_frame: Optional[pd.Series],
@@ -995,7 +1236,9 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
                  corr_start: str, corr_end: str,
                  warehouse_root: Optional[Path] = None,
                  horizon: int = 5,
-                 series_cache: Optional[dict] = None) -> dict:
+                 series_cache: Optional[dict] = None,
+                 return_frame: Optional[pd.Series] = None,
+                 walk_forward: Optional[dict] = None) -> dict:
     """四关准入检验（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）。"""
     result = {
         "name": new_factor_name,
@@ -1010,6 +1253,7 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
         "marginal_check": {"passed": False, "detail": ""},
         "direction_check": {"passed": False, "detail": ""},
         "strength_check": {"passed": False, "detail": ""},
+        "walk_forward_check": {"passed": False, "detail": ""},
         "horizon_profile": new_factor_info.get("horizon_profile") or {},
     }
     corr_passed, high_corr = check_correlation(
@@ -1023,9 +1267,12 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
     marginal_passed, marginal_detail = check_marginal_contribution(
         new_factor_name, existing_factors, label_frame, corr_matrix,
         start=corr_start, end=corr_end, sub_periods=sub_periods,
-        improve_min=thresholds.get("icir_improve_min", 0.0),
+        improve_min=thresholds.get("icir_improve_min", 0.05),
         warehouse_root=warehouse_root, horizon=horizon,
-        series_cache=series_cache)
+        series_cache=series_cache,
+        cost_bps=thresholds.get("cost_bps", (25.0, 50.0)),
+        min_net_long_short=thresholds.get("min_net_long_short", 0.0),
+        return_frame=return_frame)
     result["marginal_check"]["passed"] = marginal_passed
     result["marginal_check"]["detail"] = marginal_detail
     if not marginal_passed:
@@ -1050,7 +1297,27 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
     if not strength_passed:
         result["reasons"].append(f"样本外强度未通过: {strength_detail}")
 
-    result["admitted"] = corr_passed and marginal_passed and dir_passed and strength_passed
+    require_wf = bool(thresholds.get("require_walk_forward", False)) or walk_forward is not None
+    if require_wf:
+        wf_passed, wf_detail = check_walk_forward_gate(
+            walk_forward,
+            min_icir=float(thresholds.get("min_wf_icir", thresholds.get("min_oos_icir", 0.5))),
+            min_direction_match=float(thresholds.get("min_wf_direction_match", 0.55)),
+            min_windows=int(thresholds.get("min_wf_windows", 2)),
+        )
+        result["walk_forward_check"]["passed"] = wf_passed
+        result["walk_forward_check"]["detail"] = wf_detail
+        if not wf_passed:
+            result["reasons"].append(f"Walk-Forward 未通过: {wf_detail}")
+    else:
+        wf_passed, wf_detail = True, "当前阈值未要求 Walk-Forward"
+        result["walk_forward_check"]["passed"] = True
+        result["walk_forward_check"]["detail"] = wf_detail
+
+    result["admitted"] = (
+        corr_passed and marginal_passed and dir_passed
+        and strength_passed and wf_passed
+    )
     return result
 
 
@@ -1258,7 +1525,9 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        admission_window: Optional[dict] = None,
                        series_cache: Optional[dict] = None,
                        horizon_profile_builder: Optional[Callable[[], dict]] = None,
-                       catalog_run_id: str = "") -> bool:
+                       catalog_run_id: str = "",
+                       return_frame: Optional[pd.Series] = None,
+                       walk_forward: Optional[dict] = None) -> bool:
     """单因子评测完成后立即执行准入决策并写候选池。
 
     admission_window 可由调用方按 horizon 传入更长前置窗口；未传时按
@@ -1293,7 +1562,9 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
     result = admit_factor(factor_name, factor_info, existing, corr_matrix,
                           label_frame, thresholds, sub_periods,
                           corr_start, corr_end, warehouse_root,
-                          horizon=horizon, series_cache=series_cache)
+                          horizon=horizon, series_cache=series_cache,
+                          return_frame=return_frame,
+                          walk_forward=walk_forward)
     print(f"   [准入] 相关:{'✓' if result['corr_check']['passed'] else '✗'} "
           f"边际:{'✓' if result['marginal_check']['passed'] else '✗'} "
           f"方向:{'✓' if result['direction_check']['passed'] else '✗'}")

@@ -1,12 +1,16 @@
-"""verify_new_ops.py — 新算子（EMA/IdxMax/IdxMin）本地求值与 qlib 的对齐验证。
+"""verify_new_ops.py — P0 算子本地求值与 qlib 的对齐验证。
 
 [为什么必须验]
     快筛走本地 numpy 求值，深评走 qlib 表达式。两者口径不一致时，快筛通过的因子
     在深评里会得到另一个 IC，导致"快筛-深评秩相关"崩塌，且错因极难定位。
 
 [口径]
-    EMA: qlib 用 ewm(span=w, adjust=False)，不设 min_periods
-    IdxMax/IdxMin: 窗口内极值距今天数，0=当日；min_periods=1
+    EMA: qlib 用 ewm(span=w, min_periods=1).mean()，adjust 取 pandas 默认 True
+    IdxMax/IdxMin: 窗口内极值的位置（位置从 1 起：1=窗口最早那天）；min_periods=1
+    Delta: x - x.shift(N)
+    WMA: 权重 1..len(x) 归一化后取 np.nanmean(w*x)
+    Med: rolling median，min_periods=1
+    Resi/Rsquare: 对齐 qlib rolling_resi/rolling_rsquare；Rsquare 在滚动标准差≈0 时置 NaN
 
 [用法]
     python scripts/mining/verify_new_ops.py
@@ -35,8 +39,17 @@ INSTR = ["000001.sz", "600000.sh", "600519.sh", "000651.sz"]
 # 拉取起点提前一年、只比较 CMP_START 之后：qlib 的 Rolling 会额外加载前置窗口数据预热，
 # 若两边都从同一首日开始算，区间前 N 天必然不一致（不是实现错误，是预热差异）。
 FETCH_START, CMP_START, END = "2022-01-01", "2023-01-01", "2023-12-31"
-CASES = ["EMA($close, 20)", "IdxMax($close, 20)", "IdxMin($close, 20)",
-         "EMA($volume, 60)", "IdxMax($high, 60)"]
+CASES = [
+    "EMA($close, 20)", "IdxMax($close, 20)", "IdxMin($close, 20)",
+    "EMA($volume, 60)", "IdxMax($high, 60)",
+    "Delta($close, 5)", "Delta($volume, 20)",
+    "WMA($close, 20)", "WMA($volume, 60)",
+    "Med($close, 20)", "Med($volume, 20)",
+    "Resi($close, 20)", "Rsquare($close, 20)",
+    "Power($close, 2)", "Power($volume, 2)",
+    "Greater($close, Mean($close, 20))",
+    "Less($close, Mean($close, 20))",
+]
 
 
 def _panel() -> dict:
@@ -51,7 +64,7 @@ def _panel() -> dict:
     return panel
 
 
-def main() -> None:
+def main() -> int:
     panel = _panel()
     ok = True
     for expr in CASES:
@@ -70,7 +83,7 @@ def main() -> None:
         b = ref_wide.loc[common_idx, common_col].to_numpy(float)
         both = np.isfinite(a) & np.isfinite(b)
         if both.sum() == 0:
-            print(f"[FAIL] {expr:<20} 无重叠有效样本")
+            print(f"[FAIL] {expr:<34} 无重叠有效样本")
             ok = False
             continue
         diff = np.abs(a[both] - b[both])
@@ -85,10 +98,11 @@ def main() -> None:
         flag = "OK  " if rel < 1e-4 else ("WARN" if rel < 1e-2 else "FAIL")
         if rel >= 1e-2:
             ok = False
-        print(f"[{flag}] {expr:<20} 重叠={int(both.sum()):<6} 最大差={max_diff:.2e} "
+        print(f"[{flag}] {expr:<34} 重叠={int(both.sum()):<6} 最大差={max_diff:.2e} "
               f"相对误差={rel:.2e} 仅本地有={n_only_local} 仅qlib有={n_only_ref}")
     print("\n结论:", "全部对齐" if ok else "存在口径差异，需修正本地实现")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -425,6 +425,95 @@ def filter_codes_post(
     return filtered
 
 
+def build_tradeable_mask(
+    codes: List[str],
+    dates,
+    *,
+    filter_new_stocks: bool = True,
+    filter_st: bool = True,
+    data_dir: Optional[Path] = None,
+) -> Optional[dict]:
+    """逐日构建 ST/次新股资格掩码。
+
+    入参:
+        codes: 股票代码集合；支持大小写与带交易所后缀。
+        dates: 交易日序列，元素可转 pd.Timestamp。
+        filter_new_stocks/filter_st: 是否启用次新与 ST 过滤。
+        data_dir: qlib_data 根目录；None 时使用项目配置。
+    出参:
+        {Timestamp: set(小写代码)}；两个开关均关闭时返回 None。
+    边界:
+        只过滤研究资格，不删除因子面板；不合格日期的标签应置 NaN。
+    异常:
+        ST/IPO 基础数据缺失时由 filter_codes_post 抛出，按 fail-closed 处理。
+    注意:
+        逐日结果供快筛、深评与准入共享，避免三条链路口径漂移。
+    """
+    if not (filter_new_stocks or filter_st):
+        return None
+    code_list = [str(c).lower() for c in codes]
+    mask: dict = {}
+    for dt in dates:
+        ts = pd.Timestamp(dt)
+        date_str = ts.strftime("%Y-%m-%d")
+        ok = filter_codes_post(
+            code_list,
+            date_str,
+            filter_new_stocks=filter_new_stocks,
+            filter_st=filter_st,
+            data_dir=data_dir,
+        )
+        mask[ts] = {str(c).lower() for c in ok}
+    return mask
+
+
+def mask_label_frame_by_tradeable_mask(
+    frame,
+    mask: Optional[dict],
+    label_col: str,
+):
+    """按逐日资格掩码把不可投资样本的标签列置为 NaN。
+
+    入参:
+        frame: MultiIndex(instrument, datetime) 或日期/标的反序的 DataFrame。
+        mask: build_tradeable_mask 的输出；None 表示不过滤。
+        label_col: 需要置 NaN 的标签列名。
+    出参:
+        同形状 DataFrame 副本；因子特征列保持不变。
+    边界:
+        缺少 instrument/datetime 索引层级或标签列时原样返回。
+    异常:
+        无；索引值转换失败时按不可投资处理，避免静默放行。
+    注意:
+        仅对标签列置空，不直接删除股票/日期行。
+    """
+    if frame is None or getattr(frame, "empty", True) or mask is None:
+        return frame
+    if label_col not in frame.columns:
+        return frame
+    idx = frame.index
+    if (
+        not isinstance(idx, pd.MultiIndex)
+        or "instrument" not in idx.names
+        or "datetime" not in idx.names
+    ):
+        return frame
+    codes = [str(c).lower() for c in idx.get_level_values("instrument")]
+    dates = pd.to_datetime(idx.get_level_values("datetime"))
+    keep = np.zeros(len(frame), dtype=bool)
+    cache: dict = {}
+    for i, (code, dt) in enumerate(zip(codes, dates)):
+        allowed = cache.get(dt)
+        if allowed is None:
+            allowed = mask.get(pd.Timestamp(dt))
+            cache[dt] = allowed
+        keep[i] = allowed is not None and code in allowed
+    out = frame.copy()
+    if (~keep).any():
+        out.loc[~keep, label_col] = np.nan
+    return out
+
+
 # ==============================================================================
 # 标签可交易性过滤
 # ==============================================================================
@@ -435,8 +524,53 @@ def _check_qlib_available():
         raise RuntimeError("qlib 未安装，无法执行标签可交易性过滤")
 
 
+def _st_flags_for_index(index, data_dir: Optional[Path] = None) -> pd.Series:
+    """按 MultiIndex(instrument, datetime) 计算逐行 ST 状态。
+
+    入参: index 为因子/标签索引；data_dir 为可选 qlib_data 根目录。
+    出参: 与 index 对齐的 bool Series；无法识别索引时返回全 False。
+    边界: 仅判断历史 ST 区间，不替代逐日新股/流动性过滤。
+    异常: ST 基础数据缺失时由 _load_st_periods 抛出，按 fail-closed 处理。
+    注意: 使用代码与日期整数区间比较，避免逐行调用外部接口。
+    """
+    flags = pd.Series(False, index=index, dtype=bool)
+    if (
+        not isinstance(index, pd.MultiIndex)
+        or "instrument" not in index.names
+        or "datetime" not in index.names
+    ):
+        return flags
+    st_periods = _load_st_periods(data_dir)
+    if not st_periods:
+        return flags
+    raw_codes = [str(c).lower().strip() for c in index.get_level_values("instrument")]
+    codes = np.asarray(
+        [c.replace(".sh", "").replace(".sz", "") for c in raw_codes],
+        dtype=object,
+    )
+    dates = pd.to_datetime(index.get_level_values("datetime"))
+    date_int = np.asarray(dates.strftime("%Y%m%d"), dtype=np.int64)
+    out = np.zeros(len(index), dtype=bool)
+    for code in pd.unique(codes):
+        periods = st_periods.get(str(code), [])
+        if not periods:
+            continue
+        positions = np.flatnonzero(codes == code)
+        vals = date_int[positions]
+        code_mask = np.zeros(len(positions), dtype=bool)
+        for start, end in periods:
+            try:
+                s_int, e_int = int(str(start)[:8]), int(str(end)[:8])
+            except (TypeError, ValueError):
+                continue
+            code_mask |= (vals >= s_int) & (vals <= e_int)
+        out[positions] = code_mask
+    return pd.Series(out, index=index, dtype=bool)
+
+
 def filter_untradeable_labels(label_df, instruments, start_time, end_time,
-                              horizon: int = 5):
+                              horizon: int = 5, filter_st: bool = False,
+                              data_dir: Optional[Path] = None):
     """剔除无法买入的标签样本（涨跌停 / 一字板 / 持仓期停牌）。
 
     根据策略 T+1 开盘买入、T+horizon 收盘卖出的执行规则，检查：
@@ -496,7 +630,17 @@ def filter_untradeable_labels(label_df, instruments, start_time, end_time,
 
     # 跳空检测：T+1 open / T close - 1 ≥ ±9%
     gap_val = price_df[gap_col]
-    untradeable = (gap_val >= 0.09) | (gap_val <= -0.09)
+    if filter_st:
+        st_flags = _st_flags_for_index(label_df_clean.index, data_dir=data_dir)
+        st_arr = st_flags.to_numpy(dtype=bool)
+        gap_arr = gap_val.to_numpy(dtype=float)
+        limit = np.where(st_arr, 0.048, 0.095)
+        untradeable = pd.Series(
+            (gap_arr >= limit) | (gap_arr <= -limit),
+            index=label_df_clean.index,
+        )
+    else:
+        untradeable = (gap_val >= 0.095) | (gap_val <= -0.095)
 
     # 一字板检测：T+1 全天一字板时 open≈close，gap 可能 < 9%，
     # 但实际无成交/无对手盘，无法买入。用 Ref($high,-1)==Ref($low,-1) 取 T+1 日数据。

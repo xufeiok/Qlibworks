@@ -48,7 +48,7 @@ ADMIT_PATH = PROJECT_ROOT / "factor_data" / "factor_library" / "mining_admitted.
 # 与 factor_screen.py 保持一致的准入窗口参数（admit_entry 不消费，仅写入 _meta）
 _THRESHOLDS = {
     "corr_max": 0.75,
-    "icir_improve_min": 0.0,
+    "icir_improve_min": 0.05,
     "admission_cutoff_date": "2023-01-01",
     "admission_window_years": 3,
 }

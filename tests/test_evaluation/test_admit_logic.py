@@ -169,6 +169,23 @@ def test_marginal_empty_pool(data, window):
     assert passed is True
 
 
+def test_marginal_cost_gate_rejects_negative_net(data, window):
+    """极高费率下成本后净多空为负 → 成本门拒绝，不可绕过。"""
+    import qlworks.evaluation.factor_stats as _fs
+
+    orig = _fs.load_warehouse_series
+    _fs.load_warehouse_series = lambda root, n, s, e: {"f_existing": data["f1"], "f1": data["f1"]}.get(n)
+    try:
+        passed, detail = _fs.check_marginal_contribution(
+            "f1", [{"name": "f_existing"}], data["label"], None,
+            warehouse_root=Path("."), improve_min=-10.0,
+            cost_bps=(100000.0,), min_net_long_short=0.0, **_kw(window))
+    finally:
+        _fs.load_warehouse_series = orig
+    assert passed is False
+    assert "成本后" in detail
+
+
 # ───────────────────────── 三关综合判定 ─────────────────────────
 
 def _admit_with_series(name, series, info, corr_matrix, label_frame, window):

@@ -24,7 +24,7 @@ import pandas as pd
 
 logger = logging.getLogger("deep_eval")
 
-_DEEP_CACHE_VERSION = "deep_eval_cache_v1"
+_DEEP_CACHE_VERSION = "deep_eval_cache_v2"
 
 
 def _deep_cache_root() -> Path:
@@ -40,9 +40,12 @@ def _condition_cache_key(
     end_time: str,
     horizon: int,
     filter_enabled: bool,
+    eligibility_enabled: bool = True,
 ) -> str:
     """构造深评条件缓存键；覆盖股票池、区间、周期、过滤开关与 Qlib 数据版本。"""
     from .factor_stats import qlib_source_signature
+
+    from qlworks.pipeline_config import FILTER_NEW_STOCKS, FILTER_ST
 
     source_sig = qlib_source_signature(Path(qlib_data_dir), str(pool))
     payload = "|".join([
@@ -52,6 +55,8 @@ def _condition_cache_key(
         str(end_time)[:10],
         str(int(horizon)),
         "1" if filter_enabled else "0",
+        "1" if eligibility_enabled else "0",
+        f"{int(FILTER_ST)}:{int(FILTER_NEW_STOCKS)}",
         source_sig,
     ])
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
@@ -471,6 +476,7 @@ def evaluate_factor_list(
     recompute: bool = False,
     walk_forward: bool = False,
     report_extras: bool = True,
+    apply_eligibility_filter: bool = True,
     qlib_data_dir: Path,
     instruments_dir: Path,
     log: Optional[logging.Logger] = None,
@@ -496,7 +502,12 @@ def evaluate_factor_list(
     from dataclasses import replace
     from qlworks.evaluation.runner import FactorEvaluator
     from qlworks.config import QLIB_DATA_DIR
-    from qlworks.pipeline_config import FILTER_LIMIT_UPDOWN, filter_df_by_instrument_periods
+    from qlworks.pipeline_config import (
+        FILTER_LIMIT_UPDOWN,
+        FILTER_NEW_STOCKS,
+        FILTER_ST,
+        filter_df_by_instrument_periods,
+    )
 
     if qlib_data_dir is None:
         qlib_data_dir = QLIB_DATA_DIR
@@ -530,6 +541,10 @@ def evaluate_factor_list(
                 label_expr=label_expr,
                 label_name=label_name,
                 label_horizon=horizon,
+                wf_purge_days=max(
+                    int(getattr(DEFAULT_CONFIG, "wf_purge_days", 5) or 0),
+                    int(horizon),
+                ),
             )
             evaluators[horizon] = FactorEvaluator(config_h)
         evaluator = evaluators[horizon]
@@ -588,8 +603,8 @@ def evaluate_factor_list(
                     continue
 
             # 标签合并
+            label_col = evaluator.config.label_name
             if horizon not in label_cache:
-                label_col = evaluator.config.label_name
                 cond_key = _condition_cache_key(
                     qlib_data_dir=qlib_data_dir,
                     pool=pool,
@@ -597,6 +612,7 @@ def evaluate_factor_list(
                     end_time=end_time,
                     horizon=horizon,
                     filter_enabled=bool(FILTER_LIMIT_UPDOWN),
+                    eligibility_enabled=bool(apply_eligibility_filter),
                 )
                 label_path = _cache_file("label", horizon, cond_key)
                 df_label = _read_cache_frame(label_path, log=log)
@@ -618,6 +634,8 @@ def evaluate_factor_list(
                                     str(start_time)[:10],
                                     str(end_time)[:10],
                                     horizon=horizon,
+                                    filter_st=FILTER_ST,
+                                    data_dir=Path(qlib_data_dir),
                                 )
                                 if label_clean is None or label_clean.empty:
                                     raise RuntimeError("过滤结果为空")
@@ -649,6 +667,26 @@ def evaluate_factor_list(
                     aux_cache[horizon] = None
             df_label = label_cache[horizon]
             if df_label is not None:
+                if apply_eligibility_filter and label_col in df_label.columns:
+                    from qlworks.factors.filter_utils import (
+                        build_tradeable_mask,
+                        mask_label_frame_by_tradeable_mask,
+                    )
+
+                    inst_list = (
+                        df_label.index.get_level_values("instrument").unique().tolist()
+                    )
+                    trade_mask = build_tradeable_mask(
+                        inst_list,
+                        df_label.index.get_level_values("datetime").unique(),
+                        filter_new_stocks=FILTER_NEW_STOCKS,
+                        filter_st=FILTER_ST,
+                        data_dir=Path(qlib_data_dir),
+                    )
+                    df_label = mask_label_frame_by_tradeable_mask(
+                        df_label[[label_col]], trade_mask, label_col
+                    )
+                    label_cache[horizon] = df_label
                 df = df.join(df_label, how="inner")
 
             # 复用同 horizon 的辅助字段，避免每个因子重复拉取暴露与交易性数据。
