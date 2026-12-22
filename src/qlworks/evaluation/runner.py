@@ -418,20 +418,25 @@ ORDER BY p.ts_code, p.trade_date"""
         )
         logger.info(f"[{factor_name}] 分层回测完成, shape={decile_nav.shape}")
 
-        # 使用配置中的滑点参数（入场+出场+冲击成本），供多期持有收益分析使用
-        total_bps = config.slippage_entry_bps + config.slippage_exit_bps + config.market_impact_bps
+        # 使用统一成本模型（入场+出场+冲击 = 单腿完整往返成本），供深评与
+        # 多期持有收益分析共用；多空两腿按 2 × 换手 × 单腿往返成本扣费。
+        cost_model = config.transaction_cost_model()
+        total_bps = cost_model.round_trip_per_leg_bps
         # 主多空按因子 IC 方向构建（负 IC 因子做多低值组=反转信号），
         # 收益恒表示“按信号正确方向使用”的收益；毛/净两套口径并存：
         #   gross：未扣费纯 alpha 口径，用于观察因子理论价差；
-        #   net ：扣除双边成本（入场+出场+冲击）后的净超额，供评分与入库判定使用。
+        #   net ：按真实成分换手扣除两腿成本后的净超额，供评分与入库判定使用。
         _ic_dir = 1.0 if ic_stats.get("ic_mean", 0) >= 0 else -1.0
-        _cost_per_side = total_bps / 10000.0  # 单边成本（小数）
         if _ic_dir >= 0:
             ls_df_gross = long_short_returns(q_df, config.quantiles - 1, 0, cost=0.0)
-            ls_df_net = long_short_returns(q_df, config.quantiles - 1, 0, cost=_cost_per_side)
+            ls_df_net = long_short_returns(
+                q_df, config.quantiles - 1, 0, cost_model=cost_model
+            )
         else:
             ls_df_gross = long_short_returns(q_df, 0, config.quantiles - 1, cost=0.0)
-            ls_df_net = long_short_returns(q_df, 0, config.quantiles - 1, cost=_cost_per_side)
+            ls_df_net = long_short_returns(
+                q_df, 0, config.quantiles - 1, cost_model=cost_model
+            )
         ls_stats = calc_ls_stats(ls_df_net, config.ic_annual_factor, config.label_horizon)
         gross_stats = calc_ls_stats(ls_df_gross, config.ic_annual_factor, config.label_horizon)
         ls_stats["annual_return_gross"] = gross_stats["annual_return"]
@@ -439,7 +444,20 @@ ORDER BY p.ts_code, p.trade_date"""
         ls_stats["direction_sign"] = _ic_dir
         ls_stats["monotonicity"] = round(mono, 4)
         ls_stats["monotonicity_rank"] = mono_rank
+        # 保留旧字段供既有报告读取，同时补清晰口径与版本，避免把单腿往返当单边费率。
         ls_stats["cost_per_side_bps"] = round(total_bps, 2)
+        ls_stats["round_trip_per_leg_bps"] = round(total_bps, 2)
+        ls_stats["cost_model_version"] = cost_model.version()
+        ls_stats["cost_model"] = {
+            "entry_bps": cost_model.entry_bps,
+            "exit_bps": cost_model.exit_bps,
+            "impact_bps": cost_model.impact_bps,
+            "round_trip_per_leg_bps": total_bps,
+        }
+        ls_stats["average_turnover"] = (
+            round(float(ls_df_net["turnover"].mean()), 6)
+            if not ls_df_net.empty and "turnover" in ls_df_net.columns else None
+        )
         # [2026-10-15 修复] annual_return 已是百分数数值（calc_ls_stats 内 ×100），
         # 不能用 :.2% 再次 ×100（会显示 -1371% 类虚值）
         logger.info(f"[{factor_name}] 多空收益: {ls_stats.get('annual_return', 0):.2f}%, "
@@ -454,7 +472,7 @@ ORDER BY p.ts_code, p.trade_date"""
         hpr_df = (
             calc_holding_period_returns(
                 df_proc, factor_col, label_col, config.quantiles,
-                horizons=[1, 5, 10, 20], cost_bps=total_bps,
+                horizons=[1, 5, 10, 20], cost_model=cost_model,
             )
             if report_extras and not df_proc.empty else pd.DataFrame()
         )
@@ -532,6 +550,7 @@ ORDER BY p.ts_code, p.trade_date"""
                 periods,
                 config.ic_annual_factor, config.label_horizon,
                 ic_series=(raw_ic_series if config.ic_method == "spearman" else None),
+                cost_model=cost_model,
             )
             if report_extras else pd.DataFrame()
         )
@@ -554,6 +573,7 @@ ORDER BY p.ts_code, p.trade_date"""
                     {factor_col: factor_col, label_col: label_col},
                     config.ic_annual_factor,
                     label_horizon=config.label_horizon,
+                    cost_model=cost_model,
                 )
                 n_pools = len(sub_pool_results) if not sub_pool_results.empty else 0
                 if n_pools:
@@ -568,6 +588,7 @@ ORDER BY p.ts_code, p.trade_date"""
                 scenario_results["market_cap_ic"] = test_by_market_cap_buckets(
                     df_proc, factor_col, label_col, "circ_mv",
                     config.quantiles, config.ic_annual_factor, config.label_horizon,
+                    cost_model=cost_model,
                 )
             except Exception as e:
                 logger.warning(f"[场景] 分市值检验跳过: {e}")
@@ -578,6 +599,7 @@ ORDER BY p.ts_code, p.trade_date"""
                 quantiles=config.quantiles,
                 annual_factor=config.ic_annual_factor,
                 label_horizon=config.label_horizon,
+                cost_model=cost_model,
             )
         except Exception as e:
             logger.warning(f"[场景] 牛熊分段跳过: {e}")
@@ -589,6 +611,7 @@ ORDER BY p.ts_code, p.trade_date"""
                     quantiles=config.quantiles,
                     annual_factor=config.ic_annual_factor,
                     label_horizon=config.label_horizon,
+                    cost_model=cost_model,
                 )
             except Exception as e:
                 logger.warning(f"[场景] 行业板块跳过: {e}")
@@ -618,6 +641,7 @@ ORDER BY p.ts_code, p.trade_date"""
                     quantiles=config.quantiles,
                     annual_factor=config.ic_annual_factor,
                     label_horizon=config.label_horizon,
+                    cost_model=cost_model,
                 )
         except Exception as e:
             logger.warning(f"[控制变量] 残差因子跳过: {e}")

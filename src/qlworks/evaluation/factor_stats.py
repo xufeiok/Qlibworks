@@ -777,8 +777,8 @@ def _long_short_gross_turnover(
         首期从空仓建仓按满换手 1.0 计费，这是真实初始交易成本，
         不做稳态换手平滑；`horizon=None` 按 5 日处理。
     说明:
-        多空各 1 单位名义：若单腿单边换手为 t，多空两腿买卖合计
-        交易名义为 4t，故调用方应按 `4 × 换手 × 单边费率` 扣费。
+        多空各 1 单位名义：若单腿单边换手为 t，多空两腿合计成本为
+        `2 × 换手 × 单腿往返成本`，与深评 TransactionCostModel 同源。
     """
     if signal is None or label is None:
         return float("nan"), float("nan")
@@ -892,7 +892,7 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
         出参: [(毛多空收益, 单腿单边换手), ...]；不足 3 期的区间跳过。
         边界: 使用原始可交易收益标签做成本检验，缺失时调用方已拒绝。
         异常: 不捕获下游索引错误，交由准入主流程 fail-closed。
-        注意: 成本计算统一由调用方按 4 * turn * fee 扣除。
+        注意: 成本计算统一由 TransactionCostModel 按 2 * turn * 单腿往返成本扣除。
         """
         out_stats: list[tuple[float, float]] = []
         for _label, ys, ye in sub_periods:
@@ -906,26 +906,32 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
         return out_stats
 
     def _cost_gate(stats: list[tuple[float, float]], baseline: Optional[list[tuple[float, float]]] = None) -> tuple[bool, str]:
-        """计算单边费率下的成本后净多空收益与边际变化。
+        """计算单腿往返成本下的成本后净多空收益与边际变化。
 
         入参: stats 为候选/组合统计，baseline 为原池统计（冷启动为空）。
         出参: (是否通过, 中文说明)。
         边界: 所有费率档位均须严格高于阈值；非冷启动还须不低于原池。
         异常: 无。
-        注意: 单边费率下多空两腿买卖总交易名义为 4t。
+        注意: 多空两腿合计按 2 × turnover × 单腿往返成本扣费。
         """
+        from qlworks.pipeline_config import TransactionCostModel
+
         parts: list[str] = []
         for bp in cost_bps:
-            fee = float(bp) / 10000.0
-            net_new = float(np.mean([g - 4.0 * t * fee for g, t in stats]))
+            model = TransactionCostModel.from_leg_round_trip_bps(float(bp))
+            net_new = float(np.mean([
+                g - model.long_short_cost_rate(t) for g, t in stats
+            ]))
             if baseline is None:
                 ok = net_new > float(min_net_long_short)
-                parts.append(f"{float(bp):.0f}bp 净多空 {net_new:+.2%}")
+                parts.append(f"{float(bp):.0f}bp 成本后净多空 {net_new:+.2%}")
             else:
-                net_base = float(np.mean([g - 4.0 * t * fee for g, t in baseline]))
+                net_base = float(np.mean([
+                    g - model.long_short_cost_rate(t) for g, t in baseline
+                ]))
                 ok = net_new > float(min_net_long_short) and net_new >= net_base
                 parts.append(
-                    f"{float(bp):.0f}bp 净多空 {net_new:+.2%}"
+                    f"{float(bp):.0f}bp 成本后净多空 {net_new:+.2%}"
                     f"（原池 {net_base:+.2%}，Δ{net_new - net_base:+.2%}）"
                 )
             if not ok:
@@ -1452,7 +1458,9 @@ def _resolve_factor_horizon(factor_info: dict, explicit: Optional[int] = None) -
 
 def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
                 ic_mean: float, icir_nw: float, eval_tags: Optional[dict] = None,
-                label_horizon: Optional[int] = None) -> Optional[dict]:
+                label_horizon: Optional[int] = None,
+                experiment_id: str = "",
+                experiment_identity: Optional[dict] = None) -> Optional[dict]:
     """构造候选池 Alpha Book 标准条目（direction 由真实 IC 符号推导）。
 
     eval_tags: [2026-11-20] 深评环境标签（普适性/近期有效性/趋势/成本特征），
@@ -1469,7 +1477,7 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
     icir_val = float(icir_nw) if icir_nw is not None else None
     result["latest_icir"] = icir_val
     eval_tags = eval_tags or {}
-    return {
+    entry = {
         "name": factor_name,
         "tier": tier,
         "direction": direction,
@@ -1493,6 +1501,11 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "_metrics": {"ic_mean": ic_mean_val, "icir_nw": icir_val},
         "_screening": result,
     }
+    if experiment_id:
+        entry["experiment_id"] = str(experiment_id)
+    if isinstance(experiment_identity, dict) and experiment_identity:
+        entry["experiment_identity"] = dict(experiment_identity)
+    return entry
 
 
 def _remove_from_other_pool_sections(pool: dict, name: str, keep: str) -> None:
@@ -1527,7 +1540,9 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        horizon_profile_builder: Optional[Callable[[], dict]] = None,
                        catalog_run_id: str = "",
                        return_frame: Optional[pd.Series] = None,
-                       walk_forward: Optional[dict] = None) -> bool:
+                       walk_forward: Optional[dict] = None,
+                       experiment_id: str = "",
+                       experiment_identity: Optional[dict] = None) -> bool:
     """单因子评测完成后立即执行准入决策并写候选池。
 
     admission_window 可由调用方按 horizon 传入更长前置窗口；未传时按
@@ -1582,8 +1597,28 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
             if profile:
                 factor_info["horizon_profile"] = profile
                 result["horizon_profile"] = profile
-        entry = admit_entry(factor_name, factor_info, result, tier, ic_mean, icir_nw,
-                            eval_tags=eval_tags, label_horizon=horizon)
+        resolved_identity = dict(
+            experiment_identity
+            or factor_info.get("experiment_identity")
+            or result.get("experiment_identity")
+            or {}
+        )
+        resolved_experiment_id = str(
+            experiment_id
+            or factor_info.get("experiment_id")
+            or result.get("experiment_id")
+            or ""
+        ).strip()
+        if not resolved_experiment_id and resolved_identity:
+            from qlworks.experiment_identity import experiment_id_from_identity
+
+            resolved_experiment_id = experiment_id_from_identity(resolved_identity)
+        entry = admit_entry(
+            factor_name, factor_info, result, tier, ic_mean, icir_nw,
+            eval_tags=eval_tags, label_horizon=horizon,
+            experiment_id=resolved_experiment_id,
+            experiment_identity=resolved_identity,
+        )
         if entry is None:
             return False
         _remove_from_other_pool_sections(pool, factor_name, "factors")

@@ -50,7 +50,10 @@ from qlworks.mining.ledger import (  # noqa: E402
 )
 from qlworks.mining.lite_eval import LiteEval       # noqa: E402
 from qlworks.runtime_manifest import collect_runtime_manifest  # noqa: E402
+from qlworks.experiment_identity import build_experiment_identity  # noqa: E402
 from qlworks.pipeline_config import (  # noqa: E402
+    COST_MODEL_VERSION,
+    ELIGIBILITY_VERSION,
     FAMILY_CORE_THRESHOLDS,
     FAMILY_DEFAULT_HORIZON,
     MINING_END_DATE,
@@ -1054,13 +1057,27 @@ def main() -> None:
     sample_cfg = (f"n={args.n_instruments},start={args.start},end={args.end},"
                   f"panel_seed={args.panel_seed},sample_version={lite._sample_sig()}")
     panel_version = hashlib.sha1(sample_cfg.encode("utf-8")).hexdigest()[:12]
+    _manifest = collect_runtime_manifest(data_cutoff=args.end)
+    _identity_context = {
+        "data_snapshot_id": str(_manifest.get("data_snapshot_id") or ""),
+        "qlib_source_sig": lite.qlib_source_sig(),
+        "panel_version": panel_version,
+        "eligibility_version": ELIGIBILITY_VERSION,
+        "engine": args.engine,
+        "window_start": args.start,
+        "window_end": args.end,
+    }
 
     print("=" * 70)
     print(f"因子自动挖掘   预算={args.budget}  引擎={args.engine}  家族={args.family}")
     print("=" * 70)
 
     # ── 1. 生成候选（账本与 warehouse 已有表达式均在求值前跳过）──
-    ledger_fps = ledger.fingerprints(panel_version=panel_version)
+    ledger_fps = ledger.fingerprints_by_context(
+        panel_version=panel_version,
+        grammar_version=G.GRAMMAR_VERSION,
+        cost_model_version=COST_MODEL_VERSION,
+    )
     warehouse_fps, warehouse_stats = _load_warehouse_expression_fps()
     existing = ledger_fps | warehouse_fps
     print(f"  账本已有试次: {len(ledger_fps):,}")
@@ -1410,13 +1427,21 @@ def main() -> None:
         expr = expr_of[fp]
         if r["error"]:
             rejected["error"] += 1
+            _h_err = int(r.get("h") or 5)
+            _identity_err = build_experiment_identity(
+                fp, horizon=_h_err, label_version=f"LABEL_{_h_err}D",
+                **_identity_context,
+            )
             ledger.record(TrialRecord(fingerprint=fp, expr_qlib=expr, engine=args.engine,
                                       family=fam_of_fp.get(fp, args.family), seed=args.seed,
                                       sample_cfg=sample_cfg, verdict="error",
-                                      horizon=int(r.get("h") or 5),
-                                      label_version=f"LABEL_{int(r.get('h') or 5)}D",
+                                      horizon=_h_err,
+                                      label_version=f"LABEL_{_h_err}D",
                                       panel_version=panel_version,
-                                      cost_seconds=0.0), commit=False)
+                                      cost_seconds=0.0,
+                                      experiment_id=_identity_err.experiment_id,
+                                      experiment_identity=_identity_err.to_dict()),
+                          commit=False)
             continue
 
         cov, ic, icir = r["coverage"], r["ic"], r["icir"]
@@ -1514,6 +1539,10 @@ def main() -> None:
         # 标签周期必须落账：深评/FactorStore 要按同样的周期复算，
         # 否则 20 日标签选出的因子会在 5 日标签上被误判。
         extra["horizon"] = int(r["h"])
+        _identity = build_experiment_identity(
+            fp, horizon=int(r["h"]), label_version=f"LABEL_{int(r['h'])}D",
+            **_identity_context,
+        )
         _rec = TrialRecord(
             fingerprint=fp, expr_qlib=expr, engine=args.engine, family=fam_i,
             seed=args.seed, sample_cfg=sample_cfg, horizon=int(r["h"]),
@@ -1528,6 +1557,8 @@ def main() -> None:
             gen_params=f"engine={args.engine},seed={args.seed}",
             cost_seconds=r["seconds"],
             extra=extra,
+            experiment_id=_identity.experiment_id,
+            experiment_identity=_identity.to_dict(),
         )
         if fp in revive_fps:
             ledger.refresh(_rec, commit=False)   # [P2-1] 复活：覆盖旧行指标与状态
@@ -1538,10 +1569,14 @@ def main() -> None:
                 prev = ledger.seen(fp)
                 if (
                     prev is not None
-                    and str(prev.get("panel_version") or "") != str(panel_version)
+                    and (
+                        str(prev.get("panel_version") or "") != str(panel_version)
+                        or str(prev.get("experiment_id") or "")
+                        != _identity.experiment_id
+                    )
                 ):
-                    # 数据/协议版本变化时允许覆盖旧评估快照，避免 fingerprint
-                    # 单键阻断同一表达式的可复现重评。
+                    # 数据/协议/语法/成本版本变化时刷新 trials 最新快照；
+                    # 旧实验仍保留在 trial_evaluations 历史中。
                     ledger.refresh(_rec, commit=False)
         if verdict == "deferred":
             # 记录与判定口径一致的 IC（quality/value 为 indmv_ic），
@@ -1700,11 +1735,19 @@ def main() -> None:
         entries_src = []
         for fp, ic, icir in admitted:
             m = ledger.seen(fp) or {}
+            try:
+                _exp_identity = json.loads(m.get("identity_json") or "{}")
+            except Exception:
+                _exp_identity = {}
             entries_src.append({
                 "fingerprint": fp, "node": node_map[fp], "ic": ic, "icir": icir,
                 "win_rate": m.get("win_rate"), "coverage": m.get("coverage"),
                 "horizon": h_of_fp.get(fp, FAST_LABEL_HORIZON),
                 "ic_5d": dual_5d.get(fp, (None, None))[0],
+                "panel_version": m.get("panel_version"),
+                "label_version": m.get("label_version"),
+                "experiment_id": m.get("experiment_id"),
+                "experiment_identity": _exp_identity,
             })
         entries = bridge.build_entries(
             entries_src, family=None if args.family == "auto" else args.family,
@@ -1725,6 +1768,7 @@ def main() -> None:
             "keep_pct": args.keep_pct, "max_corr": args.max_corr,
             "slow_label_families": list(SLOW_LABEL_FAMILIES),
             "slow_label_horizon": SLOW_LABEL_HORIZON,
+            "experiment_context": dict(_identity_context),
         })
         print(f"  YAML:  {yaml_path}")
         print(f"  名单:  {list_path}")
@@ -1805,7 +1849,6 @@ def main() -> None:
                   f"裸 IC 虚高≥30% 的 {_neut_stat['n_inflated_30pct']} 条"
                   f"（缺失 {_n_miss} 条）")
 
-    _manifest = collect_runtime_manifest(data_cutoff=args.end)
     _catalog_run_id = ""
     try:
         from qlworks.asset_catalog import FactorAssetCatalog
@@ -1823,6 +1866,7 @@ def main() -> None:
                     "window": {"start": args.start, "end": args.end},
                     "instruments": args.n_instruments,
                     "panel_seed": args.panel_seed,
+                    "experiment_context": dict(_identity_context),
                 },
                 outputs={
                     "n_candidates": len(fps),
@@ -1842,6 +1886,7 @@ def main() -> None:
         "catalog_run_id": _catalog_run_id,
         "budget": args.budget, "engine": args.engine, "family": args.family,
         "seed": args.seed, "sample_cfg": sample_cfg, "panel_version": panel_version,
+        "experiment_context": dict(_identity_context),
         "pre_dedup": {
             "ledger_fingerprints": len(ledger_fps),
             "warehouse_expression_fingerprints": len(warehouse_fps),

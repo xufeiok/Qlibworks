@@ -5,7 +5,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, List, Tuple
 
-from qlworks.pipeline_config import LABEL_EXPR, LABEL_NAME, INSTRUMENTS
+from qlworks.pipeline_config import (
+    INSTRUMENTS,
+    LABEL_EXPR,
+    LABEL_NAME,
+    TransactionCostModel,
+)
 
 
 def _parse_label_horizon(label_expr: str) -> int:
@@ -124,6 +129,21 @@ class EvalConfig:
     def __post_init__(self):
         if self.label_horizon == 0:
             self.label_horizon = _parse_label_horizon(self.label_expr)
+
+    def transaction_cost_model(self) -> TransactionCostModel:
+        """构造与深评配置一致的统一成本模型。
+
+        入参: 无，使用 slippage_entry_bps/slippage_exit_bps/market_impact_bps。
+        出参: 不可变 TransactionCostModel。
+        边界: 模型把三项之和视为单腿完整往返成本。
+        异常: 无。
+        注意: 快筛、准入与深评必须引用同一成本率公式。
+        """
+        return TransactionCostModel(
+            entry_bps=float(self.slippage_entry_bps),
+            exit_bps=float(self.slippage_exit_bps),
+            impact_bps=float(self.market_impact_bps),
+        )
 
 
 _BASE_DIR = Path(__file__).resolve().parent

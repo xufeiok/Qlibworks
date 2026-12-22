@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 from typing import Optional
 
+from qlworks.pipeline_config import TransactionCostModel
+
 # ── 默认参数（可统一修改） ──
 _N_GROUPS: int = 10          # 分层回测组数
 _QR_WINDOW: int = 5          # 分层收益计算窗口
@@ -243,25 +245,100 @@ def calc_monotonicity_rank(q_df: pd.DataFrame) -> float:
         return 0.0
 
 
+def _instrument_set(value) -> Optional[set]:
+    """把分层结果里的成分股列表归一化为集合；缺失时返回 None。"""
+    if isinstance(value, (list, tuple, set, np.ndarray)):
+        out = {
+            str(item).strip().lower()
+            for item in value
+            if item is not None and not pd.isna(item) and str(item).strip()
+        }
+        return out or None
+    return None
+
+
+def _one_way_turnover(current: set, previous: set) -> float:
+    """计算单腿等权组合的单边换手：新进成分数 / 当前成分数。"""
+    if not current:
+        return 0.0
+    return float(len(current - previous)) / float(len(current))
+
+
+def _long_short_turnover(
+    prev_long: Optional[set],
+    prev_short: Optional[set],
+    long_set: Optional[set],
+    short_set: Optional[set],
+) -> float:
+    """计算多空两腿平均单边换手；成分缺失时按满换手保守计费。"""
+    if (
+        prev_long is None or prev_short is None
+        or long_set is None or short_set is None
+    ):
+        return 1.0
+    return 0.5 * (
+        _one_way_turnover(long_set, prev_long)
+        + _one_way_turnover(short_set, prev_short)
+    )
+
+
 def long_short_returns(
     q_df: pd.DataFrame,
     long_quantile: int = _N_GROUPS - 1,
     short_quantile: int = 0,
     cost: float = 0.0,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
-    """多空组合每日收益。
+    """多空组合每期收益。
 
-    返回 DataFrame with index=datetime, columns=[ls_return]。
+    入参:
+        q_df: 分层收益，含 datetime/quantile/mean，成本模型路径还需 instruments。
+        long_quantile/short_quantile: 多头与空头分位组。
+        cost: 兼容旧调用方的固定单腿往返成本；未传 cost_model 时按 2*cost 每期扣费。
+        cost_model: 统一成本模型；传入时按实际成分变化计算两腿换手。
+    出参:
+        DataFrame(index=datetime)；旧路径含 ls_return，统一模型路径另含 turnover/cost。
+    边界:
+        首期建仓与成分缺失按满换手 1.0 保守计费；空输入返回空 DataFrame。
+    异常:
+        输入缺少必要列时由 pandas 抛出，不静默跳过错误口径。
+    注意:
+        成本模型路径的扣费公式由 TransactionCostModel.long_short_cost_rate 单源定义。
     """
     records = []
-    for dt, grp in q_df.groupby("datetime"):
+    prev_long: Optional[set] = None
+    prev_short: Optional[set] = None
+    for dt, grp in q_df.groupby("datetime", sort=True):
         long_row = grp[grp["quantile"] == long_quantile]
         short_row = grp[grp["quantile"] == short_quantile]
         if long_row.empty or short_row.empty:
             continue
         ls_ret = float(long_row["mean"].iloc[0]) - float(short_row["mean"].iloc[0])
-        ls_ret -= 2 * cost  # 双边交易成本
-        records.append({"datetime": dt, "ls_return": ls_ret})
+        if cost_model is None:
+            # 兼容旧调用：cost 视为单腿完整往返成本，两腿合计扣 2*cost。
+            records.append({"datetime": dt, "ls_return": ls_ret - 2.0 * cost})
+            continue
+
+        long_set = (
+            _instrument_set(long_row["instruments"].iloc[0])
+            if "instruments" in long_row.columns else None
+        )
+        short_set = (
+            _instrument_set(short_row["instruments"].iloc[0])
+            if "instruments" in short_row.columns else None
+        )
+        turnover = _long_short_turnover(prev_long, prev_short, long_set, short_set)
+        if long_set is None or short_set is None:
+            prev_long = prev_short = None
+        else:
+            prev_long, prev_short = long_set, short_set
+        cost_rate = cost_model.long_short_cost_rate(turnover)
+        records.append({
+            "datetime": dt,
+            "ls_return": ls_ret - cost_rate,
+            "turnover": turnover,
+            "cost": cost_rate,
+        })
 
     return pd.DataFrame(records).set_index("datetime") if records else pd.DataFrame()
 
@@ -324,6 +401,7 @@ def calc_holding_period_returns(
     quantiles: int = 5,
     horizons: list = None,
     cost_bps: float = 0.0,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
     """多期持有收益分析：在不同调仓频率下因子的分层收益。
 
@@ -337,9 +415,11 @@ def calc_holding_period_returns(
         label_col: 标签列名
         quantiles: 分组数
         horizons: 调仓周期列表（单位：交易日）
+        cost_model: 统一成本模型；传入时按各调仓期实际换手扣费。
 
     Returns:
-        DataFrame: [horizon, q0_mean, qN_mean, ls_return, monotonicity, n_days]
+        DataFrame: [horizon, q0_mean, qN_mean, ls_return, monotonicity, n_days]；
+        统一模型路径额外含 [turnover, cost_rate]。
     """
     if horizons is None:
         horizons = [1, 5, 10, 20]
@@ -360,17 +440,44 @@ def calc_holding_period_returns(
         if q_df.empty:
             continue
         q_means = calc_group_avg_returns(q_df)
-        ls_ret = q_means.get(quantiles - 1, 0) - q_means.get(0, 0) if len(q_means) >= 2 else 0
         mono = calc_monotonicity_score(q_df) if not q_df.empty else 0
+        if cost_model is not None:
+            ls_df = long_short_returns(
+                q_df, quantiles - 1, 0, cost_model=cost_model
+            )
+            ls_ret = (
+                float(ls_df["ls_return"].mean())
+                if not ls_df.empty and "ls_return" in ls_df.columns else 0.0
+            )
+            turnover = (
+                float(ls_df["turnover"].mean())
+                if not ls_df.empty and "turnover" in ls_df.columns else float("nan")
+            )
+            cost_rate = (
+                float(ls_df["cost"].mean())
+                if not ls_df.empty and "cost" in ls_df.columns else float("nan")
+            )
+        else:
+            ls_ret = (
+                q_means.get(quantiles - 1, 0) - q_means.get(0, 0)
+                if len(q_means) >= 2 else 0
+            )
+            ls_ret -= 2.0 * cost_bps / 10000.0
+            turnover = float("nan")
+            cost_rate = float("nan")
 
-        results.append({
+        row = {
             "horizon": h,
             "q0_mean": q_means.get(0, 0),
             f"q{quantiles - 1}_mean": q_means.get(quantiles - 1, 0),
-            "ls_return": ls_ret - 2 * cost_bps / 10000.0,  # net of slippage（单期双边成本，与 long_short_returns 的 2*cost 一致）
+            "ls_return": ls_ret,
             "monotonicity": mono,
             "n_days": q_df["datetime"].nunique() if not q_df.empty else 0,
-        })
+        }
+        if cost_model is not None:
+            row["turnover"] = turnover
+            row["cost_rate"] = cost_rate
+        results.append(row)
 
     return pd.DataFrame(results) if results else pd.DataFrame()
 

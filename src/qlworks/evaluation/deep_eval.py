@@ -503,11 +503,18 @@ def evaluate_factor_list(
     from qlworks.evaluation.runner import FactorEvaluator
     from qlworks.config import QLIB_DATA_DIR
     from qlworks.pipeline_config import (
+        ELIGIBILITY_VERSION,
         FILTER_LIMIT_UPDOWN,
         FILTER_NEW_STOCKS,
         FILTER_ST,
         filter_df_by_instrument_periods,
     )
+    from qlworks.experiment_identity import (
+        build_experiment_identity,
+        expression_fingerprint,
+    )
+    from qlworks.runtime_manifest import collect_runtime_manifest
+    from .factor_stats import qlib_source_signature
 
     if qlib_data_dir is None:
         qlib_data_dir = QLIB_DATA_DIR
@@ -526,6 +533,8 @@ def evaluate_factor_list(
     aux_cache: dict[int, Optional[pd.DataFrame]] = {}
     results = []
     pool_stocks = load_pool_stocks(pool, instruments_dir, log)
+    identity_manifest = collect_runtime_manifest(data_cutoff=end_time)
+    source_sig = qlib_source_signature(Path(qlib_data_dir), str(pool))
 
     for i, f in enumerate(factors, 1):
         name = f["name"]
@@ -712,6 +721,38 @@ def evaluate_factor_list(
                     category=f.get("category", "satellite"),
                     report_extras=report_extras,
                 )
+            mining_meta = f.get("mining_meta") or {}
+            exp_fp = expression_fingerprint(
+                str(expr or ""), str(mining_meta.get("fingerprint") or "")
+            )
+            experiment_id = ""
+            experiment_identity: dict = {}
+            if exp_fp:
+                identity_obj = build_experiment_identity(
+                    exp_fp,
+                    data_snapshot_id=str(
+                        identity_manifest.get("data_snapshot_id") or ""
+                    ),
+                    qlib_source_sig=str(source_sig or ""),
+                    panel_version=str(
+                        f.get("panel_version")
+                        or mining_meta.get("panel_version")
+                        or ""
+                    ),
+                    label_version=str(
+                        mining_meta.get("label_version") or label_name or ""
+                    ),
+                    cost_model_version=config.transaction_cost_model().version(),
+                    eligibility_version=ELIGIBILITY_VERSION,
+                    engine=str(mining_meta.get("engine") or "factor_screen"),
+                    window_start=start_time,
+                    window_end=end_time,
+                    horizon=horizon,
+                )
+                experiment_id = identity_obj.experiment_id
+                experiment_identity = identity_obj.to_dict()
+                result["experiment_id"] = experiment_id
+                result["experiment_identity"] = experiment_identity
             q = result["qual_result"]
             try:
                 meta_patch = {"evaluation_tier": q.get("tier", "")}
@@ -743,6 +784,8 @@ def evaluate_factor_list(
                 "factor_info": f,
                 "label_horizon": horizon,
                 "storage_source": storage_source,
+                "experiment_id": experiment_id,
+                "experiment_identity": experiment_identity,
             })
         except Exception as e:
             print(f"  [X] {name} 失败: {e}")

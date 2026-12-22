@@ -109,6 +109,7 @@ from qlworks.pipeline_config import (
     FILTER_LIMIT_UPDOWN, FILTER_SUSPENDED,
     REQUIRE_WALK_FORWARD,
     ICIR_IMPROVE_MIN, COST_BPS, MIN_NET_LONG_SHORT,
+    DEFAULT_COST_MODEL, ELIGIBILITY_VERSION,
 )
 # [单脚本化 2026-10-12] 深评 + 准入（模块 B/C）——唯一评测脚本 = 本文件。
 # factor_stats.py：唯一统计口径（IC/ICIR-NW/相关矩阵/三关/候选池 v2 读写）。
@@ -1436,6 +1437,74 @@ def _run_deep_eval_mode(args, cfg):
             )
         return _windows_by_horizon[h]
 
+    _identity_manifest = None
+    _identity_source_sig = ""
+
+    def _admission_experiment_identity(
+        factor_info: dict, horizon: int, window: dict
+    ) -> tuple[str, dict]:
+        """为复用历史深评的 --admit-only 路径构造实验身份。
+
+        入参:
+            factor_info: 因子定义元数据。
+            horizon: 标签持有期。
+            window: 准入评估窗口，含 corr_start/corr_end。
+        出参:
+            (experiment_id, experiment_identity)；表达式缺失时返回空值。
+        边界:
+            仅在当前结果缺少深评实验身份时调用，不覆盖新鲜深评身份。
+        异常:
+            元数据或数据源签名构造失败时向上抛出，由调用方提示并跳过。
+        注意:
+            成本版本固定取全流程默认模型；准入窗口与深评窗口分开记录。
+        """
+        nonlocal _identity_manifest, _identity_source_sig
+        from qlworks.experiment_identity import (
+            build_experiment_identity,
+            expression_fingerprint,
+        )
+        from qlworks.evaluation.factor_stats import qlib_source_signature
+        from qlworks.mining import bridge as _bridge_identity
+        from qlworks.runtime_manifest import collect_runtime_manifest
+
+        mining_meta = factor_info.get("mining_meta") or {}
+        try:
+            expr = _bridge_identity.extract_factor_expression(factor_info)
+        except Exception:
+            expr = factor_info.get("expr") or ""
+        fp = expression_fingerprint(
+            str(expr or ""), str(mining_meta.get("fingerprint") or "")
+        )
+        if not fp:
+            return "", {}
+        if _identity_manifest is None:
+            _identity_manifest = collect_runtime_manifest(
+                data_cutoff=window["corr_end"]
+            )
+            _identity_source_sig = qlib_source_signature(
+                QLIB_DATA_DIR, str(args.pool or cfg["instruments"])
+            )
+        identity = build_experiment_identity(
+            fp,
+            data_snapshot_id=str(_identity_manifest.get("data_snapshot_id") or ""),
+            qlib_source_sig=str(_identity_source_sig or ""),
+            panel_version=str(
+                factor_info.get("panel_version")
+                or mining_meta.get("panel_version")
+                or ""
+            ),
+            label_version=str(
+                mining_meta.get("label_version") or f"LABEL_{max(int(horizon), 1)}D"
+            ),
+            cost_model_version=DEFAULT_COST_MODEL.version(),
+            eligibility_version=ELIGIBILITY_VERSION,
+            engine=str(mining_meta.get("engine") or "factor_screen"),
+            window_start=window["corr_start"],
+            window_end=window["corr_end"],
+            horizon=int(horizon),
+        )
+        return identity.experiment_id, identity.to_dict()
+
     if (eval_start, eval_end) != (cfg["start_time"], cfg["end_time"]):
         print(f"  [时间隔离] 深评/准入窗口截断为 {eval_start} ~ {eval_end}"
               f"（严格早于测试期 {ADMISSION_CUTOFF_DATE}）")
@@ -1835,6 +1904,16 @@ def _run_deep_eval_mode(args, cfg):
             profile_win = _admission_window_for(factor_horizon)
             factor_info = dict(r.get("factor_info") or {})
             r["factor_info"] = factor_info
+            if not _experiment_id or not _experiment_identity:
+                try:
+                    _experiment_id, _experiment_identity = _admission_experiment_identity(
+                        factor_info, factor_horizon, profile_win
+                    )
+                    if _experiment_id:
+                        r["experiment_id"] = _experiment_id
+                        r["experiment_identity"] = _experiment_identity
+                except Exception as _identity_exc:
+                    print(f"  [实验身份] {name}: 构造失败（{_identity_exc}），继续准入")
 
             def _build_profile_for_admit(
                 _record=r,
@@ -1872,6 +1951,15 @@ def _run_deep_eval_mode(args, cfg):
                 return profile
 
             _prime_scratch_admission_cache(r, name, factor_horizon)
+            _deep_result = r.get("result") or {}
+            _experiment_id = str(
+                r.get("experiment_id") or _deep_result.get("experiment_id") or ""
+            )
+            _experiment_identity = (
+                r.get("experiment_identity")
+                or _deep_result.get("experiment_identity")
+                or {}
+            )
             ok = _run_admit_decision(
                 pool_path, thresholds, warehouse_root,
                 name, factor_info, tier, ic_mean, icir_nw,
@@ -1883,6 +1971,8 @@ def _run_deep_eval_mode(args, cfg):
                 series_cache=warehouse_series_cache,
                 horizon_profile_builder=_build_profile_for_admit,
                 catalog_run_id=_CATALOG_RUN_ID,
+                experiment_id=_experiment_id,
+                experiment_identity=_experiment_identity,
             )
             if ok:
                 admitted += 1
@@ -1919,7 +2009,8 @@ def _run_deep_eval_mode(args, cfg):
                     outputs={
                         "results": [
                             {"name": r.get("name"), "tier": r.get("tier"),
-                             "ic_mean": r.get("ic_mean"), "icir_nw": r.get("icir_nw")}
+                             "ic_mean": r.get("ic_mean"), "icir_nw": r.get("icir_nw"),
+                             "experiment_id": r.get("experiment_id")}
                             for r in results
                         ],
                         "admitted": int(admitted) if "admitted" in locals() else 0,
@@ -2151,12 +2242,28 @@ def _archive_admitted(rec, name: str) -> None:
         horizon_profile = info.get("horizon_profile") or rec.get("horizon_profile") or {}
         ic_mean = float(rec.get("ic_mean")) if rec.get("ic_mean") is not None else None
         icir_nw = float(rec.get("icir_nw")) if rec.get("icir_nw") is not None else None
+        result = rec.get("result") or {}
+        mining_meta = info.get("mining_meta") or {}
         items = [{"fingerprint": fp, "node": node,
                   "ic": ic_mean, "icir": icir_nw,
                   "coverage": 1.0, "win_rate": 0.5,
                   "horizon": horizon,
-                  "horizon_profile": horizon_profile}]
-        engine = (info.get("mining_meta") or {}).get("engine") or "mining_random"
+                  "horizon_profile": horizon_profile,
+                  "panel_version": mining_meta.get("panel_version"),
+                  "label_version": (
+                      mining_meta.get("label_version") or f"LABEL_{horizon}D"
+                  ),
+                  "experiment_id": (
+                      rec.get("experiment_id")
+                      or result.get("experiment_id")
+                      or mining_meta.get("experiment_id")
+                  ),
+                  "experiment_identity": (
+                      rec.get("experiment_identity")
+                      or result.get("experiment_identity")
+                      or mining_meta.get("experiment_identity")
+                  )}]
+        engine = mining_meta.get("engine") or "mining_random"
         entries = _bridge.build_entries(items, family=info.get("category"), engine=engine)
         evidence = {fp: {
             "tier": rec.get("tier"),
@@ -2223,11 +2330,13 @@ def _sync_mining_ledger(results, stage: str) -> None:
             fp = fp_of.get(name)
             if not fp:
                 continue
+            _eval_verdict = None
             if stage == "computed":
                 led.mark_verdict(fp, "computed", commit=False,
                                  deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"))
+                _eval_verdict = "computed"
                 n += 1
                 meta_updates.append((name, "computed", r.get("tier")))
             elif stage == "risk_stash":
@@ -2236,6 +2345,7 @@ def _sync_mining_ledger(results, stage: str) -> None:
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"),
                                  risk_stash_file="mining_risk_candidates.json")
+                _eval_verdict = "risk_stash"
                 n += 1
                 meta_updates.append((name, "risk_stash", r.get("tier")))
             elif stage == "pool" and cur_verdict.get(fp) == "risk_stash":
@@ -2245,6 +2355,7 @@ def _sync_mining_ledger(results, stage: str) -> None:
                                  deep_ic=r.get("ic_mean"), deep_icir=r.get("icir_nw"),
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"))
+                _eval_verdict = "admit"
                 n += 1
                 meta_updates.append((name, "admit", r.get("tier")))
             elif stage == "pool" and r.get("_pre_admit_skip"):
@@ -2253,6 +2364,7 @@ def _sync_mining_ledger(results, stage: str) -> None:
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"),
                                  deep_skip=str(r.get("_pre_admit_skip")))
+                _eval_verdict = "computed"
                 n += 1
                 meta_updates.append((name, "computed", r.get("tier")))
             elif stage == "pool" and name in watch_names:
@@ -2261,6 +2373,7 @@ def _sync_mining_ledger(results, stage: str) -> None:
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"),
                                  deep_watchlist=True)
+                _eval_verdict = "computed"
                 n += 1
                 meta_updates.append((name, "computed", r.get("tier")))
             elif stage == "pool" and r.get("_three_gate_rejected"):
@@ -2269,8 +2382,32 @@ def _sync_mining_ledger(results, stage: str) -> None:
                                  deep_tier=r.get("tier"),
                                  deep_horizon=r.get("label_horizon"),
                                  deep_reject="three_gate_reject")
+                _eval_verdict = "reject"
                 n += 1
                 meta_updates.append((name, "reject", r.get("tier")))
+            _result = r.get("result") or {}
+            _exp_identity = (
+                r.get("experiment_identity")
+                or _result.get("experiment_identity")
+                or {}
+            )
+            _exp_id = str(
+                r.get("experiment_id") or _result.get("experiment_id") or ""
+            )
+            if _eval_verdict and _exp_id and isinstance(_exp_identity, dict):
+                led.record_evaluation(
+                    fp,
+                    _exp_id,
+                    _exp_identity,
+                    verdict=_eval_verdict,
+                    metrics={
+                        "ic_mean": r.get("ic_mean"),
+                        "icir_nw": r.get("icir_nw"),
+                        "tier": r.get("tier"),
+                        "label_horizon": r.get("label_horizon"),
+                    },
+                    commit=False,
+                )
         led.flush()
         if meta_updates:
             try:

@@ -116,7 +116,7 @@ def test_weak_monotonicity_flagged_as_core_failure():
 def test_net_return_below_gross():
     qdf = _make_qdf([-0.01, -0.005, 0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.035])
     gross = long_short_returns(qdf, 9, 0, cost=0.0)
-    net = long_short_returns(qdf, 9, 0, cost=0.0025)  # 单边 25bps
+    net = long_short_returns(qdf, 9, 0, cost=0.0025)  # 兼容旧口径：单腿往返 25bp
     g_stats = calc_ls_stats(gross, 252.0, 5)
     n_stats = calc_ls_stats(net, 252.0, 5)
     assert n_stats["annual_return"] < g_stats["annual_return"]

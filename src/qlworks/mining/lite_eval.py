@@ -53,6 +53,8 @@ import pandas as pd
 
 from qlworks.mining import grammar as G
 from qlworks.pipeline_config import (
+    DEFAULT_COST_MODEL,
+    ELIGIBILITY_VERSION,
     FILTER_LIMIT_UPDOWN,
     FILTER_NEW_STOCKS,
     FILTER_ST,
@@ -60,6 +62,7 @@ from qlworks.pipeline_config import (
     MINING_END_DATE,
     MINING_START_DATE,
     RESEARCH_PROTOCOL_VERSION,
+    TransactionCostModel,
 )
 
 # 抽样与窗口默认值（冻结口径：定了之后不许改，否则历史 IC 不可比）
@@ -431,6 +434,7 @@ class LiteEval:
         self._dates: Optional[pd.DatetimeIndex] = None
         self._eligibility_wide: Optional[pd.DataFrame] = None
         self._sample_sig_value: Optional[str] = None
+        self._qlib_source_sig_value: Optional[str] = None
         # 按标签周期分桶的对照池周频 IC（5 日与 20 日标签不可混用）；
         # 键 = (horizon, 排序后的因子名单元组)，避免不同名单互相误命中
         self._ref_weekly_memo: Dict[tuple, pd.DataFrame] = {}
@@ -474,12 +478,7 @@ class LiteEval:
             raw = pool.read_bytes()
         except Exception:
             raw = str(pool).encode("utf-8")
-        try:
-            from qlworks.evaluation.factor_stats import qlib_source_signature
-
-            data_sig = qlib_source_signature(Path(QLIB_DATA_DIR), INSTRUMENTS)
-        except Exception:
-            data_sig = "data_unavailable"
+        data_sig = self.qlib_source_sig()
         h = hashlib.sha1()
         h.update(SAMPLE_ALGO_VERSION.encode("ascii"))
         h.update(b"|")
@@ -492,6 +491,32 @@ class LiteEval:
         h.update(f"|data={data_sig}".encode("ascii"))
         self._sample_sig_value = h.hexdigest()[:8]
         return self._sample_sig_value
+
+    def qlib_source_sig(self) -> str:
+        """返回 Qlib 数据源签名；实例生命周期内缓存，避免重复扫描数据文件。"""
+        if self._qlib_source_sig_value:
+            return self._qlib_source_sig_value
+        try:
+            from qlworks.config import QLIB_DATA_DIR
+            from qlworks.evaluation.factor_stats import qlib_source_signature
+
+            value = qlib_source_signature(Path(QLIB_DATA_DIR), INSTRUMENTS)
+        except Exception:
+            value = "data_unavailable"
+        self._qlib_source_sig_value = str(value or "data_unavailable")
+        return self._qlib_source_sig_value
+
+    def identity_context(self) -> Dict[str, object]:
+        """返回实验身份所需的公共上下文，供挖掘脚本统一拼装。"""
+        return {
+            "qlib_source_sig": self.qlib_source_sig(),
+            "eligibility_version": ELIGIBILITY_VERSION,
+            "window_start": str(self.start)[:10],
+            "window_end": str(self.end)[:10],
+            "panel_seed": int(self.seed),
+            "n_instruments": int(self.n),
+            "sample_version": SAMPLE_ALGO_VERSION,
+        }
 
     def _ensure_eligibility_wide(self) -> None:
         """构建与面板同轴的逐日 ST/次新股资格掩码。
@@ -1111,7 +1136,8 @@ class LiteEval:
 
     def _trade_metrics_wide(self, wides: Mapping[str, pd.DataFrame],
                             direction: Optional[pd.Series] = None,
-                            cost_bp: float = 20.0, n_groups: int = 5,
+                            cost_bp: float = DEFAULT_COST_MODEL.round_trip_per_leg_bps,
+                            n_groups: int = 5,
                             stride: int = 5) -> pd.DataFrame:
         """按日横截面分组的对空组合代理指标（不物化，全在内存宽表上算）。
 
@@ -1121,11 +1147,11 @@ class LiteEval:
 
         [口径] 每 stride 个交易日调仓（与 LABEL_5D 对齐，避免重叠期重复计收益）；
             等权分组；方向按 IC 符号（与深评一致，负 IC 因子做反向组合）；
-            净收益 = 毛收益 - 单边换手 × 2 × 单边成本（往返）。
+            净收益 = 毛收益 - 2 × 换手 × 单腿往返成本。
 
         [入参] wides: {名字: 宽表 (date × instrument)}
             direction: 各因子方向（+1/-1），缺省按 IC 符号推断
-            cost_bp: 单边成本（基点），默认 20bp
+            cost_bp: 单腿往返成本（基点），默认与深评 10+10+5=25bp
             n_groups: 分组数，默认 5
             stride: 调仓间隔（交易日），默认 5
 
@@ -1153,7 +1179,7 @@ class LiteEval:
             mvv = mv.reindex(index=idx, columns=cols).to_numpy(dtype="float64")
             mv_np = np.where(mvv > 0, np.log(np.where(mvv > 0, mvv, np.nan)), np.nan)
 
-        c = float(cost_bp) / 1e4
+        cost_model = TransactionCostModel.from_leg_round_trip_bps(float(cost_bp))
         ppy = 252.0 / stride               # 年化期数
         min_valid = n_groups * 4
         out: Dict[str, Dict[str, float]] = {}
@@ -1217,8 +1243,13 @@ class LiteEval:
                 head = gr[:cut]
                 head = head[np.isfinite(head)]
                 d = -1.0 if (head.size and float(np.mean(head)) < 0) else 1.0
-            # tr 为多空两腿平均单边换手；两腿买卖合计交易名义为 4*tr。
-            net = d * gr - tr * 4.0 * c
+            # tr 为两腿平均单边换手；由统一成本模型计算两腿合计扣费。
+            cost_rates = np.fromiter(
+                (cost_model.long_short_cost_rate(float(v)) for v in tr),
+                dtype="float64",
+                count=len(tr),
+            )
+            net = d * gr - cost_rates
             net_oos = net[cut:]
             sd = float(np.std(net, ddof=1)) if net.size > 1 else np.nan
             sharpe = (float(np.mean(net)) / sd * np.sqrt(ppy)) if sd and sd > 1e-12 else np.nan

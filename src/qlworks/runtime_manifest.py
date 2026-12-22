@@ -42,10 +42,31 @@ def collect_runtime_manifest(data_cutoff: Optional[str] = None) -> dict:
         from qlworks.mining.lite_eval import SAMPLE_ALGO_VERSION
     except Exception:
         SAMPLE_ALGO_VERSION = None
+    try:
+        from qlworks.mining.grammar import GRAMMAR_VERSION
+    except Exception:
+        GRAMMAR_VERSION = None
+    try:
+        from qlworks.pipeline_config import COST_MODEL_VERSION, ELIGIBILITY_VERSION
+    except Exception:
+        COST_MODEL_VERSION = None
+        ELIGIBILITY_VERSION = None
+    try:
+        from qlworks.config import QLIB_DATA_DIR
+        from qlworks.evaluation.factor_stats import qlib_source_signature
+        from qlworks.pipeline_config import INSTRUMENTS
+
+        qlib_source_sig = qlib_source_signature(Path(QLIB_DATA_DIR), INSTRUMENTS)
+    except Exception:
+        qlib_source_sig = None
     manifest = {
         "git_rev": _git_rev(root),
         "python": platform.python_version(),
         "sample_algo_version": SAMPLE_ALGO_VERSION,
+        "grammar_version": GRAMMAR_VERSION,
+        "cost_model_version": COST_MODEL_VERSION,
+        "eligibility_version": ELIGIBILITY_VERSION,
+        "qlib_source_sig": qlib_source_sig,
         "field_registry_sha1": _sha1_file(root / "factor_data" / "field_registry.yaml"),
         "qlib_calendar_last_date": _last_calendar_date(root),
         "data_cutoff": str(data_cutoff)[:10] if data_cutoff else None,

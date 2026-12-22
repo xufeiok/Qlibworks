@@ -137,8 +137,8 @@ def _synthetic_factor_and_label(n_dates: int = 40, n_stocks: int = 60):
     return dates, factor, label
 
 
-def test_cost_gate_uses_four_legs_and_empty_pool_absolute_gate(monkeypatch):
-    """冷启动必须有绝对成本门；单边费率下两腿合计按 4t 扣费。"""
+def test_cost_gate_uses_two_leg_round_trip_and_empty_pool_absolute_gate(monkeypatch):
+    """冷启动必须有绝对成本门；两腿合计按 2t 单腿往返成本扣费。"""
     from qlworks.evaluation import factor_stats as fs
 
     dates, factor, label = _synthetic_factor_and_label()
@@ -161,7 +161,8 @@ def test_cost_gate_uses_four_legs_and_empty_pool_absolute_gate(monkeypatch):
         warehouse_root=Path("."), horizon=5, cost_bps=(100.0,),
         min_net_long_short=threshold, return_frame=label,
     )
-    assert passed is False
+    # 正确口径为 gross - 2*t*fee；若回归为 4t 会被该阈值拦住。
+    assert passed is True
     assert "成本后" in detail
 
     passed2, detail2 = fs.check_marginal_contribution(

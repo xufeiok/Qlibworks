@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 from typing import Callable, Optional
 
+from qlworks.pipeline_config import DEFAULT_COST_MODEL, TransactionCostModel
+
 from .ic_analysis import calc_daily_ic, calc_ic_stats
 from .group_analysis import (
     quantile_returns,
@@ -23,8 +25,10 @@ def test_sub_periods(
     annual_factor: float = 252.0,
     label_horizon: int = 5,
     ic_series: Optional[pd.Series] = None,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
-    """子时段检验。"""
+    """子时段检验；多空收益统一按 TransactionCostModel 扣费。"""
+    model = cost_model or DEFAULT_COST_MODEL
     rows = []
     for start, end in periods:
         sub = df[(df["datetime"] >= start) & (df["datetime"] <= end)]
@@ -37,7 +41,7 @@ def test_sub_periods(
             ic_s = calc_daily_ic(sub, factor_col, label_col)
         stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
         q_df = quantile_returns(sub, factor_col, label_col)
-        ls_df = long_short_returns(q_df, cost=0.001)
+        ls_df = long_short_returns(q_df, cost_model=model)
         ls_s = calc_ls_stats(ls_df, annual_factor, label_horizon)
         rows.append({
             "period": f"{start}~{end}",
@@ -65,8 +69,10 @@ def test_sub_pools(
     field_exprs: dict,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
-    """子股票池检验。"""
+    """子股票池检验；多空收益统一按 TransactionCostModel 扣费。"""
+    model = cost_model or DEFAULT_COST_MODEL
     rows = []
     for pool in pools:
         try:
@@ -79,7 +85,7 @@ def test_sub_pools(
             ic_s = calc_daily_ic(df, factor_col, label_col)
             stats = calc_ic_stats(ic_s, annual_factor, horizon=label_horizon)
             q_df = quantile_returns(df, factor_col, label_col)
-            ls_df = long_short_returns(q_df)
+            ls_df = long_short_returns(q_df, cost_model=model)
 
             n_stocks = len(df.index.get_level_values("instrument").unique()) if isinstance(df.index, pd.MultiIndex) else 0
             ls_s = calc_ls_stats(ls_df, annual_factor, label_horizon)

@@ -377,6 +377,14 @@ def _evidence_from(raw: dict, existing: Optional[dict] = None) -> dict:
     ):
         if key in raw and raw[key] is not None:
             evidence[key] = raw[key]
+    mining_meta = raw.get("mining_meta") or {}
+    for key in (
+        "experiment_id", "experiment_identity", "panel_version",
+        "label_version", "cost_model_version",
+    ):
+        value = raw.get(key) if key in raw else mining_meta.get(key)
+        if value is not None and value != "":
+            evidence[key] = value
     return evidence
 
 
@@ -497,6 +505,11 @@ class FactorAssetCatalog:
 
     @staticmethod
     def _row_to_asset(row: sqlite3.Row) -> dict:
+        evidence = _json_load(row["evidence_json"])
+        experiment_id = (
+            str(evidence.get("experiment_id") or "")
+            if isinstance(evidence, dict) else ""
+        )
         return {
             "factor_id": row["factor_id"],
             "name": row["name"],
@@ -514,7 +527,8 @@ class FactorAssetCatalog:
             "suggested_rebalance_days": row["suggested_rebalance_days"],
             "current_version": int(row["current_version"] or 0),
             "metrics": _json_load(row["metrics_json"]),
-            "evidence": _json_load(row["evidence_json"]),
+            "evidence": evidence,
+            "experiment_id": experiment_id,
             "definition": _json_load(row["definition_json"]),
             "metadata": _json_load(row["metadata_json"]),
             "monitor": {
@@ -765,6 +779,12 @@ class FactorAssetCatalog:
         elif raw.get("mining_meta") or str(name).startswith("M_"):
             source = "mining"
 
+        experiment_id = str(
+            raw.get("experiment_id")
+            or (raw.get("mining_meta") or {}).get("experiment_id")
+            or evidence.get("experiment_id")
+            or ""
+        )
         semantic = {
             "name": name,
             "fingerprint": fp or "",
@@ -785,6 +805,7 @@ class FactorAssetCatalog:
             "metadata": metadata,
             "panel_version": panel_version,
             "label_version": label_version,
+            "experiment_id": experiment_id,
         }
         content_hash = _sha1_text(_json_text(semantic))
         if existing and existing.get("current_version", 0) > 0:

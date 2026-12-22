@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS trials (
     horizon       INTEGER,
     label_version TEXT    DEFAULT '',
     panel_version TEXT    DEFAULT '',
+    experiment_id TEXT    DEFAULT '',
+    identity_json TEXT    DEFAULT '',
     coverage      REAL,
     ic_mean       REAL,
     ic_std        REAL,
@@ -93,6 +95,23 @@ CREATE TABLE IF NOT EXISTS trials (
 CREATE INDEX IF NOT EXISTS idx_trials_family  ON trials(family);
 CREATE INDEX IF NOT EXISTS idx_trials_verdict ON trials(verdict);
 CREATE INDEX IF NOT EXISTS idx_trials_split   ON trials(split);
+CREATE TABLE IF NOT EXISTS trial_evaluations (
+    evaluation_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment_id      TEXT    NOT NULL UNIQUE,
+    fingerprint        TEXT    NOT NULL,
+    grammar_version    TEXT    DEFAULT '',
+    cost_model_version TEXT    DEFAULT '',
+    panel_version      TEXT    DEFAULT '',
+    label_version      TEXT    DEFAULT '',
+    identity_json      TEXT    NOT NULL DEFAULT '{}',
+    verdict            TEXT    DEFAULT 'invalid',
+    metrics_json       TEXT    NOT NULL DEFAULT '{}',
+    created_at         TEXT    NOT NULL,
+    updated_at         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evaluations_fp ON trial_evaluations(fingerprint);
+CREATE INDEX IF NOT EXISTS idx_evaluations_context
+    ON trial_evaluations(panel_version, grammar_version, cost_model_version);
 CREATE TABLE IF NOT EXISTS oos_access_log (
     access_id      INTEGER PRIMARY KEY AUTOINCREMENT,
     script         TEXT NOT NULL DEFAULT '',
@@ -134,6 +153,8 @@ class TrialRecord:
     parent_ids: str = ""
     cost_seconds: Optional[float] = None
     extra: Dict[str, str] = field(default_factory=dict)
+    experiment_id: str = ""
+    experiment_identity: Dict[str, object] = field(default_factory=dict)
 
 
 class Ledger:
@@ -167,6 +188,8 @@ class Ledger:
             "horizon": "INTEGER",
             "label_version": "TEXT DEFAULT ''",
             "panel_version": "TEXT DEFAULT ''",
+            "experiment_id": "TEXT DEFAULT ''",
+            "identity_json": "TEXT DEFAULT ''",
         }
         for name, ddl in additions.items():
             if name not in cols:
@@ -270,6 +293,135 @@ class Ledger:
             rows = self.conn.execute("SELECT fingerprint FROM trials").fetchall()
         return {r["fingerprint"] for r in rows}
 
+    def fingerprints_by_context(
+        self,
+        *,
+        panel_version: Optional[str] = None,
+        grammar_version: Optional[str] = None,
+        cost_model_version: Optional[str] = None,
+    ) -> set:
+        """按实验上下文返回已评估指纹。
+
+        入参:
+            panel_version/grammar_version/cost_model_version: 任一非空即按
+            trial_evaluations 精确过滤；三者均空时返回全历史指纹。
+        出参:
+            fingerprint 字符串集合。
+        边界:
+            历史 trials 未生成 experiment_id 时不会命中上下文查询，允许按新口径重评。
+        异常:
+            SQLite 查询失败时向上抛出。
+        注意:
+            生成阶段用该集合跳过当前实验上下文已评估的表达式。
+        """
+        if not any((panel_version, grammar_version, cost_model_version)):
+            return self.fingerprints()
+        sql = "SELECT DISTINCT fingerprint FROM trial_evaluations WHERE 1=1"
+        args: List = []
+        if panel_version:
+            sql += " AND panel_version = ?"
+            args.append(str(panel_version))
+        if grammar_version:
+            sql += " AND grammar_version = ?"
+            args.append(str(grammar_version))
+        if cost_model_version:
+            sql += " AND cost_model_version = ?"
+            args.append(str(cost_model_version))
+        rows = self.conn.execute(sql, args).fetchall()
+        return {r["fingerprint"] for r in rows}
+
+    @staticmethod
+    def _identity_payload(rec: TrialRecord) -> Dict[str, object]:
+        """把 TrialRecord 中的实验身份归一化为可序列化字典。"""
+        identity = rec.experiment_identity
+        return dict(identity) if isinstance(identity, dict) else {}
+
+    @staticmethod
+    def _resolve_experiment_id(rec: TrialRecord, identity: Dict[str, object]) -> str:
+        """优先使用显式 experiment_id，缺失时从身份字典重算。"""
+        eid = str(rec.experiment_id or "").strip()
+        if eid or not identity:
+            return eid
+        try:
+            from qlworks.experiment_identity import experiment_id_from_identity
+
+            return experiment_id_from_identity(identity)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _metrics_payload(rec: TrialRecord) -> Dict[str, object]:
+        """提取试次可审计指标，写入实验身份历史表。"""
+        metrics: Dict[str, object] = {}
+        for key in (
+            "coverage", "ic_mean", "ic_std", "icir", "icir_nw",
+            "win_rate", "max_corr_inlib",
+        ):
+            value = getattr(rec, key, None)
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number):
+                metrics[key] = number
+        if rec.n_weeks is not None:
+            try:
+                metrics["n_weeks"] = int(rec.n_weeks)
+            except (TypeError, ValueError):
+                pass
+        if rec.max_corr_name:
+            metrics["max_corr_name"] = str(rec.max_corr_name)
+        return metrics
+
+    def _upsert_evaluation(
+        self,
+        *,
+        fingerprint: str,
+        experiment_id: str,
+        identity: Dict[str, object],
+        verdict: str,
+        metrics: Dict[str, object],
+        now: str,
+        commit: bool,
+    ) -> None:
+        """写入或刷新一条实验身份历史；同一 experiment_id 幂等更新。"""
+        if not experiment_id:
+            return
+        self.conn.execute(
+            """INSERT INTO trial_evaluations(
+                experiment_id, fingerprint, grammar_version, cost_model_version,
+                panel_version, label_version, identity_json, verdict,
+                metrics_json, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(experiment_id) DO UPDATE SET
+                fingerprint=excluded.fingerprint,
+                grammar_version=excluded.grammar_version,
+                cost_model_version=excluded.cost_model_version,
+                panel_version=excluded.panel_version,
+                label_version=excluded.label_version,
+                identity_json=excluded.identity_json,
+                verdict=excluded.verdict,
+                metrics_json=excluded.metrics_json,
+                updated_at=excluded.updated_at""",
+            (
+                str(experiment_id),
+                str(fingerprint or ""),
+                str(identity.get("grammar_version") or ""),
+                str(identity.get("cost_model_version") or ""),
+                str(identity.get("panel_version") or ""),
+                str(identity.get("label_version") or ""),
+                json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str),
+                str(verdict or "invalid"),
+                json.dumps(metrics or {}, ensure_ascii=False, sort_keys=True, default=str),
+                now,
+                now,
+            ),
+        )
+        if commit:
+            self.conn.commit()
+
     # ── 写入 ──
 
     def record(self, rec: TrialRecord, commit: bool = True) -> bool:
@@ -295,6 +447,12 @@ class Ledger:
                 horizon = int(rec.extra["horizon"])
             except (TypeError, ValueError):
                 horizon = None
+        identity = self._identity_payload(rec)
+        identity_json = (
+            json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str)
+            if identity else ""
+        )
+        experiment_id = self._resolve_experiment_id(rec, identity)
         try:
             self.conn.execute(
                 """INSERT INTO trials (
@@ -302,8 +460,9 @@ class Ledger:
                     sample_cfg, horizon, label_version, panel_version,
                     coverage, ic_mean, ic_std, icir, icir_nw, win_rate,
                     n_weeks, ic_weekly, max_corr_inlib, max_corr_name, verdict,
-                    parent_ids, cost_seconds, gate_json, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    parent_ids, cost_seconds, gate_json, experiment_id,
+                    identity_json, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec.fingerprint, rec.expr_qlib, rec.engine, rec.family, rec.seed,
                     rec.gen_params, rec.split, rec.sample_cfg, horizon,
@@ -313,13 +472,34 @@ class Ledger:
                     rec.max_corr_inlib, rec.max_corr_name, rec.verdict, rec.parent_ids,
                     rec.cost_seconds,
                     json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
+                    experiment_id, identity_json,
                     now, now,
                 ),
             )
+            if experiment_id:
+                self._upsert_evaluation(
+                    fingerprint=rec.fingerprint,
+                    experiment_id=experiment_id,
+                    identity=identity,
+                    verdict=rec.verdict,
+                    metrics=self._metrics_payload(rec),
+                    now=now,
+                    commit=False,
+                )
             if commit:
                 self.conn.commit()
             return True
         except sqlite3.IntegrityError:
+            if experiment_id:
+                self._upsert_evaluation(
+                    fingerprint=rec.fingerprint,
+                    experiment_id=experiment_id,
+                    identity=identity,
+                    verdict=rec.verdict,
+                    metrics=self._metrics_payload(rec),
+                    now=now,
+                    commit=commit,
+                )
             return False
 
     def flush(self) -> None:
@@ -353,13 +533,20 @@ class Ledger:
         gp = str(rec.gen_params or "")
         if "revived=1" not in gp:
             gp = (gp + ",revived=1").lstrip(",")
+        identity = self._identity_payload(rec)
+        identity_json = (
+            json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str)
+            if identity else ""
+        )
+        experiment_id = self._resolve_experiment_id(rec, identity)
         self.conn.execute(
             """UPDATE trials SET expr_qlib = ?, engine = ?, family = ?, seed = ?,
                    gen_params = ?, split = ?, sample_cfg = ?, horizon = ?,
                    label_version = ?, panel_version = ?, coverage = ?, ic_mean = ?,
                    ic_std = ?, icir = ?, icir_nw = ?, win_rate = ?, n_weeks = ?,
                    ic_weekly = ?, max_corr_inlib = ?, max_corr_name = ?, verdict = ?,
-                   cost_seconds = ?, gate_json = ?, updated_at = ?
+                   cost_seconds = ?, gate_json = ?, experiment_id = ?,
+                   identity_json = ?, updated_at = ?
                WHERE fingerprint = ?""",
             (rec.expr_qlib, rec.engine, rec.family, rec.seed, gp, rec.split,
              rec.sample_cfg, horizon, rec.label_version, rec.panel_version,
@@ -367,10 +554,88 @@ class Ledger:
              rec.win_rate, rec.n_weeks, blob, rec.max_corr_inlib, rec.max_corr_name,
              rec.verdict, rec.cost_seconds,
              json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
+             experiment_id, identity_json,
              now, rec.fingerprint),
         )
+        if experiment_id:
+            self._upsert_evaluation(
+                fingerprint=rec.fingerprint,
+                experiment_id=experiment_id,
+                identity=identity,
+                verdict=rec.verdict,
+                metrics=self._metrics_payload(rec),
+                now=now,
+                commit=False,
+            )
         if commit:
             self.conn.commit()
+
+    def record_evaluation(
+        self,
+        fingerprint: str,
+        experiment_id: str,
+        identity: Dict[str, object],
+        *,
+        verdict: str = "computed",
+        metrics: Optional[Dict[str, object]] = None,
+        commit: bool = True,
+    ) -> None:
+        """写入独立实验身份评估，不覆盖 trials 的最新快筛状态。
+
+        入参:
+            fingerprint: 表达式指纹。
+            experiment_id: 实验唯一标识；空值时从 identity 重算。
+            identity: 统一实验身份字典。
+            verdict: 本次实验结论；必须属于状态机枚举。
+            metrics: 可审计指标字典。
+            commit: 是否立即提交。
+        出参: 无。
+        边界: 同一 experiment_id 重复写入保持幂等，仅刷新结论与指标。
+        异常: 未知 verdict 抛出 ValueError。
+        注意: 深评、准入等下游实验应与挖掘快筛实验分别留档。
+        """
+        if verdict not in VERDICTS:
+            raise ValueError(f"未知 verdict: {verdict}")
+        payload = dict(identity or {})
+        eid = str(experiment_id or "").strip()
+        if not eid and payload:
+            from qlworks.experiment_identity import experiment_id_from_identity
+
+            eid = experiment_id_from_identity(payload)
+        if not eid:
+            raise ValueError("record_evaluation 缺少 experiment_id")
+        self._upsert_evaluation(
+            fingerprint=str(fingerprint or ""),
+            experiment_id=eid,
+            identity=payload,
+            verdict=verdict,
+            metrics=dict(metrics or {}),
+            now=time.strftime("%Y-%m-%d %H:%M:%S"),
+            commit=commit,
+        )
+
+    def list_evaluations(self, fingerprint: str) -> List[Dict]:
+        """按表达式指纹列出全部实验身份评估（按写入顺序）。"""
+        rows = self.conn.execute(
+            """SELECT * FROM trial_evaluations
+               WHERE fingerprint = ? ORDER BY evaluation_id""",
+            (str(fingerprint or ""),),
+        ).fetchall()
+        out: List[Dict] = []
+        for row in rows:
+            item = dict(row)
+            identity_json = item.pop("identity_json", "") or "{}"
+            metrics_json = item.pop("metrics_json", "") or "{}"
+            try:
+                item["identity"] = json.loads(identity_json)
+            except Exception:
+                item["identity"] = {}
+            try:
+                item["metrics"] = json.loads(metrics_json)
+            except Exception:
+                item["metrics"] = {}
+            out.append(item)
+        return out
 
     def mark_verdict(self, fingerprint: str, verdict: str, commit: bool = True,
                      **extra) -> None:
@@ -392,6 +657,14 @@ class Ledger:
             (verdict, json.dumps(gate, ensure_ascii=False), time.strftime("%Y-%m-%d %H:%M:%S"),
              fingerprint),
         )
+        if row.get("experiment_id"):
+            self.conn.execute(
+                """UPDATE trial_evaluations
+                   SET verdict = ?, updated_at = ?
+                   WHERE experiment_id = ?""",
+                (verdict, time.strftime("%Y-%m-%d %H:%M:%S"),
+                 str(row["experiment_id"])),
+            )
         if commit:
             self.conn.commit()
 

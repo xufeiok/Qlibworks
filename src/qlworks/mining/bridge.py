@@ -329,6 +329,13 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             "fast_ic_5d": (round(float(it["ic_5d"]), 5)
                            if it.get("ic_5d") is not None else None),
         }
+        for key in ("panel_version", "label_version"):
+            if it.get(key):
+                mining_meta[key] = str(it[key])
+        if it.get("experiment_id"):
+            mining_meta["experiment_id"] = str(it["experiment_id"])
+        if isinstance(it.get("experiment_identity"), dict) and it["experiment_identity"]:
+            mining_meta["experiment_identity"] = dict(it["experiment_identity"])
         if horizon_profile:
             mining_meta["horizon_profile"] = horizon_profile
         entries.append({

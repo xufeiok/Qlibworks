@@ -45,6 +45,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+# 表达式语言语义版本：算子集合或求值口径发生不兼容变化时必须递增版本，
+# 试次账本据此生成新的实验身份，避免跨版本复用同名指纹的评估结论。
+GRAMMAR_VERSION = "factor_dsl_v1"
+
 # ───────────────────────────── 算子树白名单 ─────────────────────────────
 
 # 时序窗口算子：(序列, 窗口/偏移)

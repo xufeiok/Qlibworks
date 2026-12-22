@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from typing import Optional
 
+from qlworks.pipeline_config import DEFAULT_COST_MODEL, TransactionCostModel
+
 logger = logging.getLogger(__name__)
 
 from .ic_analysis import calc_daily_ic, calc_ic_stats
@@ -104,13 +106,16 @@ def _calc_bucket_ls_stats(
     quantiles: int = 10,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
-    cost: float = 0.001,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> dict:
-    q_df = quantile_returns(df, factor_col, label_col, quantiles, need_instruments=False)
+    model = cost_model or DEFAULT_COST_MODEL
+    q_df = quantile_returns(
+        df, factor_col, label_col, quantiles, need_instruments=True
+    )
     if q_df.empty:
         return {"annual_return": 0, "sharpe": 0, "max_drawdown": 0, "monotonicity": 0}
     mono = calc_monotonicity_score(q_df)
-    ls_df = long_short_returns(q_df, quantiles - 1, 0, cost=cost)
+    ls_df = long_short_returns(q_df, quantiles - 1, 0, cost_model=model)
     ls_s = calc_ls_stats(ls_df, annual_factor, label_horizon)
     ls_s["monotonicity"] = round(mono, 4)
     return ls_s
@@ -128,6 +133,7 @@ def test_by_market_cap_buckets(
     quantiles: int = 10,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
     """分市值分组评测：每日按市值分为大/中/小 3 组，分别跑 IC + 分层。
 
@@ -156,7 +162,10 @@ def test_by_market_cap_buckets(
         ic_s = _calc_bucket_ic_stats(
             sub, factor_col, label_col, "spearman", annual_factor, label_horizon
         )
-        ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
+        ls_s = _calc_bucket_ls_stats(
+            sub, factor_col, label_col, quantiles, annual_factor,
+            label_horizon, cost_model=cost_model,
+        )
         rows.append({
             "bucket": bucket,
             "ic_mean": ic_s["ic_mean"],
@@ -185,6 +194,7 @@ def test_by_market_regime(
     quantiles: int = 10,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
     """按牛熊/震荡市分段评测因子表现。
 
@@ -205,7 +215,10 @@ def test_by_market_regime(
         ic_s = _calc_bucket_ic_stats(
             sub, factor_col, label_col, "spearman", annual_factor, label_horizon
         )
-        ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
+        ls_s = _calc_bucket_ls_stats(
+            sub, factor_col, label_col, quantiles, annual_factor,
+            label_horizon, cost_model=cost_model,
+        )
         rows.append({
             "regime": regime,
             "period": f"{start}~{end}",
@@ -236,6 +249,7 @@ def test_by_industry_sector(
     quantiles: int = 10,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> pd.DataFrame:
     """按行业板块（周期/消费/制造/金融/科技）分别评测因子。
 
@@ -260,7 +274,10 @@ def test_by_industry_sector(
         ic_s = _calc_bucket_ic_stats(
             sub, factor_col, label_col, "spearman", annual_factor, label_horizon
         )
-        ls_s = _calc_bucket_ls_stats(sub, factor_col, label_col, quantiles, annual_factor, label_horizon)
+        ls_s = _calc_bucket_ls_stats(
+            sub, factor_col, label_col, quantiles, annual_factor,
+            label_horizon, cost_model=cost_model,
+        )
         rows.append({
             "sector": sector,
             "ic_mean": ic_s["ic_mean"],
@@ -390,6 +407,7 @@ def residual_factor_test(
     quantiles: int = 10,
     annual_factor: float = 252.0,
     label_horizon: int = 5,
+    cost_model: Optional[TransactionCostModel] = None,
 ) -> dict:
     """残差因子评测：用控制变量（行业/市值）对因子做截面回归，取残差作为纯因子，重新跑 IC + 分层。
 
@@ -450,7 +468,9 @@ def residual_factor_test(
 
     q_df = quantile_returns(resid_df, "_residual", label_col, quantiles)
     group_means = calc_group_avg_returns(q_df) if not q_df.empty else pd.Series()
-    ls_df = long_short_returns(q_df, quantiles - 1, 0, cost=0.001)
+    ls_df = long_short_returns(
+        q_df, quantiles - 1, 0, cost_model=cost_model or DEFAULT_COST_MODEL
+    )
     ls_stats = calc_ls_stats(ls_df, annual_factor, label_horizon)
     mono = calc_monotonicity_score(q_df) if not q_df.empty else 0
     ls_stats["monotonicity"] = round(mono, 4)

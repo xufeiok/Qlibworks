@@ -14,6 +14,7 @@ pipeline_config.py — 全流程单一事实源配置（Single Source of Truth�
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -211,6 +212,68 @@ class ResearchProtocol:
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
+@dataclass(frozen=True)
+class TransactionCostModel:
+    """统一的单腿往返交易成本模型。
+
+    入参:
+        entry_bps: 单腿建仓买入费率（基点）。
+        exit_bps: 单腿平仓卖出费率（基点）。
+        impact_bps: 单腿完整往返的冲击成本（基点）。
+    出参:
+        不可变成本模型；long_short_cost_rate 返回多空组合扣费比例。
+    边界:
+        turnover 为多空两腿平均单边换手比例，首期建仓可取 1.0。
+    异常:
+        构造时若费率为非数值、非有限或负数，抛出 ValueError。
+    注意:
+        多空组合含两腿，单腿往返成本为 entry + exit + impact，
+        组合成本 = 2 * turnover * 单腿往返成本。
+    """
+
+    entry_bps: float = 10.0
+    exit_bps: float = 10.0
+    impact_bps: float = 5.0
+
+    def __post_init__(self) -> None:
+        """校验并归一化费率，避免非法成本污染实验身份。"""
+        for name in ("entry_bps", "exit_bps", "impact_bps"):
+            try:
+                value = float(getattr(self, name))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} 必须是数值，当前为 {getattr(self, name)!r}") from exc
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} 必须是非负有限数，当前为 {value!r}")
+            object.__setattr__(self, name, value)
+
+    @property
+    def round_trip_per_leg_bps(self) -> float:
+        """返回单腿完整往返成本（基点）。"""
+        return float(self.entry_bps) + float(self.exit_bps) + float(self.impact_bps)
+
+    @classmethod
+    def from_leg_round_trip_bps(cls, bps: float) -> "TransactionCostModel":
+        """用单腿往返总成本构造模型，供准入门槛档位复用。"""
+        return cls(entry_bps=float(bps), exit_bps=0.0, impact_bps=0.0)
+
+    def long_short_cost_rate(self, turnover: float) -> float:
+        """计算多空组合扣费比例。
+
+        入参: turnover 为两腿平均单边换手比例。
+        出参: 小数成本率；50bp 单腿往返成本在满换手时给两腿合计 0.01。
+        边界: 负换手按 0 处理；高于 1 的换手上限由调用方约束。
+        异常: float 转换失败时抛出 ValueError。
+        注意: 该口径同时用于快筛、准入和深评。
+        """
+        t = max(float(turnover or 0.0), 0.0)
+        return 2.0 * t * self.round_trip_per_leg_bps / 10000.0
+
+    def version(self) -> str:
+        """返回成本模型版本摘要，供实验身份绑定。"""
+        payload = json.dumps(asdict(self), sort_keys=True)
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+
+
 RESEARCH_PROTOCOL = ResearchProtocol(
     mining_start=MINING_START_DATE,
     mining_end=MINING_END_DATE,
@@ -219,7 +282,9 @@ RESEARCH_PROTOCOL = ResearchProtocol(
     validation_start=ADMISSION_CUTOFF_DATE,
 )
 RESEARCH_PROTOCOL_VERSION = RESEARCH_PROTOCOL.version()
-COST_BPS = (25.0, 50.0)
+DEFAULT_COST_MODEL = TransactionCostModel()
+COST_MODEL_VERSION = DEFAULT_COST_MODEL.version()
+COST_BPS = (DEFAULT_COST_MODEL.round_trip_per_leg_bps, 50.0)  # 单腿往返成本档位（基准/压力）
 MIN_NET_LONG_SHORT = 0.0
 REQUIRE_WALK_FORWARD = True
 
@@ -316,3 +381,14 @@ FILTER_ST = True              # 剔除 ST/风险警示股票（依赖 instrument
 FILTER_NEW_STOCKS = True      # 剔除上市不足 250 日的次新股
 FILTER_SUSPENDED = True       # 剔除当日停牌（volume=0）
 FILTER_LIMIT_UPDOWN = True    # 剔除涨跌停/一字板不可交易标签样本（filter_untradeable_labels）
+ELIGIBILITY_VERSION = hashlib.sha1(
+    json.dumps(
+        {
+            "filter_st": bool(FILTER_ST),
+            "filter_new_stocks": bool(FILTER_NEW_STOCKS),
+            "filter_suspended": bool(FILTER_SUSPENDED),
+            "filter_limit_updown": bool(FILTER_LIMIT_UPDOWN),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+).hexdigest()[:12]
