@@ -3,10 +3,10 @@
     "set_version": "mining_admitted_h20",
     "horizon": "h20",
     "count": 4,
-    "updated_at": "2026-12-22T06:46:32",
+    "updated_at": "2026-12-22T09:07:34",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
-    "audit_registry_updated_at": "2026-12-22T06:46:32",
+    "audit_registry_updated_at": "2026-12-22T09:07:34",
     "audit_registry_oos_end": "2026-12-11",
     "audit_skipped": [],
     "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
@@ -45,7 +45,7 @@
         "oos_decay": 1.2509,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T06:46:32"
+        "audited_at": "2026-12-22T09:07:34"
       }
     },
     {
@@ -81,7 +81,7 @@
         "oos_decay": 0.853,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T06:46:32"
+        "audited_at": "2026-12-22T09:07:34"
       }
     },
     {
@@ -117,7 +117,7 @@
         "oos_decay": 1.5712,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T06:46:32"
+        "audited_at": "2026-12-22T09:07:34"
       }
     },
     {
@@ -153,7 +153,7 @@
         "oos_decay": 1.2523,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T06:46:32"
+        "audited_at": "2026-12-22T09:07:34"
       }
     }
   ]
