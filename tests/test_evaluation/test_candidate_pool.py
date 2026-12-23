@@ -80,9 +80,18 @@ class TestDataValidityGate:
         metrics = _good_metrics(ic_mean=-0.04, icir=1.2)
         scr = pool.full_screening(metrics)
         assert scr["data_pending"] is False
-        entry = pool.add_candidate("REV_20d", metrics, scr)
+        entry = pool.add_candidate("REV_20d", metrics, scr, direction="negative")
         assert entry["direction"] == "negative"
         assert entry["status"] == "admitted"
+
+    def test_direction_missing_rejected(self, pool):
+        """缺失预评估方向时不得由 IC 符号回填，必须拒绝入池。"""
+        metrics = _good_metrics(ic_mean=-0.04, icir=1.2)
+        scr = pool.full_screening(metrics)
+        entry = pool.add_candidate("REV_MISSING_DIR", metrics, scr)
+        assert entry["status"] == "rejected"
+        assert entry["reason"] == "missing_or_invalid_pre_evaluation_direction"
+        assert pool.list_candidates() == []
 
 
 class TestTier:
@@ -93,7 +102,7 @@ class TestTier:
         metrics = _good_metrics(ic_mean=0.035, ic_std=0.04, sharpe=0.9, icir=0.6)
         scr = pool.full_screening(metrics)
         assert scr["passed"] is True  # RELAXED 线通过
-        entry = pool.add_candidate("F_SAT", metrics, scr)
+        entry = pool.add_candidate("F_SAT", metrics, scr, direction="positive")
         assert entry["tier"] == "satellite"
 
     def test_screening_failed_not_added_as_core(self, pool):
@@ -102,7 +111,9 @@ class TestTier:
         scr = pool.full_screening(metrics)
         assert scr["passed"] is False
         # 即使调用方显式传 core，screening 也应反映真实失败
-        entry = pool.add_candidate("F_WEAK", metrics, scr, tier="core")
+        entry = pool.add_candidate(
+            "F_WEAK", metrics, scr, direction="positive", tier="core"
+        )
         assert entry["tier"] == "core"  # 显式 tier 生效（调用方负责）
 
     def test_composite_score_consistent(self, pool):
@@ -121,8 +132,10 @@ class TestAlphaBookExport:
     def test_export_only_admitted(self, pool):
         """export_factor_names 仅导出 admitted 且 tier>=satellite。"""
         good = _good_metrics(ic_mean=0.05, icir=1.2)
-        pool.add_candidate("F1", good, pool.full_screening(good))
-        pool.add_candidate("F2", good, pool.full_screening(good), tier="core")
+        pool.add_candidate("F1", good, pool.full_screening(good), direction="positive")
+        pool.add_candidate(
+            "F2", good, pool.full_screening(good), direction="positive", tier="core"
+        )
         # 无 IC 数据（数据缺失）不会入库
         bad = _good_metrics(ic_mean=None)
         pool.add_candidate("F3", bad, pool.full_screening(bad))
@@ -133,8 +146,13 @@ class TestAlphaBookExport:
     def test_export_min_tier_filter(self, pool):
         """min_tier 过滤（core 档位过滤卫星因子）。"""
         good = _good_metrics(ic_mean=0.05, icir=1.2)
-        pool.add_candidate("F_SAT", good, pool.full_screening(good))           # satellite
-        pool.add_candidate("F_CORE", good, pool.full_screening(good), tier="core")  # core
+        pool.add_candidate(
+            "F_SAT", good, pool.full_screening(good), direction="positive"
+        )
+        pool.add_candidate(
+            "F_CORE", good, pool.full_screening(good), direction="positive",
+            tier="core",
+        )
         core_only = pool.export_factor_names(min_tier="core")
         assert "F_CORE" in core_only
         assert "F_SAT" not in core_only
@@ -147,8 +165,13 @@ class TestAlphaBookExport:
     def test_tier_history_recorded(self, pool):
         """tier_history 记录档位演变。"""
         good = _good_metrics(ic_mean=0.05, icir=1.2)
-        pool.add_candidate("F1", good, pool.full_screening(good), tier="satellite")
-        pool.add_candidate("F1", good, pool.full_screening(good), tier="core")
+        pool.add_candidate(
+            "F1", good, pool.full_screening(good), direction="positive",
+            tier="satellite",
+        )
+        pool.add_candidate(
+            "F1", good, pool.full_screening(good), direction="positive", tier="core"
+        )
         entry = pool.get_candidate("F1")
         assert [h["tier"] for h in entry["tier_history"]] == ["satellite", "core"]
 

@@ -46,6 +46,7 @@ def _pool_payload() -> dict:
         "_meta": {"version": "2.0", "set_version": "v1"},
         "factors": [
             {"name": "F_ADMIT", "category": "quality", "status": "admitted",
+             "direction": "positive",
              "corr_check": {"passed": True}, "marginal_check": {"passed": True},
              "direction_check": {"passed": True}},
         ],
@@ -197,6 +198,7 @@ def test_admitted_archive_active_only_excludes_retired(tmp_path):
         "strategy_name": "mining_admitted",
         "factors": [
             {"name": "M_ACTIVE01", "expression": {"qlib": "Mean($close, 5)"},
+             "logic": {"expected_direction": "positive"},
              "mining_meta": {"fingerprint": "active0000000001", "label_horizon": 5},
              "status": "admitted"},
             {"name": "M_RETIRE01", "expression": {"qlib": "Std($high, 5)"},

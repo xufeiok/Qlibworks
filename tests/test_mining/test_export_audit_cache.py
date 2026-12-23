@@ -41,6 +41,7 @@ def _seed_admitted(tmp_path: Path, names: tuple[str, ...]) -> None:
                 "name": name,
                 "expression": {"qlib": f"Mean($close, {5 + i})"},
                 "category": "momentum_price",
+                "logic": {"expected_direction": "positive"},
                 "mining_meta": {"fingerprint": f"{name.lower()}fp".ljust(16, "0"),
                                 "label_horizon": 5},
                 "status": "admitted",

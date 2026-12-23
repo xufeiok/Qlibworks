@@ -388,6 +388,26 @@ def _evidence_from(raw: dict, existing: Optional[dict] = None) -> dict:
     return evidence
 
 
+def _has_direction_metadata(raw: dict) -> bool:
+    """判断原始资产条目是否携带任何方向元数据字段。"""
+    if not isinstance(raw, dict):
+        return False
+    logic = raw.get("logic") if isinstance(raw.get("logic"), dict) else {}
+    meta = (
+        raw.get("mining_meta")
+        if isinstance(raw.get("mining_meta"), dict) else {}
+    )
+    values = (
+        raw.get("direction"),
+        raw.get("expected_direction"),
+        logic.get("expected_direction"),
+        logic.get("direction"),
+        meta.get("direction"),
+        meta.get("expected_direction"),
+    )
+    return any(value is not None and str(value).strip() != "" for value in values)
+
+
 def _merge_definition(existing: dict, raw: dict, section: str) -> dict:
     """把来源条目中的定义信息合并进规范定义字典。"""
     definition = dict(existing or {})
@@ -638,6 +658,7 @@ class FactorAssetCatalog:
         manifest: Optional[dict] = None,
         protect_risk: bool = True,
         authoritative_status: bool = True,
+        commit: bool = True,
     ) -> Optional[dict]:
         """写入单个资产；语义未变化时不产生新版本。"""
         if not isinstance(raw, dict):
@@ -700,12 +721,23 @@ class FactorAssetCatalog:
             or evidence.get("tier")
             or ""
         )
-        direction = str(
-            raw.get("direction")
-            or (existing or {}).get("direction")
-            or evidence.get("direction")
-            or ""
-        )
+        from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
+        resolved_direction = _factor_direction_metadata(raw)
+        if resolved_direction is None:
+            if _has_direction_metadata(raw):
+                resolved_direction = ""
+            elif existing:
+                resolved_direction = _factor_direction_metadata(
+                    {"direction": existing.get("direction")}
+                ) or ""
+            else:
+                resolved_direction = ""
+        direction = str(resolved_direction or "")
+        if status_norm == "admitted" and direction not in ("positive", "negative"):
+            raise ValueError(
+                f"admitted 资产缺少合法预评估方向: {name or fp or '<unknown>'}"
+            )
         horizon = raw.get("label_horizon")
         if horizon is None:
             horizon = (raw.get("mining_meta") or {}).get("label_horizon")
@@ -921,8 +953,37 @@ class FactorAssetCatalog:
                     git_rev=git_rev,
                     data_cutoff=data_cutoff,
                 )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return self.get_asset(name=name)
+
+    def _validated_factor_direction(self, asset: dict) -> str:
+        """校验已准入资产的方向元数据并返回规范化方向。"""
+        from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
+        name = str((asset or {}).get("name") or "")
+        if (asset or {}).get("status") != "admitted":
+            raise ValueError(f"导出 factors 要求资产状态为 admitted: {name}")
+        raw = self._entry_for(asset, ("admitted", "factors"))
+        raw_direction = None
+        if isinstance(raw, dict) and _has_direction_metadata(raw):
+            raw_direction = _factor_direction_metadata(raw)
+            if raw_direction is None:
+                raise ValueError(f"admitted 资产方向元数据非法或冲突: {name}")
+        asset_direction = _factor_direction_metadata(
+            {"direction": (asset or {}).get("direction")}
+        )
+        if raw_direction and asset_direction and raw_direction != asset_direction:
+            raise ValueError(f"admitted 资产方向元数据冲突: {name}")
+        direction = raw_direction or asset_direction
+        if direction not in ("positive", "negative"):
+            raise ValueError(f"admitted 资产缺少合法预评估方向: {name}")
+        return str(direction)
+
+    def _assert_admitted_assets_valid(self) -> None:
+        """确认目录内所有 admitted 资产方向均合法，用于同步提交前 fail-closed。"""
+        for asset in self.list_assets(statuses=("admitted",)):
+            self._validated_factor_direction(asset)
 
     # ── 各来源同步 ──
 
@@ -935,30 +996,38 @@ class FactorAssetCatalog:
         manifest: Optional[dict] = None,
     ) -> None:
         """把候选池四个区段同步到资产目录。"""
-        self._meta_set("candidate_pool_meta", pool.get("_meta") or {}, commit=False)
-        if "version" in pool:
-            self._meta_set("candidate_pool_compat_version", pool.get("version"), commit=False)
-        for section, status in (
-            ("factors", "admitted"),
-            ("watchlist", "watch"),
-            ("rejected", "rejected"),
-            ("retired", "retired"),
-        ):
-            for raw in pool.get(section) or []:
-                self._upsert_asset(
-                    raw,
-                    status=status,
-                    section=section,
-                    change_reason=change_reason,
-                    run_id=run_id,
-                    manifest=manifest,
-                    protect_risk=True,
-                    authoritative_status=True,
-                )
-        self.conn.commit()
+        try:
+            self._meta_set("candidate_pool_meta", pool.get("_meta") or {}, commit=False)
+            if "version" in pool:
+                self._meta_set("candidate_pool_compat_version", pool.get("version"), commit=False)
+            for section, status in (
+                ("factors", "admitted"),
+                ("watchlist", "watch"),
+                ("rejected", "rejected"),
+                ("retired", "retired"),
+            ):
+                for raw in pool.get(section) or []:
+                    self._upsert_asset(
+                        raw,
+                        status=status,
+                        section=section,
+                        change_reason=change_reason,
+                        run_id=run_id,
+                        manifest=manifest,
+                        protect_risk=True,
+                        authoritative_status=True,
+                        commit=False,
+                    )
+            self._assert_admitted_assets_valid()
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         # 入池状态变化后自动刷新按周期拆分的干净因子集合
         try:
             self.export_admitted_factor_sets()
+        except ValueError:
+            raise
         except Exception:
             pass
 
@@ -983,6 +1052,7 @@ class FactorAssetCatalog:
                 manifest=manifest,
                 protect_risk=True,
                 authoritative_status=False,
+                commit=False,
             )
         self.conn.commit()
 
@@ -1006,6 +1076,7 @@ class FactorAssetCatalog:
                 manifest=manifest,
                 protect_risk=True,
                 authoritative_status=True,
+                commit=False,
             )
         self.conn.commit()
 
@@ -1020,44 +1091,50 @@ class FactorAssetCatalog:
         changed_names: Optional[Iterable[str]] = None,
     ) -> None:
         """把 mining_admitted 存档同步为定义与版本血缘。"""
-        header = {k: v for k, v in (data or {}).items() if k != "factors"}
-        header["description"] = _ADMITTED_DESCRIPTION
-        header["note"] = _ADMITTED_NOTE
-        if header:
-            self._meta_set("admitted_archive_header", header, commit=False)
-        changed = set(changed_names) if changed_names is not None else None
-        for raw in (data or {}).get("factors") or []:
-            qlib_expr, _ = _extract_expression(raw)
-            fp = _fingerprint_from_raw(raw, qlib_expr)
-            name = str(raw.get("name") or ("M_" + fp[:8].upper() if fp else "")).strip()
-            if changed is not None and name not in changed:
-                continue
-            existing = self.get_asset(name=name, fingerprint=fp or None)
-            raw_status = _normalize_status(raw.get("status"))
-            if existing:
-                if raw_status == "retired":
-                    # 只有已入池/已计算资产才因存档退役而退役；watch/rejected/risk 保持现状态。
-                    target = "retired" if existing["status"] in ("admitted", "computed") else existing["status"]
-                elif reactivate_retired and raw_status == "admitted" and existing["status"] == "retired":
-                    target = "admitted"
-                elif existing["status"] in ("admitted", "computed"):
-                    target = "admitted"
+        try:
+            header = {k: v for k, v in (data or {}).items() if k != "factors"}
+            header["description"] = _ADMITTED_DESCRIPTION
+            header["note"] = _ADMITTED_NOTE
+            if header:
+                self._meta_set("admitted_archive_header", header, commit=False)
+            changed = set(changed_names) if changed_names is not None else None
+            for raw in (data or {}).get("factors") or []:
+                qlib_expr, _ = _extract_expression(raw)
+                fp = _fingerprint_from_raw(raw, qlib_expr)
+                name = str(raw.get("name") or ("M_" + fp[:8].upper() if fp else "")).strip()
+                if changed is not None and name not in changed:
+                    continue
+                existing = self.get_asset(name=name, fingerprint=fp or None)
+                raw_status = _normalize_status(raw.get("status"))
+                if existing:
+                    if raw_status == "retired":
+                        # 只有已入池/已计算资产才因存档退役而退役；watch/rejected/risk 保持现状态。
+                        target = "retired" if existing["status"] in ("admitted", "computed") else existing["status"]
+                    elif reactivate_retired and raw_status == "admitted" and existing["status"] == "retired":
+                        target = "admitted"
+                    elif existing["status"] in ("admitted", "computed"):
+                        target = "admitted"
+                    else:
+                        # 存档只补充定义，不允许绕过准入通道把 watch/rejected/risk 改为 admitted。
+                        target = existing["status"]
                 else:
-                    # 存档只补充定义，不允许绕过准入通道把 watch/rejected/risk 改为 admitted。
-                    target = existing["status"]
-            else:
-                target = raw_status
-            self._upsert_asset(
-                raw,
-                status=target,
-                section="admitted",
-                change_reason=change_reason,
-                run_id=run_id,
-                manifest=manifest,
-                protect_risk=True,
-                authoritative_status=True,
-            )
-        self.conn.commit()
+                    target = raw_status
+                self._upsert_asset(
+                    raw,
+                    status=target,
+                    section="admitted",
+                    change_reason=change_reason,
+                    run_id=run_id,
+                    manifest=manifest,
+                    protect_risk=True,
+                    authoritative_status=True,
+                    commit=False,
+                )
+            self._assert_admitted_assets_valid()
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def upsert_admitted_entries(
         self,
@@ -1123,9 +1200,22 @@ class FactorAssetCatalog:
         return None
 
     def _candidate_entry(self, asset: dict, section: str) -> dict:
+        from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
         raw = self._entry_for(asset, (section, "factors"))
+        admitted = asset.get("status") == "admitted" or section == "factors"
+        direction = (
+            self._validated_factor_direction(asset)
+            if admitted else
+            (_factor_direction_metadata({"direction": asset.get("direction")}) or "")
+        )
         if raw is not None:
-            return raw
+            entry = dict(raw)
+            if admitted and not _has_direction_metadata(entry) and direction:
+                entry["direction"] = direction
+                entry["expected_direction"] = direction
+                entry["logic"] = {"expected_direction": direction}
+            return entry
         metrics = asset.get("metrics") or {}
         definition = asset.get("definition") or {}
         entry = {
@@ -1134,7 +1224,7 @@ class FactorAssetCatalog:
             "category": asset.get("family") or "",
             "sub_category": asset.get("sub_category") or "",
             "meaning": asset.get("meaning") or "",
-            "direction": asset.get("direction") or "",
+            "direction": direction or "",
             "latest_icir": metrics.get("icir_nw", metrics.get("latest_icir", 0)),
             "label_horizon": asset.get("label_horizon"),
             "suggested_rebalance_days": asset.get("suggested_rebalance_days"),
@@ -1144,6 +1234,15 @@ class FactorAssetCatalog:
             "_metrics": metrics,
             "_screening": asset.get("evidence") or {},
         }
+        if admitted and direction:
+            entry["direction"] = direction
+            entry["expected_direction"] = direction
+            logic = (
+                dict(entry.get("logic"))
+                if isinstance(entry.get("logic"), dict) else {}
+            )
+            logic["expected_direction"] = direction
+            entry["logic"] = logic
         return entry
 
     def export_candidate_pool(self, thresholds: Optional[dict] = None) -> dict:
@@ -1259,7 +1358,15 @@ class FactorAssetCatalog:
             if active_only and asset["status"] != "admitted":
                 continue
             item = dict(raw)
-            item["status"] = "admitted" if asset["status"] == "admitted" else "retired"
+            if asset["status"] == "admitted":
+                direction = self._validated_factor_direction(asset)
+                item["status"] = "admitted"
+                if not _has_direction_metadata(item):
+                    item["direction"] = direction
+                    item["expected_direction"] = direction
+                    item["logic"] = {"expected_direction": direction}
+            else:
+                item["status"] = "retired"
             factors.append(item)
         out = {
             "strategy_name": header.pop("strategy_name", "mining_admitted"),
@@ -1300,6 +1407,11 @@ class FactorAssetCatalog:
             对应周期清单即时更新。
         """
         base = Path(root).resolve() if root is not None else self.root
+        admitted_assets = self.list_assets(statuses=("admitted",))
+        admitted_directions = {
+            str(asset.get("name") or ""): self._validated_factor_direction(asset)
+            for asset in admitted_assets
+        }
         out_dir = base / "factor_data" / "factor_sets"
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1320,7 +1432,7 @@ class FactorAssetCatalog:
         audit_skipped: List[dict] = []
 
         groups: Dict[str, List[dict]] = {}
-        for asset in self.list_assets(statuses=("admitted",)):
+        for asset in admitted_assets:
             horizon = asset.get("label_horizon")
             if horizon is None:
                 horizon = asset.get("suggested_rebalance_days")
@@ -1392,7 +1504,9 @@ class FactorAssetCatalog:
                     "category": asset.get("family") or "",
                     "status": "admitted",
                     "tier": asset.get("tier") or "",
-                    "direction": asset.get("direction") or "",
+                    "direction": admitted_directions.get(
+                        str(asset.get("name") or ""), ""
+                    ),
                     "label_horizon": asset.get("label_horizon"),
                     "suggested_rebalance_days": asset.get("suggested_rebalance_days"),
                     "latest_icir": icir,

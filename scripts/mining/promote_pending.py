@@ -44,6 +44,7 @@ if str(ROOT / "src") not in sys.path:
 from qlworks.mining import bridge  # noqa: E402
 from qlworks.mining import grammar as G  # noqa: E402
 from qlworks.mining.ledger import Ledger  # noqa: E402
+from qlworks.evaluation.factor_stats import _factor_direction_metadata  # noqa: E402
 from qlworks.pipeline_config import (  # noqa: E402
     ADMISSION_CUTOFF_DATE,
     START_TIME,
@@ -247,6 +248,66 @@ def _effective_horizon(row: dict, gate: dict) -> int:
     return 5
 
 
+def _pre_evaluation_direction_from_gate(gate: dict) -> str | None:
+    """从账本 gate_json 提取经过校验的预评估方向。"""
+    gate = gate if isinstance(gate, dict) else {}
+    direction_meta = {
+        "expected_direction": gate.get("expected_direction"),
+        "logic": gate.get("logic"),
+        "mining_meta": gate.get("mining_meta"),
+    }
+    if gate.get("direction_source") in (
+        "pre_evaluation_hypothesis", "pre_evaluation_metadata"
+    ):
+        direction_meta["direction"] = gate.get("direction")
+    return _factor_direction_metadata(direction_meta)
+
+
+def build_queue_entries(rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """把账本待深评行转换为带预评估方向的队列条目。
+
+    入参:
+        rows: 账本 to_warehouse 行字典列表，含 fingerprint/expr_qlib/gate_json。
+    出参:
+        (队列条目列表, 跳过原因列表)。
+    边界:
+        方向只取 gate_json 中的预评估元数据；IC/ICIR/胜率等评估结果不参与
+        方向判断。缺失、非法或冲突方向的记录跳过，不产出可消费队列条目。
+    异常:
+        单条表达式解析异常记入跳过原因，不中断整批。
+    注意:
+        本函数不读写文件，供生产队列构造与离线反例测试共用。
+    """
+    entries: list[dict] = []
+    skipped: list[str] = []
+    for r in rows:
+        fp = str(r.get("fingerprint") or "")
+        try:
+            node = G.parse(str(r.get("expr_qlib") or ""))
+        except Exception as exc:
+            skipped.append(f"{fp}(表达式非法:{exc})")
+            continue
+        gate = _parse_gate(r)
+        expected_direction = _pre_evaluation_direction_from_gate(gate)
+        if expected_direction not in ("positive", "negative"):
+            skipped.append(f"{fp}(缺少或冲突的预评估方向)")
+            continue
+        fam = r.get("family") if r.get("family") in FIVE_FAMS else None
+        entry = bridge.build_entries([{
+            "fingerprint": fp,
+            "node": node,
+            "ic": r.get("ic_mean"),
+            "icir": r.get("icir"),
+            "win_rate": r.get("win_rate"),
+            "coverage": r.get("coverage"),
+            "horizon": _effective_horizon(r, gate),
+            "ic_5d": None,
+            "expected_direction": expected_direction,
+        }], family=fam, engine="promote")[0]
+        entries.append(entry)
+    return entries, skipped
+
+
 def _queue_rows(led: Ledger, family: str | None, limit: int):
     """取 to_warehouse 队列。
 
@@ -281,6 +342,13 @@ def _queue_rows(led: Ledger, family: str | None, limit: int):
         errs = G.validate(node)
         if errs:
             stale.append((r["fingerprint"], "; ".join(errs)[:180]))
+            continue
+        gate = _parse_gate(r)
+        if _pre_evaluation_direction_from_gate(gate) not in ("positive", "negative"):
+            stale.append((
+                r["fingerprint"],
+                "direction:missing_or_invalid_pre_evaluation_direction",
+            ))
             continue
         out.append(r)
     ranked = _rank_queue_rows(out)
@@ -334,7 +402,10 @@ def main() -> int:
               f"（{', '.join(bridge.name_for(fp) for fp in done_wh[:6])}"
               f"{' ...' if len(done_wh) > 6 else ''}），已跳过不送深评")
     if stale:
-        print(f"  [过期队列] to_warehouse 中 {len(stale)} 条按现行 grammar 已不合法（旧口径放行）")
+        print(
+            f"  [过期队列] to_warehouse 中 {len(stale)} 条按现行 grammar/方向门不合格"
+            "（不会占用本次 quota）"
+        )
         if args.prune_stale:
             for fp, why in stale:
                 led.mark_verdict(fp, "fast_reject", commit=False, stale_prune=why)
@@ -351,25 +422,16 @@ def main() -> int:
         led.close()
         return 0
 
-    entries: List[dict] = []
-    for r in rows:
-        try:
-            node = G.parse(str(r["expr_qlib"]))
-        except Exception:
-            continue
-        try:
-            g = json.loads(r.get("gate_json") or "{}")
-        except Exception:
-            g = {}
-        fam = r.get("family") if r.get("family") in FIVE_FAMS else None
-        entry = bridge.build_entries([{
-            "fingerprint": r["fingerprint"], "node": node,
-            "ic": r["ic_mean"], "icir": r["icir"],
-            "win_rate": r.get("win_rate"), "coverage": r.get("coverage"),
-            "horizon": _effective_horizon(r, g),
-            "ic_5d": None,
-        }], family=fam, engine="promote")[0]
-        entries.append(entry)
+    entries, skipped_direction = build_queue_entries(rows)
+    if skipped_direction:
+        print(
+            f"  [方向门] 跳过 {len(skipped_direction)} 条："
+            + ", ".join(skipped_direction[:6])
+        )
+    if not entries:
+        print("[方向门] 无可消费队列条目；未覆盖现有队列文件")
+        led.close()
+        return 0
 
     # 1) 队列 YAML（因子库只认 factor_data/factor_library/*.yaml，供 --factor-list 查定义）
     header = {

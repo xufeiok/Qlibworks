@@ -139,7 +139,8 @@ def _marginal_with_store(new_name, store, existing, label_frame, window):
     try:
         return _fs.check_marginal_contribution(
             new_name, existing, label_frame, None,
-            warehouse_root=Path("."), **_kw(window))
+            warehouse_root=Path("."), allow_legacy_compatibility=True,
+            **_kw(window))
     finally:
         _fs.load_warehouse_series = orig
 
@@ -179,7 +180,8 @@ def test_marginal_cost_gate_rejects_negative_net(data, window):
         passed, detail = _fs.check_marginal_contribution(
             "f1", [{"name": "f_existing"}], data["label"], None,
             warehouse_root=Path("."), improve_min=-10.0,
-            cost_bps=(100000.0,), min_net_long_short=0.0, **_kw(window))
+            cost_bps=(100000.0,), min_net_long_short=0.0,
+            allow_legacy_compatibility=True, **_kw(window))
     finally:
         _fs.load_warehouse_series = orig
     assert passed is False
@@ -200,7 +202,7 @@ def _admit_with_series(name, series, info, corr_matrix, label_frame, window):
             thresholds={},
             sub_periods=window["sub_periods"],
             corr_start=window["corr_start"], corr_end=window["corr_end"],
-            warehouse_root=Path("."))
+            warehouse_root=Path("."), allow_legacy_cost_gate=True)
     finally:
         _fs.load_warehouse_series = orig
 

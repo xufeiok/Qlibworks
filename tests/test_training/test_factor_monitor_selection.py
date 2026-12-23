@@ -50,8 +50,10 @@ def test_catalog_monitor_statuses_are_point_in_time(tmp_path):
         catalog.sync_candidate_pool({
             "_meta": {"version": "2.0", "set_version": "v1"},
             "factors": [
-                {"name": "F_A", "category": "quality", "status": "admitted"},
-                {"name": "F_W", "category": "quality", "status": "admitted"},
+                {"name": "F_A", "category": "quality", "status": "admitted",
+                 "direction": "positive"},
+                {"name": "F_W", "category": "quality", "status": "admitted",
+                 "direction": "positive"},
             ],
             "watchlist": [], "rejected": [], "retired": [],
         })
@@ -92,8 +94,10 @@ def test_resolve_factor_set_applies_active_watch_policy(tmp_path):
         catalog.sync_candidate_pool({
             "_meta": {"version": "2.0", "set_version": "v1"},
             "factors": [
-                {"name": "F_ACTIVE", "category": "quality", "status": "admitted"},
-                {"name": "F_WATCH", "category": "quality", "status": "admitted"},
+                {"name": "F_ACTIVE", "category": "quality", "status": "admitted",
+                 "direction": "positive"},
+                {"name": "F_WATCH", "category": "quality", "status": "admitted",
+                 "direction": "positive"},
             ],
             "watchlist": [], "rejected": [], "retired": [],
         })

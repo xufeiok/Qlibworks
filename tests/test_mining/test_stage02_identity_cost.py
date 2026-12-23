@@ -285,7 +285,12 @@ def test_bridge_candidate_pool_and_catalog_persist_experiment_identity(tmp_path)
     assert entry["mining_meta"]["experiment_identity"] == identity1.to_dict()
 
     admitted = admit_entry(
-        "M_STAGE02", {"category": "quality"}, {}, "satellite", 0.02, 0.8,
+        "M_STAGE02",
+        {"category": "quality", "logic": {"expected_direction": "positive"}},
+        {},
+        "satellite",
+        0.02,
+        0.8,
         experiment_id=identity1.experiment_id,
         experiment_identity=identity1.to_dict(),
     )

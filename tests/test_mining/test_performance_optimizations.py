@@ -440,7 +440,11 @@ def test_run_admit_decision_builds_horizon_profile_only_when_admitted(monkeypatc
         "suggested_rebalance_days": 20,
         "selection_method": "diagnostic_profile",
     }
-    info = {"name": "f_new", "category": "quality"}
+    info = {
+        "name": "f_new",
+        "category": "quality",
+        "logic": {"expected_direction": "positive"},
+    }
     admitted = fs.run_admit_decision(
         Path("pool.json"), thresholds, Path("."), "f_new", info,
         "satellite", 0.03, 0.8,

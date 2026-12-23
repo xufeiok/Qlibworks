@@ -160,6 +160,7 @@ def test_cost_gate_uses_two_leg_round_trip_and_empty_pool_absolute_gate(monkeypa
         "f_new", [], label, None, start, end, sub_periods,
         warehouse_root=Path("."), horizon=5, cost_bps=(100.0,),
         min_net_long_short=threshold, return_frame=label,
+        allow_legacy_compatibility=True,
     )
     # 正确口径为 gross - 2*t*fee；若回归为 4t 会被该阈值拦住。
     assert passed is True
@@ -169,6 +170,7 @@ def test_cost_gate_uses_two_leg_round_trip_and_empty_pool_absolute_gate(monkeypa
         "f_new", [], label, None, start, end, sub_periods,
         warehouse_root=Path("."), horizon=5, cost_bps=(1.0,),
         min_net_long_short=-1.0, return_frame=label,
+        allow_legacy_compatibility=True,
     )
     assert passed2 is True
     assert "绝对成本门" in detail2
@@ -405,6 +407,7 @@ def test_admit_factor_requires_walk_forward_when_enabled(monkeypatch):
         thresholds, sub_periods, start, end,
         warehouse_root=Path("."), horizon=5,
         return_frame=label, walk_forward=None,
+        allow_legacy_cost_gate=True,
     )
     assert base["admitted"] is False
     assert base["walk_forward_check"]["passed"] is False
@@ -419,6 +422,7 @@ def test_admit_factor_requires_walk_forward_when_enabled(monkeypatch):
             "wf_icir": 0.8,
             "direction_match_ratio": 0.7,
         },
+        allow_legacy_cost_gate=True,
     )
     assert ok["admitted"] is True
     assert ok["walk_forward_check"]["passed"] is True

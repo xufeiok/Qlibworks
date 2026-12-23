@@ -22,7 +22,7 @@ import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -100,7 +100,7 @@ def build_admission_window(cutoff_date: str, years: int) -> dict:
 # 标签与因子序列加载（warehouse 单文件 data.parquet，instrument 统一小写）
 # ══════════════════════════════════════════════════════════════════════
 
-_LABEL_CACHE_VERSION = "admission_label_cache_v3"
+_LABEL_CACHE_VERSION = "admission_label_cache_v4"
 
 
 def _default_label_cache_dir() -> Path:
@@ -192,6 +192,7 @@ def _label_cache_path(
     source_sig: str,
     neutralize: bool = True,
     apply_eligibility_filter: bool = True,
+    apply_execution_filter: bool = True,
 ) -> Path:
     """构造准入标签缓存路径；键包含完整口径与数据源版本。"""
     payload = "|".join([
@@ -206,6 +207,7 @@ def _label_cache_path(
         str(source_sig),
         "neutralize=1" if neutralize else "neutralize=0",
         "eligibility=1" if apply_eligibility_filter else "eligibility=0",
+        "execution=1" if apply_execution_filter else "execution=0",
     ])
     digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
     root = Path(cache_dir) if cache_dir is not None else _default_label_cache_dir()
@@ -234,12 +236,21 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
                      qlib_data_dir: Path, start: str, end: str,
                      horizon: int = 5, cache_dir: Optional[Path] = None,
                      neutralize: bool = True,
-                     apply_eligibility_filter: bool = True) -> Optional[pd.Series]:
+                     apply_eligibility_filter: bool = True,
+                     apply_execution_filter: bool = True) -> Optional[pd.Series]:
     """准入窗口标签（DK_L 中性化 + 可交易过滤）。qlib.init 幂等。
 
-    口径对齐深评 B 与训练端：标签先做行业+市值截面中性化（纯 alpha 残差），
-    供边际贡献、方向一致性等相关性检验使用；暴露数据不足或中性化异常时
-    返回 None，由准入层按 fail-closed 拒绝，绝不静默退回原始收益标签。
+    入参:
+        apply_eligibility_filter: 是否把文件级 ST/IPO/退市资格写入标签 NaN。
+        apply_execution_filter: 是否执行 T+1 跳空/一字板/期末停牌等未来执行过滤。
+            生产 forward_returns 必须传 False，把未来执行约束留给 T+1 交易层。
+    边界:
+        默认两个过滤均开启以兼容 IC 标签；原始收益调用方可同时关闭两者，
+        仅保留原始 forward return 与股票池范围。
+    异常:
+        读取或过滤失败返回 None，由调用方 fail-closed。
+    注意:
+        中性化与过滤开关均进入缓存键，禁止复用不同口径的缓存。
     """
     try:
         ins_file = qlib_data_dir / "instruments" / f"{instruments}.txt"
@@ -267,6 +278,7 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             source_sig=source_sig,
             neutralize=neutralize,
             apply_eligibility_filter=apply_eligibility_filter,
+            apply_execution_filter=apply_execution_filter,
         )
         if cache_path.exists():
             try:
@@ -319,12 +331,13 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             raw.columns = raw.columns.droplevel(1)
         col_names = [label_name, "sw_l1", "circ_mv"][:len(raw.columns)]
         raw.columns = col_names
-        raw = filter_untradeable_labels(
-            raw, insts, start, end, horizon=horizon, filter_st=FILTER_ST,
-            data_dir=Path(qlib_data_dir),
-        )
-        if raw is None or raw.empty:
-            return None
+        if apply_execution_filter:
+            raw = filter_untradeable_labels(
+                raw, insts, start, end, horizon=horizon, filter_st=FILTER_ST,
+                data_dir=Path(qlib_data_dir),
+            )
+            if raw is None or raw.empty:
+                return None
         raw = filter_df_by_instrument_periods(
             raw, instruments=instruments, start_time=start, end_time=end
         )
@@ -896,19 +909,85 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                                 series_cache: Optional[dict] = None,
                                 cost_bps: Sequence[float] = (25.0, 50.0),
                                 min_net_long_short: float = 0.0,
-                                return_frame: Optional[pd.Series] = None) -> tuple[bool, str]:
-    """第二关：同标签周期候选池的增量 ICIR 与成本后多空边际贡献。"""
+                                return_frame: Optional[pd.Series] = None,
+                                portfolio_config: Optional[Mapping] = None,
+                                portfolio_panel: Optional[pd.DataFrame] = None,
+                                qlib_data_dir: Optional[Path | str] = None,
+                                report_out: Optional[dict] = None,
+                                candidate_direction: Optional[object] = None,
+                                allow_legacy_compatibility: bool = False) -> tuple[bool, str]:
+    """第二关：同标签周期候选池的增量 ICIR 与成本后边际贡献。
+
+    入参:
+        new_factor/existing_factors: 候选及现有池因子元数据。
+        label_frame/return_frame: 中性化标签与原始可交易收益序列。
+        sub_periods: 按年或自定义子区间列表。
+        portfolio_panel: 可实施组合市场上下文；提供时启用组合净边际门。
+        portfolio_config: 准入阈值字典，可覆盖组合仓位、覆盖率与边际阈值。
+        qlib_data_dir: 可选 Qlib 目录，供共享 A 股资格掩码读取。
+        report_out: 可选字典；返回 gate_mode 与完整组合净边际报告。
+        candidate_direction: 严格早于评估区间的候选方向元数据或调用方显式方向。
+        allow_legacy_compatibility: 仅用于诊断/离线兼容的显式旧门禁开关。
+    出参:
+        (是否通过, 中文说明)；缺序列或组合门未通过时 fail-closed。
+    边界:
+        默认要求 portfolio_panel 与可实施组合净边际门；缺失即 fail-closed。
+        仅显式 allow_legacy_compatibility=True 且未强制组合门时才允许旧路径。
+    异常:
+        数据缺失转为主流程拒绝；组合评估内部异常按 fail-closed 写入报告。
+    注意:
+        空池不豁免成本门；组合门只比较候选池与候选加入后的可实施组合，
+        不以候选自身 ls_net_annual 替代组合净边际。
+    """
+    require_portfolio = bool(
+        (portfolio_config or {}).get("require_portfolio_net_marginal", False)
+    )
+    if report_out is not None:
+        if portfolio_panel is not None:
+            initial_mode = "implementable_portfolio"
+        elif allow_legacy_compatibility and not require_portfolio:
+            initial_mode = "legacy_compatibility"
+        else:
+            initial_mode = "portfolio_context_missing"
+        report_out.clear()
+        report_out.update({
+            "gate_mode": initial_mode,
+            "portfolio_net_marginal": None,
+            "failure_class": (
+                "data_unavailable"
+                if initial_mode == "portfolio_context_missing"
+                else ""
+            ),
+            "failure_detail": "",
+        })
+    def _mark_failure(kind: str, detail: str) -> None:
+        """在早退路径记录明确的失败类别与审计说明。"""
+        if report_out is not None:
+            report_out["failure_class"] = str(kind or "")
+            report_out["failure_detail"] = str(detail or "")
+    if portfolio_panel is None and (
+        not allow_legacy_compatibility or require_portfolio
+    ):
+        detail = "可实施组合净边际缺少市场上下文"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     new_horizon = int(horizon or 5)
     same_horizon = [
         f for f in existing_factors
         if _resolve_factor_horizon(f, f.get("label_horizon")) == new_horizon
     ]
     if label_frame is None:
-        return False, "准入标签缺失，边际贡献无法检验"
+        detail = "准入标签缺失，边际贡献无法检验"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     if warehouse_root is None:
-        return False, "无 warehouse 根路径，边际贡献无法检验"
+        detail = "无 warehouse 根路径，边际贡献无法检验"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     if not cost_bps:
-        return False, "成本门槛未配置，无法进行成本后检验"
+        detail = "成本门槛未配置，无法进行成本后检验"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     existing_names = [f["name"] for f in same_horizon]
     factor_frames = {}
     missing = []
@@ -922,14 +1001,122 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
             factor_frames[name] = series
     have_existing = [n for n in existing_names if n in factor_frames]
     if new_factor not in factor_frames:
-        return False, f"新因子缺少仓库数据，无法检验（缺 {', '.join(missing[:5])}）"
+        detail = f"新因子缺少仓库数据，无法检验（缺 {', '.join(missing[:5])}）"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     missing_existing = [n for n in existing_names if n not in factor_frames]
     if missing_existing:
-        return False, (
+        detail = (
             f"候选池因子缺少仓库数据，无法检验增量: "
             f"{', '.join(missing_existing[:5])}"
         )
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     cost_label = return_frame if return_frame is not None else label_frame
+
+    def _emit_portfolio_report(report: Optional[dict]) -> None:
+        """把组合净边际报告写入调用方提供的输出字典。"""
+        if report_out is None:
+            return
+        gate = (report or {}).get("gate") or {}
+        report_out.clear()
+        report_out.update({
+            "gate_mode": "implementable_portfolio",
+            "portfolio_net_marginal": report,
+            "failure_class": str(gate.get("failure_class") or ""),
+            "failure_detail": str(gate.get("detail") or ""),
+        })
+
+    def _run_portfolio_gate(pool_frames: dict[str, pd.Series]) -> tuple[bool, str, dict]:
+        """运行可实施组合净边际门并返回 (通过, 中文说明, 报告)。"""
+        from qlworks.evaluation.ashare_portfolio import (
+            _classify_portfolio_gate_failure,
+            evaluate_portfolio_net_marginal,
+        )
+
+        cfg = dict(portfolio_config or {})
+        configured_cost = cfg.get("cost_bps", cost_bps)
+        if isinstance(configured_cost, (int, float, np.number)):
+            cost_values = (float(configured_cost),)
+        elif configured_cost:
+            cost_values = tuple(float(value) for value in configured_cost)
+        else:
+            cost_values = tuple(float(value) for value in cost_bps)
+        directions: dict[str, str] = {}
+        for item in same_horizon:
+            name = str(item.get("name") or "")
+            direction = _factor_direction_metadata(item)
+            if name and direction is not None:
+                directions[name] = direction
+        try:
+            report = evaluate_portfolio_net_marginal(
+                pool_frames,
+                factor_frames[new_factor],
+                cost_label,
+                market_panel=portfolio_panel,
+                pool_directions=directions,
+                candidate_direction=candidate_direction,
+                qlib_data_dir=qlib_data_dir,
+                horizon=new_horizon,
+                rebalance_days=int(cfg.get("portfolio_rebalance_days", new_horizon)),
+                top_k=int(cfg.get("portfolio_top_k", 10)),
+                max_position_weight=float(cfg.get("portfolio_max_position_weight", 0.10)),
+                max_industry_weight=float(cfg.get("portfolio_max_industry_weight", 0.30)),
+                cost_bps_scenarios=cost_values,
+                sub_periods=sub_periods,
+                min_factor_coverage=float(cfg.get("min_portfolio_factor_coverage", 0.80)),
+                min_return_coverage=float(cfg.get("min_portfolio_return_coverage", 0.80)),
+                min_market_coverage=float(cfg.get("min_portfolio_market_coverage", 0.80)),
+                min_rebalance_periods=int(cfg.get("min_portfolio_rebalance_periods", 6)),
+                min_subperiod_periods=int(cfg.get("min_portfolio_subperiod_periods", 2)),
+                min_absolute_net_return=float(
+                    cfg.get("min_portfolio_absolute_net_return", min_net_long_short)
+                ),
+                min_absolute_net_sharpe=cfg.get("min_portfolio_absolute_net_sharpe"),
+                min_net_return_marginal=float(
+                    cfg.get("min_portfolio_net_return_marginal", 0.0)
+                ),
+                min_net_sharpe_marginal=float(
+                    cfg.get("min_portfolio_net_sharpe_marginal", 0.0)
+                ),
+                max_subperiod_return_degradation=float(
+                    cfg.get("max_subperiod_return_degradation", 0.0)
+                ),
+                max_subperiod_sharpe_degradation=float(
+                    cfg.get("max_subperiod_sharpe_degradation", 0.0)
+                ),
+                require_direction_consistency=bool(
+                    cfg.get("require_direction_consistency", True)
+                ),
+                include_candidate_standalone=bool(
+                    cfg.get("include_portfolio_candidate_standalone", True)
+                ),
+                include_periods=bool(cfg.get("include_portfolio_periods", False)),
+            )
+        except Exception as exc:
+            detail = f"可实施组合净边际评估异常: {type(exc).__name__}: {exc}"
+            report = {
+                "gate_mode": "error",
+                "constraints": {"simulation_error": str(exc)},
+                "gate": {
+                    "passed": False,
+                    "status": "failed",
+                    "mode": "error",
+                    "failure_class": "data_error",
+                    "reasons": [f"portfolio_error:{type(exc).__name__}"],
+                    "detail": detail,
+                },
+            }
+        gate = report.setdefault("gate", {})
+        failure_class = str(gate.get("failure_class") or "")
+        if not failure_class:
+            failure_class = _classify_portfolio_gate_failure(
+                gate.get("reasons") or [],
+                report.get("gate_mode"),
+                report.get("constraints"),
+            )
+            gate["failure_class"] = failure_class
+        return bool(gate.get("passed")), str(gate.get("detail") or ""), report
 
     def _cost_stats(score: pd.Series) -> list[tuple[float, float]]:
         """按子区间计算方向对齐后的毛收益与单腿单边换手。
@@ -986,11 +1173,23 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
 
     # 冷启动不能绕过绝对成本门；空池只豁免“与原池比较”，不豁免净收益阈值。
     if not same_horizon:
+        if portfolio_panel is not None:
+            gate_passed, gate_detail, gate_report = _run_portfolio_gate({})
+            _emit_portfolio_report(gate_report)
+            if not gate_passed:
+                return False, f"可实施组合绝对门未通过: {gate_detail}"
+            return True, (
+                f"同周期（{new_horizon}日）候选池为空，"
+                f"按候选可实施组合绝对门通过；{gate_detail}"
+            )
         seed_stats = _cost_stats(factor_frames[new_factor])
         if not seed_stats:
-            return False, "同周期候选池为空，且候选成本后收益样本不足"
+            detail = "同周期候选池为空，且候选成本后收益样本不足"
+            _mark_failure("data_unavailable", detail)
+            return False, detail
         cost_ok, cost_detail = _cost_gate(seed_stats)
         if not cost_ok:
+            _mark_failure("negative_marginal", cost_detail)
             return False, cost_detail
         return True, (
             f"同周期（{new_horizon}日）候选池为空，"
@@ -1027,16 +1226,34 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
         except Exception:
             pass
     if not deltas:
-        return False, "增量 ICIR 检验子时段样本不足"
+        detail = "增量 ICIR 检验子时段样本不足"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     avg_delta = float(np.mean(deltas))
     residual_note = (
         f"; 剥离已有时序独立残差 ICIR_NW={float(np.mean(residual_icirs)):+.3f}"
         if residual_icirs else ""
     )
     if avg_delta < improve_min:
+        _mark_failure(
+            "negative_marginal",
+            f"增量 ICIR 边际贡献为负: {avg_delta:+.3f}",
+        )
         return False, (
             f"增量 ICIR 边际贡献为负: {avg_delta:+.3f} "
             f"({'; '.join(details)}){residual_note}"
+        )
+
+    if portfolio_panel is not None:
+        pool_frames = {name: factor_frames[name] for name in have_existing}
+        gate_passed, gate_detail, gate_report = _run_portfolio_gate(pool_frames)
+        _emit_portfolio_report(gate_report)
+        if not gate_passed:
+            return False, f"可实施组合净边际未通过: {gate_detail}"
+        return True, (
+            f"增量 ICIR 边际贡献: {avg_delta:+.3f} "
+            f"({'; '.join(details)}){residual_note}；"
+            f"可实施组合净边际: {gate_detail}"
         )
 
     # 成本后多空收益门：基准 25bp 与压力 50bp 均须为正，且加入新因子后不得
@@ -1044,10 +1261,13 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
     base_stats = _cost_stats(s0)
     comb_stats = _cost_stats(s1)
     if not base_stats or not comb_stats:
-        return False, "成本后多空收益样本不足，无法检验"
+        detail = "成本后多空收益样本不足，无法检验"
+        _mark_failure("data_unavailable", detail)
+        return False, detail
     cost_ok, cost_detail = _cost_gate(comb_stats, base_stats)
     cost_note = "；成本后: " + cost_detail
     if not cost_ok:
+        _mark_failure("negative_marginal", cost_detail)
         return False, (
             f"成本后边际贡献未通过: {avg_delta:+.3f} "
             f"({'; '.join(details)}){cost_note}"
@@ -1280,6 +1500,64 @@ def check_walk_forward_gate(
     )
 
 
+def _factor_direction_metadata(factor_info: Optional[Mapping]) -> Optional[str]:
+    """从严格早于评估区间的因子元数据提取候选方向。
+
+    入参:
+        factor_info: 因子定义/队列元数据，可含 direction、expected_direction、
+            logic.expected_direction 或 mining_meta 方向字段。
+    出参:
+        positive/negative 字符串；缺失或非法时返回 None，由组合门 fail-closed。
+    边界:
+        不读取任何评估区间收益或 IC，不从数据反推符号。
+    异常:
+        无；仅做保守文本归一化。
+    注意:
+        自动挖掘的 expected_direction 必须在求值前由假设策略/显式元数据确定，
+        不得由 ICIR、IC 或评估期表现回填。
+    """
+    if not isinstance(factor_info, Mapping):
+        return None
+    logic = factor_info.get("logic")
+    logic = logic if isinstance(logic, Mapping) else {}
+    mining_meta = factor_info.get("mining_meta")
+    mining_meta = mining_meta if isinstance(mining_meta, Mapping) else {}
+    parsed: set[str] = set()
+    for value in (
+        factor_info.get("direction"),
+        factor_info.get("expected_direction"),
+        logic.get("expected_direction"),
+        logic.get("direction"),
+        mining_meta.get("direction"),
+        mining_meta.get("expected_direction"),
+    ):
+        if value is None:
+            continue
+        if isinstance(value, (bool, np.bool_)):
+            return None
+        if isinstance(value, (int, float, np.integer, np.floating)):
+            if pd.isna(value):
+                return None
+            number = float(value)
+            if number == 1.0:
+                parsed.add("positive")
+            elif number == -1.0:
+                parsed.add("negative")
+            else:
+                return None
+            continue
+        text = str(value).strip().lower()
+        if not text:
+            continue
+        if text in ("positive", "pos", "+1", "1", "long"):
+            parsed.add("positive")
+        elif text in ("negative", "neg", "-1", "short"):
+            parsed.add("negative")
+        else:
+            return None
+    return next(iter(parsed)) if len(parsed) == 1 else None
+
+
 def admit_factor(new_factor_name: str, new_factor_info: dict,
                  existing_factors: list[dict], corr_matrix: pd.DataFrame,
                  label_frame: Optional[pd.Series],
@@ -1290,8 +1568,16 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
                  horizon: int = 5,
                  series_cache: Optional[dict] = None,
                  return_frame: Optional[pd.Series] = None,
-                 walk_forward: Optional[dict] = None) -> dict:
-    """四关准入检验（机构：低相关 + 增量贡献 + 方向一致 + 样本外强度）。"""
+                 walk_forward: Optional[dict] = None,
+                 portfolio_panel: Optional[pd.DataFrame] = None,
+                 qlib_data_dir: Optional[Path | str] = None,
+                 allow_legacy_cost_gate: bool = False) -> dict:
+    """四关准入检验（低相关 + 增量贡献 + 方向一致 + 样本外强度）。
+
+    portfolio_panel 提供时，成本后边际关升级为可实施组合净边际门；
+    allow_legacy_cost_gate 仅用于显式诊断/离线兼容，生产路径不得默认开启。
+    qlib_data_dir 供共享 A 股资格/执行掩码读取。
+    """
     result = {
         "name": new_factor_name,
         "tier": new_factor_info.get("_tier", "satellite"),
@@ -1316,6 +1602,7 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
     if not corr_passed:
         result["reasons"].append(f"相关性检验未通过: 与 {', '.join(high_corr)} 高度相关")
 
+    marginal_report: dict = {}
     marginal_passed, marginal_detail = check_marginal_contribution(
         new_factor_name, existing_factors, label_frame, corr_matrix,
         start=corr_start, end=corr_end, sub_periods=sub_periods,
@@ -1324,9 +1611,17 @@ def admit_factor(new_factor_name: str, new_factor_info: dict,
         series_cache=series_cache,
         cost_bps=thresholds.get("cost_bps", (25.0, 50.0)),
         min_net_long_short=thresholds.get("min_net_long_short", 0.0),
-        return_frame=return_frame)
+        return_frame=return_frame,
+        portfolio_config=thresholds,
+        portfolio_panel=portfolio_panel,
+        qlib_data_dir=qlib_data_dir,
+        report_out=marginal_report,
+        candidate_direction=_factor_direction_metadata(new_factor_info),
+        allow_legacy_compatibility=bool(allow_legacy_cost_gate))
     result["marginal_check"]["passed"] = marginal_passed
     result["marginal_check"]["detail"] = marginal_detail
+    if marginal_report:
+        result["marginal_check"].update(marginal_report)
     if not marginal_passed:
         result["reasons"].append(f"边际贡献检验未通过: {marginal_detail}")
 
@@ -1507,7 +1802,7 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
                 label_horizon: Optional[int] = None,
                 experiment_id: str = "",
                 experiment_identity: Optional[dict] = None) -> Optional[dict]:
-    """构造候选池 Alpha Book 标准条目（direction 由真实 IC 符号推导）。
+    """构造候选池 Alpha Book 标准条目，并保留预评估方向元数据。
 
     eval_tags: [2026-11-20] 深评环境标签（普适性/近期有效性/趋势/成本特征），
               供下游训练按行情环境选用因子；缺省为空 dict。
@@ -1515,7 +1810,11 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
     if ic_mean is None:
         print(f"[admit] {factor_name}: 评测无 IC 指标，判 pending_data，不入池")
         return None
-    direction = "positive" if float(ic_mean) > 0 else "negative"
+    metadata_direction = _factor_direction_metadata(factor_info)
+    if metadata_direction is None:
+        print(f"[admit] {factor_name}: 缺少合法预评估方向元数据，拒绝入池")
+        return None
+    direction = metadata_direction
     horizon = _resolve_factor_horizon(factor_info, label_horizon)
     horizon_profile = factor_info.get("horizon_profile") or {}
     now = datetime.now().isoformat(timespec="seconds")
@@ -1527,6 +1826,8 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "name": factor_name,
         "tier": tier,
         "direction": direction,
+        "expected_direction": direction,
+        "direction_source": "pre_evaluation_metadata",
         "category": normalize_factor_family(factor_info.get("category", "")),
         "sub_category": factor_info.get("sub_category", ""),
         "meaning": factor_info.get("meaning", ""),
@@ -1588,7 +1889,10 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                        return_frame: Optional[pd.Series] = None,
                        walk_forward: Optional[dict] = None,
                        experiment_id: str = "",
-                       experiment_identity: Optional[dict] = None) -> bool:
+                       experiment_identity: Optional[dict] = None,
+                       portfolio_panel: Optional[pd.DataFrame] = None,
+                       qlib_data_dir: Optional[Path | str] = None,
+                       allow_legacy_cost_gate: bool = False) -> bool:
     """单因子评测完成后立即执行准入决策并写候选池。
 
     admission_window 可由调用方按 horizon 传入更长前置窗口；未传时按
@@ -1625,7 +1929,10 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
                           corr_start, corr_end, warehouse_root,
                           horizon=horizon, series_cache=series_cache,
                           return_frame=return_frame,
-                          walk_forward=walk_forward)
+                          walk_forward=walk_forward,
+                          portfolio_panel=portfolio_panel,
+                          qlib_data_dir=qlib_data_dir,
+                          allow_legacy_cost_gate=allow_legacy_cost_gate)
     print(f"   [准入] 相关:{'✓' if result['corr_check']['passed'] else '✗'} "
           f"边际:{'✓' if result['marginal_check']['passed'] else '✗'} "
           f"方向:{'✓' if result['direction_check']['passed'] else '✗'}")
@@ -1677,13 +1984,32 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
         dir_ok = result['direction_check']['passed']
         marg_ok = result['marginal_check']['passed']
         signal_ok = tier in ("core", "satellite")
-        if corr_ok and dir_ok and not marg_ok and signal_ok:
+        gate_mode = str(result["marginal_check"].get("gate_mode") or "")
+        failure_class = str(result["marginal_check"].get("failure_class") or "")
+        is_collinear_marginal = (
+            gate_mode in ("implementable_portfolio", "legacy_compatibility")
+            and failure_class == "negative_marginal"
+        )
+        if (
+            corr_ok
+            and dir_ok
+            and not marg_ok
+            and signal_ok
+            and is_collinear_marginal
+        ):
             result["watch_reason"] = "信号有效但与池内共线（边际增量为负），池内同方向因子衰退时可替补"
             result["added_to_watchlist_at"] = pd.Timestamp.now().isoformat()[:19]
             _remove_from_other_pool_sections(pool, factor_name, "watchlist")
             pool.setdefault("watchlist", []).append(result)
             print(f"   [观察池] {factor_name} (tier={tier}) 信号有效但边际共线 → watchlist 替补池")
         else:
+            if not marg_ok:
+                result["marginal_audit"] = {
+                    "watchlist_eligible": False,
+                    "failure_class": failure_class or "unclassified",
+                    "gate_mode": gate_mode or "unknown",
+                    "detail": str(result["marginal_check"].get("detail") or ""),
+                }
             _remove_from_other_pool_sections(pool, factor_name, "rejected")
             pool["rejected"].append(result)
             print(f"   [拒绝] {factor_name} 原因: {'; '.join(result['reasons'])}")

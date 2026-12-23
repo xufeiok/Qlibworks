@@ -98,6 +98,7 @@ def test_find_factor_in_library_preserves_label_horizon(tmp_path):
                 "name": "M_TEST0001",
                 "expression": {"qlib": "Mean($roe, 20)"},
                 "category": "自动挖掘-quality",
+                "logic": {"expected_direction": "negative"},
                 "mining_meta": {"fingerprint": "test0001", "label_horizon": 20},
             }
         ],
@@ -110,6 +111,163 @@ def test_find_factor_in_library_preserves_label_horizon(tmp_path):
     assert info is not None
     assert info["label_horizon"] == 20
     assert info["mining_meta"]["label_horizon"] == 20
+    assert info["logic"]["expected_direction"] == "negative"
+    assert info["expected_direction"] == "negative"
+
+
+def test_load_queue_factor_missing_direction_stays_fail_closed(tmp_path):
+    """队列缺少预评估方向时保持空值，不得自动补 positive/negative。"""
+    from qlworks.evaluation.factor_stats import _factor_direction_metadata
+    from qlworks.mining.bridge import load_queue_factor
+
+    mining_dir = tmp_path / "factor_data" / "mining"
+    mining_dir.mkdir(parents=True)
+    payload = {
+        "strategy_name": "mining_queue",
+        "factors": [{
+            "name": "M_NO_DIR",
+            "expression": {"qlib": "Mean($close, 5)"},
+            "category": "自动挖掘-momentum_price",
+            "logic": {},
+            "mining_meta": {"fingerprint": "nodir", "label_horizon": 5},
+        }],
+    }
+    (mining_dir / "mining_queue.yaml").write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    info = load_queue_factor("M_NO_DIR", mining_dir=mining_dir)
+    assert info is not None
+    assert info["expected_direction"] == ""
+    assert _factor_direction_metadata(info) is None
+
+
+def test_bridge_build_entries_preserves_pre_evaluation_direction():
+    """入池存档必须保留评估前方向，不得由深评 IC 符号覆盖。"""
+    from qlworks.mining import bridge, grammar as G
+
+    node = G.parse("Mean($close, 5)")
+    entry = bridge.build_entries(
+        [{
+            "fingerprint": G.fingerprint(node),
+            "node": node,
+            "ic": -0.03,
+            "icir": -0.8,
+            "horizon": 5,
+            "expected_direction": "positive",
+        }],
+        family="momentum_price",
+        engine="test",
+    )[0]
+    assert entry["logic"]["expected_direction"] == "positive"
+
+
+def test_bridge_build_entries_never_backfills_direction_from_icir():
+    """缺少或冲突的预评估方向不得由挖掘 ICIR 符号回填。"""
+    from qlworks.mining import bridge, grammar as G
+
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    missing = bridge.build_entries(
+        [{
+            "fingerprint": fp,
+            "node": node,
+            "ic": -0.03,
+            "icir": -0.8,
+            "horizon": 5,
+        }],
+        family="momentum_price",
+        engine="test",
+    )[0]
+    assert missing["logic"].get("expected_direction") in (None, "")
+
+    conflicting = bridge.build_entries(
+        [{
+            "fingerprint": fp,
+            "node": node,
+            "ic": -0.03,
+            "icir": -0.8,
+            "horizon": 5,
+            "direction": "positive",
+            "logic": {"expected_direction": "negative"},
+        }],
+        family="momentum_price",
+        engine="test",
+    )[0]
+    assert conflicting["logic"].get("expected_direction") in (None, "")
+
+
+def test_asset_catalog_does_not_backfill_direction_from_evaluation_evidence(tmp_path):
+    """归档与恢复入口只能承接预评估方向，不得从 evidence 方向或 ICIR 回填。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+    from qlworks.mining import bridge, grammar as G
+
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    name = bridge.name_for(fp)
+    entry = {
+        "name": name,
+        "expression": {"qlib": G.to_qlib(node)},
+        "logic": {},
+        "mining_meta": {"fingerprint": fp, "label_horizon": 5},
+    }
+    path = tmp_path / "factor_data" / "factor_library" / "mining_admitted.yaml"
+    with pytest.raises(ValueError, match="方向"):
+        bridge.upsert_admitted(
+            [entry],
+            path=str(path),
+            evidence={fp: {"direction": "negative", "icir_nw": -2.0}},
+        )
+    assert not path.exists()
+
+    directed = dict(entry)
+    directed["logic"] = {"expected_direction": "positive"}
+    directed["mining_meta"] = {
+        "fingerprint": fp + "_directed",
+        "label_horizon": 5,
+    }
+    directed["name"] = name + "_DIR"
+    directed_fp = directed["mining_meta"]["fingerprint"]
+    bridge.upsert_admitted(
+        [directed],
+        path=str(path),
+        evidence={directed_fp: {"direction": "negative", "icir_nw": -2.0}},
+    )
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        directed_asset = catalog.get_asset(directed["name"])
+        assert directed_asset["direction"] == "positive"
+
+
+def test_recover_admitted_requires_pre_evaluation_direction():
+    """归档恢复不得用 ICIR 或旧 direction 字段回填 expected_direction。"""
+    from qlworks.mining import bridge, grammar as G
+
+    module = _load_script("test_recover_admitted_module", "scripts/mining/recover_admitted.py")
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    name = bridge.name_for(fp)
+    base = {
+        "name": name,
+        "meaning": f"自动生成表达式：{G.to_qlib(node)}",
+        "direction": "negative",
+        "_metrics": {"ic_mean": -0.03, "icir_nw": -1.2},
+    }
+
+    entries, _, skipped = module.build_recovery_entries([base])
+    assert entries == []
+    assert skipped and "预评估方向" in skipped[0]
+
+    directed = {**base, "expected_direction": "positive"}
+    entries2, evidence2, skipped2 = module.build_recovery_entries([directed])
+    assert len(entries2) == 1
+    assert entries2[0]["logic"]["expected_direction"] == "positive"
+    assert evidence2[fp]["expected_direction"] == "positive"
+    assert skipped2 == []
+
+    sourced = {**base, "direction_source": "pre_evaluation_metadata"}
+    entries3, _, _ = module.build_recovery_entries([sourced])
+    assert len(entries3) == 1
+    assert entries3[0]["logic"]["expected_direction"] == "negative"
 
 
 def test_deep_eval_builds_label_spec_for_horizon():
@@ -465,6 +623,7 @@ def test_bridge_upsert_does_not_reactivate_retired(tmp_path):
     entry = {
         "name": "M_RETIRED",
         "expression": {"qlib": "$close"},
+        "logic": {"expected_direction": "positive"},
         "mining_meta": {"fingerprint": "retired", "label_horizon": 5},
     }
     bridge.upsert_admitted([entry], path=str(path))
@@ -482,3 +641,335 @@ def test_run_daily_lock_is_exclusive_and_released(run_daily_mod, tmp_path, monke
     assert run_daily_mod._lock_ok(False) is False
     run_daily_mod._release_lock()
     assert not lock.exists()
+
+
+def test_asset_catalog_rejects_empty_direction_admitted_without_write(tmp_path):
+    """空方向不得写为 admitted，且失败不能留下资产或 factors 文件。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        with pytest.raises(ValueError, match="方向"):
+            catalog.sync_candidate_pool({
+                "_meta": {"version": "2.0", "set_version": "v1"},
+                "factors": [{
+                    "name": "F_NO_DIRECTION",
+                    "category": "quality",
+                    "status": "admitted",
+                }],
+                "watchlist": [],
+                "rejected": [],
+                "retired": [],
+            })
+        assert catalog.get_asset("F_NO_DIRECTION") is None
+    set_dir = tmp_path / "factor_data" / "factor_sets"
+    assert not set_dir.exists() or not list(set_dir.glob("*.json"))
+
+
+def test_bridge_upsert_admitted_rejects_missing_direction_without_file(tmp_path):
+    """归档入口缺少方向时 fail-closed，标准与非标准路径均不得落盘。"""
+    from qlworks.mining import bridge, grammar as G
+
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    entry = {
+        "name": bridge.name_for(fp),
+        "expression": {"qlib": G.to_qlib(node)},
+        "logic": {},
+        "mining_meta": {"fingerprint": fp, "label_horizon": 5},
+    }
+    for path in (
+        tmp_path / "factor_data" / "factor_library" / "mining_admitted.yaml",
+        tmp_path / "direct_admitted.yaml",
+    ):
+        with pytest.raises(ValueError, match="方向"):
+            bridge.upsert_admitted([entry], path=str(path))
+        assert not path.exists()
+
+
+def test_exports_reject_invalid_admitted_direction_without_writing(
+    tmp_path, monkeypatch
+):
+    """导出 factors/period sets 前必须校验方向合法且状态已准入。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+
+    bad = [{
+        "name": "F_BAD_EXPORT",
+        "fingerprint": "bad_export_fp",
+        "family": "quality",
+        "status": "admitted",
+        "direction": "",
+        "label_horizon": 5,
+        "expression_qlib": "Mean($close, 5)",
+        "tier": "satellite",
+        "metrics": {"icir_nw": 1.0},
+        "definition": {},
+        "metadata": {"entries": {"factors": {
+            "name": "F_BAD_EXPORT",
+            "status": "admitted",
+            "direction": "",
+        }}},
+    }]
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        monkeypatch.setattr(
+            catalog, "list_assets", lambda *_a, **_k: [dict(x) for x in bad]
+        )
+        with pytest.raises(ValueError, match="方向"):
+            catalog.export_candidate_pool()
+        with pytest.raises(ValueError, match="方向"):
+            catalog.export_admitted_factor_sets(tmp_path)
+    set_dir = tmp_path / "factor_data" / "factor_sets"
+    assert not set_dir.exists() or not list(set_dir.glob("*.json"))
+
+
+def test_mine_factors_pre_evaluation_direction_policy():
+    """自动挖掘必须在评估前按显式假设给出方向，不得依赖 ICIR。"""
+    mod = _load_script("test_mine_direction_policy", "scripts/mining/mine_factors.py")
+    auto = SimpleNamespace(expected_direction="auto")
+    assert mod._pre_evaluation_direction(auto, "quality") == "positive"
+    assert mod._pre_evaluation_direction(auto, "value") == "negative"
+    assert mod._pre_evaluation_direction(auto, "risk") == "negative"
+    assert mod._pre_evaluation_direction(
+        SimpleNamespace(expected_direction="positive"), "value"
+    ) == "positive"
+    assert mod._candidate_directions(
+        auto, {"fp_q": "quality", "fp_v": "value"}
+    ) == {"fp_q": "positive", "fp_v": "negative"}
+    with pytest.raises(ValueError, match="expected_direction"):
+        mod._pre_evaluation_direction(
+            SimpleNamespace(expected_direction="sideways"), "quality"
+        )
+
+
+def test_promote_pending_requires_and_propagates_ledger_direction():
+    """晋升入口只能承接账本预评估方向；缺失方向跳过，负 ICIR 不得改写方向。"""
+    from qlworks.mining import bridge, grammar as G
+
+    mod = _load_script("test_promote_direction", "scripts/mining/promote_pending.py")
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    row = {
+        "fingerprint": fp,
+        "expr_qlib": G.to_qlib(node),
+        "family": "momentum_price",
+        "horizon": 5,
+        "ic_mean": -0.03,
+        "icir": -1.2,
+        "win_rate": 0.5,
+        "coverage": 0.95,
+        "gate_json": json.dumps({
+            "expected_direction": "positive",
+            "direction_source": "pre_evaluation_hypothesis",
+            "horizon": 5,
+        }),
+    }
+    entries, skipped = mod.build_queue_entries([row])
+    assert skipped == []
+    assert len(entries) == 1
+    assert entries[0]["name"] == bridge.name_for(fp)
+    assert entries[0]["logic"]["expected_direction"] == "positive"
+
+    missing = {**row, "fingerprint": "missing_dir_fp", "gate_json": json.dumps({"horizon": 5})}
+    entries_missing, skipped_missing = mod.build_queue_entries([missing])
+    assert entries_missing == []
+    assert skipped_missing and "方向" in skipped_missing[0]
+
+
+def test_promote_pending_direction_gate_precedes_limit_and_never_starves(
+    tmp_path, monkeypatch
+):
+    """高排名缺方向行必须在 limit 前跳过，连续多轮不得饿死后续有效候选。"""
+    from qlworks.mining.ledger import Ledger, TrialRecord
+
+    mod = _load_script("test_promote_no_starve", "scripts/mining/promote_pending.py")
+    led = Ledger(str(tmp_path / "trials.db"))
+    try:
+        for fp, icir, direction in (
+            ("bad_high_1", 9.0, None),
+            ("valid_low_1", 1.0, "positive"),
+            ("bad_high_2", 8.0, None),
+            ("valid_low_2", 0.8, "positive"),
+        ):
+            extra = {"horizon": 5}
+            if direction:
+                extra.update({
+                    "expected_direction": direction,
+                    "direction_source": "pre_evaluation_hypothesis",
+                })
+            led.record(TrialRecord(
+                fingerprint=fp,
+                expr_qlib="Mean($close, 5)",
+                engine="random",
+                family="quality",
+                horizon=5,
+                ic_mean=icir / 100.0,
+                icir=icir,
+                verdict="to_warehouse",
+                extra=extra,
+            ))
+        monkeypatch.setattr(mod, "_admitted_fps", lambda: set())
+        monkeypatch.setattr(mod, "_done_asset_fps", lambda _led: set())
+        monkeypatch.setattr(mod, "_in_warehouse", lambda _fp: False)
+
+        rows1, stale1, _ = mod._queue_rows(led, None, 1)
+        assert [r["fingerprint"] for r in rows1] == ["valid_low_1"]
+        assert {
+            fp for fp, why in stale1
+            if why.startswith("direction:")
+        } == {"bad_high_1", "bad_high_2"}
+        entries1, skipped1 = mod.build_queue_entries(rows1)
+        assert len(entries1) == 1 and skipped1 == []
+
+        led.mark_verdict("valid_low_1", "computed")
+        rows2, _, _ = mod._queue_rows(led, None, 1)
+        assert [r["fingerprint"] for r in rows2] == ["valid_low_2"]
+
+        led.mark_verdict("valid_low_2", "computed")
+        rows3, _, _ = mod._queue_rows(led, None, 1)
+        assert rows3 == []
+    finally:
+        led.close()
+
+
+def test_factor_screen_raw_forward_label_disables_execution_filter(monkeypatch):
+    """生产 return_frame 加载必须关闭未来执行/资格过滤，交给 T+1 交易层。"""
+    mod = _load_script("test_factor_screen_raw_forward", "scripts/training/factor_screen.py")
+    captured: dict = {}
+
+    def _fake_loader(*_args, **kwargs):
+        captured.update(kwargs)
+        return pd.Series(dtype=float)
+
+    monkeypatch.setattr(mod, "_fs_load_label_frame", _fake_loader)
+    mod._load_admission_raw_label_frame(
+        "LABEL",
+        "LABEL_5D",
+        "main_board",
+        Path("."),
+        "2020-01-01",
+        "2022-12-31",
+        5,
+    )
+    assert captured["neutralize"] is False
+    assert captured["apply_eligibility_filter"] is False
+    assert captured["apply_execution_filter"] is False
+
+
+def test_production_direction_chain_reaches_admission_and_archive(
+    tmp_path, monkeypatch
+):
+    """挖掘预评估方向应贯通晋升、准入与归档；缺方向始终 fail-closed。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+    from qlworks.evaluation import ashare_portfolio as ap
+    from qlworks.evaluation import factor_stats as fs
+    from qlworks.mining import bridge, grammar as G
+
+    mine_mod = _load_script("test_mine_chain", "scripts/mining/mine_factors.py")
+    promote_mod = _load_script("test_promote_chain", "scripts/mining/promote_pending.py")
+    direction = mine_mod._pre_evaluation_direction(
+        SimpleNamespace(expected_direction="auto"), "momentum_price"
+    )
+    node = G.parse("Mean($close, 5)")
+    fp = G.fingerprint(node)
+    name = bridge.name_for(fp)
+    row = {
+        "fingerprint": fp,
+        "expr_qlib": G.to_qlib(node),
+        "family": "momentum_price",
+        "horizon": 5,
+        "ic_mean": 0.03,
+        "icir": 1.2,
+        "win_rate": 0.55,
+        "coverage": 0.95,
+        "gate_json": json.dumps({
+            "expected_direction": direction,
+            "direction_source": "pre_evaluation_hypothesis",
+            "horizon": 5,
+        }),
+    }
+    entries, _ = promote_mod.build_queue_entries([row])
+    bridge.write_pending(entries, path=str(tmp_path / "mining_queue.yaml"))
+    info = bridge.load_queue_factor(name, mining_dir=tmp_path)
+    assert info is not None
+    assert info["expected_direction"] == direction
+
+    idx = pd.MultiIndex.from_tuples(
+        [(name, pd.Timestamp("2020-01-02"))],
+        names=["instrument", "datetime"],
+    )
+    series = pd.Series([0.03], index=idx)
+    forward = pd.Series([0.01], index=idx)
+    monkeypatch.setattr(fs, "_load_series_cached", lambda *_a, **_k: series)
+    monkeypatch.setattr(fs, "check_direction_consistency", lambda *_a, **_k: (True, "ok"))
+    monkeypatch.setattr(fs, "check_oos_strength", lambda *_a, **_k: (True, "ok"))
+    captured: dict = {}
+
+    def _fake_portfolio(*_args, **kwargs):
+        captured["candidate_direction"] = kwargs.get("candidate_direction")
+        return {
+            "gate": {"passed": True, "detail": "ok"},
+            "candidate_standalone": {"metrics": {}},
+            "marginal": {"net_return": 0.0, "net_sharpe": 0.0, "baseline": "pool"},
+        }
+
+    monkeypatch.setattr(ap, "evaluate_portfolio_net_marginal", _fake_portfolio)
+    thresholds = {
+        "max_correlation_existing": 0.70,
+        "min_oos_icir": 0.0,
+        "icir_improve_min": -10.0,
+        "cost_bps": (25.0,),
+        "min_net_long_short": 0.0,
+        "require_portfolio_net_marginal": True,
+        "require_walk_forward": False,
+    }
+    result = fs.admit_factor(
+        name,
+        info,
+        [],
+        pd.DataFrame(),
+        forward,
+        thresholds,
+        [("P1", "2020-01-01", "2020-12-31")],
+        "2020-01-02",
+        "2020-01-02",
+        warehouse_root=Path("."),
+        horizon=5,
+        return_frame=forward,
+        portfolio_panel=pd.DataFrame({"marker": [1]}),
+    )
+    assert result["admitted"] is True
+    assert captured["candidate_direction"] == direction
+    entry = fs.admit_entry(
+        name, info, result, "satellite", 0.03, 1.2, label_horizon=5
+    )
+    assert entry is not None
+    assert entry["direction"] == direction
+    assert entry["direction_source"] == "pre_evaluation_metadata"
+
+    archive_entry = bridge.build_entries([{
+        "fingerprint": fp,
+        "node": node,
+        "ic": 0.03,
+        "icir": 1.2,
+        "horizon": 5,
+        "expected_direction": info["expected_direction"],
+    }], family="momentum_price", engine="test")[0]
+    archive_path = (
+        tmp_path / "factor_data" / "factor_library" / "mining_admitted.yaml"
+    )
+    bridge.upsert_admitted(
+        [archive_entry],
+        path=str(archive_path),
+        evidence={fp: {"tier": "satellite"}},
+    )
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        asset = catalog.get_asset(archive_entry["name"])
+        assert asset is not None
+        assert asset["status"] == "admitted"
+        assert asset["direction"] == direction
+
+    missing_entries, skipped = promote_mod.build_queue_entries([
+        {**row, "gate_json": json.dumps({"horizon": 5})}
+    ])
+    assert missing_entries == []
+    assert skipped and "方向" in skipped[0]
+    assert fs.admit_entry(name, {"category": "momentum_price"}, result, "satellite", 0.03, 1.2) is None

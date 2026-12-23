@@ -35,6 +35,7 @@ def _write_legacy(root: Path) -> tuple[Path, Path, Path]:
                 "tier": "satellite",
                 "category": "quality",
                 "status": "admitted",
+                "direction": "positive",
                 "latest_icir": 1.2,
                 "_metrics": {"ic_mean": 0.03, "icir_nw": 1.2},
             }
@@ -102,6 +103,7 @@ def _write_legacy(root: Path) -> tuple[Path, Path, Path]:
                 "name": "F_ADMIT",
                 "expression": {"qlib": "Mean($close, 5)"},
                 "category": "quality",
+                "logic": {"expected_direction": "positive"},
                 "mining_meta": {"fingerprint": "aaaaaaaaaaaaaaaa", "label_horizon": 5},
                 "status": "admitted",
             },
@@ -195,6 +197,7 @@ def test_asset_versions_are_idempotent_and_monotonic(tmp_path):
             "name": "F1",
             "category": "quality",
             "status": "admitted",
+            "direction": "positive",
             "tier": "satellite",
             "latest_icir": 0.8,
             "_metrics": {"ic_mean": 0.02, "icir_nw": 0.8},
@@ -228,7 +231,12 @@ def test_monitor_snapshot_does_not_change_admission_status(tmp_path):
     with FactorAssetCatalog(root=tmp_path) as catalog:
         catalog.sync_candidate_pool({
             "_meta": {"version": "2.0", "set_version": "v1"},
-            "factors": [{"name": "F1", "category": "quality", "status": "admitted"}],
+            "factors": [{
+                "name": "F1",
+                "category": "quality",
+                "status": "admitted",
+                "direction": "positive",
+            }],
             "watchlist": [], "rejected": [], "retired": [],
         })
         run_id = catalog.record_run(
@@ -264,7 +272,12 @@ def test_standard_paths_route_through_catalog_and_detect_drift(tmp_path):
     pool_path.parent.mkdir(parents=True)
     pool_path.write_text(json.dumps({
         "_meta": {"version": "2.0", "set_version": "v1"},
-        "factors": [{"name": "F1", "category": "quality", "status": "admitted"}],
+        "factors": [{
+            "name": "F1",
+            "category": "quality",
+            "status": "admitted",
+            "direction": "positive",
+        }],
         "watchlist": [], "rejected": [], "retired": [],
     }, ensure_ascii=False), encoding="utf-8")
 
@@ -316,7 +329,14 @@ def test_bridge_admitted_standard_path_uses_catalog(tmp_path):
     node = G.parse("Mean($close, 20)")
     fp = G.fingerprint(node)
     entry = bridge.build_entries(
-        [{"fingerprint": fp, "node": node, "ic": 0.02, "icir": 0.8, "horizon": 5}],
+        [{
+            "fingerprint": fp,
+            "node": node,
+            "ic": 0.02,
+            "icir": 0.8,
+            "horizon": 5,
+            "expected_direction": "positive",
+        }],
         family="momentum_price", engine="test",
     )[0]
     path = tmp_path / "factor_data" / "factor_library" / "mining_admitted.yaml"

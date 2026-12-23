@@ -240,6 +240,7 @@ def test_admission_reads_scratch_series_cache_without_warehouse(tmp_path, monkey
         warehouse_root=warehouse_root,
         horizon=5,
         series_cache=cache,
+        allow_legacy_cost_gate=True,
     )
 
     assert result["direction_check"]["passed"] is True
@@ -404,7 +405,7 @@ def test_admission_gates_fail_closed():
     passed, _ = fs.check_marginal_contribution(
         "new", [{"name": "old"}], None, pd.DataFrame(),
         "2020-01-01", "2022-12-31", [("2020", "2020-01-01", "2020-12-31")],
-        warehouse_root=Path("."),
+        warehouse_root=Path("."), allow_legacy_compatibility=True,
     )
     assert passed is False
 
@@ -436,6 +437,7 @@ def test_marginal_contribution_isolates_horizon():
         [("2020", "2020-01-01", "2020-12-31")],
         warehouse_root=None,
         horizon=5,
+        allow_legacy_compatibility=True,
     )
     assert passed is False
     assert "标签缺失" in detail
@@ -450,6 +452,7 @@ def test_marginal_contribution_isolates_horizon():
         [("2020", "2020-01-01", "2020-12-31")],
         warehouse_root=None,
         horizon=20,
+        allow_legacy_compatibility=True,
     )
     assert passed2 is False
     assert "标签缺失" in detail2
@@ -470,7 +473,11 @@ def test_admit_entry_persists_label_horizon():
 
     entry = admit_entry(
         "M_TEST0001",
-        {"category": "quality", "label_horizon": 20},
+        {
+            "category": "quality",
+            "label_horizon": 20,
+            "logic": {"expected_direction": "positive"},
+        },
         {},
         "satellite",
         0.02,

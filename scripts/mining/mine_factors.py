@@ -102,6 +102,64 @@ def _horizon_for_family(family: str) -> int:
     return int(FAMILY_DEFAULT_HORIZON.get(family, FAST_LABEL_HORIZON))
 
 
+_FAMILY_HYPOTHESIS_DIRECTION = {
+    "quality": "positive",
+    "value": "negative",
+    "momentum_price": "positive",
+    "sentiment": "positive",
+    "risk": "negative",
+    "other": "positive",
+}
+
+
+def _pre_evaluation_direction(args, family: str) -> str:
+    """在评估前生成候选的显式方向假设。
+
+    入参:
+        args: 含 expected_direction 的运行参数；auto 使用家族先验，
+            positive/negative 为整批显式覆写。
+        family: 表达式形态推断的质检家族。
+    出参:
+        positive 或 negative。
+    边界:
+        只依赖预注册假设与家族先验，不读取 IC/ICIR/收益等评估结果。
+    异常:
+        expected_direction 非法时抛出 ValueError，避免静默产生缺失方向。
+    注意:
+        该方向在求值前写入账本 gate_json，并随晋升/准入/归档全链路传递。
+    """
+    override = str(getattr(args, "expected_direction", "auto") or "auto").strip().lower()
+    if override in ("positive", "negative"):
+        return override
+    if override != "auto":
+        raise ValueError(
+            f"expected_direction 必须为 auto/positive/negative，当前为 {override!r}"
+        )
+    fam = str(family or "other").strip().lower()
+    return _FAMILY_HYPOTHESIS_DIRECTION.get(fam, "positive")
+
+
+def _candidate_directions(args, fam_of_fp: Dict[str, str]) -> Dict[str, str]:
+    """为整批候选指纹生成求值前方向映射。
+
+    入参:
+        args: 运行参数，支持 expected_direction=auto/positive/negative。
+        fam_of_fp: 指纹到形态推断家族的映射，仅基于表达式结构。
+    出参:
+        {fingerprint: positive/negative}。
+    边界:
+        必须在任何 IC/ICIR 求值之前调用；不修改输入字典。
+    异常:
+        非法 expected_direction 由 _pre_evaluation_direction 抛出。
+    注意:
+        该映射写回 TrialRecord.extra，作为账本方向事实源。
+    """
+    return {
+        str(fp): _pre_evaluation_direction(args, fam)
+        for fp, fam in fam_of_fp.items()
+    }
+
+
 def _build_identity_context(args, lite, panel_version: str, manifest: dict) -> Dict[str, str]:
     """构造挖掘阶段统一实验身份上下文。
 
@@ -1101,6 +1159,10 @@ def main() -> None:
                     help="股票抽样/面板缓存的种子（与生成种子分开：固定它才能跨批次复用同一面板）")
     ap.add_argument("--family", default="auto",
                     help="家族标签；auto=按表达式形态逐条推断（推荐），也可强制指定以覆盖推断")
+    ap.add_argument("--expected-direction", default="auto",
+                    choices=["auto", "positive", "negative"],
+                    help="评估前方向假设：auto=按形态家族先验，positive/negative=整批显式覆写；"
+                         "严禁由 ICIR/评估结果推断")
     ap.add_argument("--dedup-corr", type=float, default=0.80,
                     help="批内去重阈值：与已保留者周频 IC 相关超过此值视为同一信号（0 关闭）")
     ap.add_argument("--engine", default="random", choices=["template", "random"],
@@ -1341,6 +1403,15 @@ def main() -> None:
         fam = bridge.infer_family(node_map[fp])
         fam_of_fp[fp] = fam
         h_of_fp[fp] = _horizon_for_family(fam)
+    expected_dir_of_fp = _candidate_directions(args, fam_of_fp)
+    _dir_stat = {
+        direction: sum(1 for value in expected_dir_of_fp.values() if value == direction)
+        for direction in ("positive", "negative")
+    }
+    print(
+        "  方向假设: "
+        + " / ".join(f"{key} {value} 条" for key, value in _dir_stat.items())
+    )
     by_h: Dict[int, List[Tuple[str, str]]] = {}
     for fp in fps:
         by_h.setdefault(h_of_fp[fp], []).append((fp, G.to_qlib(node_map[fp])))
@@ -1593,6 +1664,10 @@ def main() -> None:
                                       label_version=f"LABEL_{_h_err}D",
                                       panel_version=panel_version,
                                       cost_seconds=0.0,
+                                      extra={
+                                          "expected_direction": expected_dir_of_fp[fp],
+                                          "direction_source": "pre_evaluation_hypothesis",
+                                      },
                                       experiment_id=_identity_err.experiment_id,
                                       experiment_identity=_identity_err.to_dict()),
                           commit=False)
@@ -1690,6 +1765,9 @@ def main() -> None:
         extra["neut_used"] = r.get("neut_used")
         extra["trade_ok"] = r.get("trade_ok")
         extra["exposure_ok"] = r.get("exposure_ok")
+        # 方向假设必须在评估前固定并随试次落账，晋级/准入/归档只读该元数据。
+        extra["expected_direction"] = expected_dir_of_fp[fp]
+        extra["direction_source"] = "pre_evaluation_hypothesis"
         # 标签周期必须落账：深评/FactorStore 要按同样的周期复算，
         # 否则 20 日标签选出的因子会在 5 日标签上被误判。
         extra["horizon"] = int(r["h"])
@@ -1888,6 +1966,8 @@ def main() -> None:
     # ── 5. 落地桥 ──
     yaml_path = list_path = ""
     if admitted and not args.no_bridge:
+        from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
         entries_src = []
         for fp, ic, icir in admitted:
             m = ledger.seen(fp) or {}
@@ -1895,11 +1975,23 @@ def main() -> None:
                 _exp_identity = json.loads(m.get("identity_json") or "{}")
             except Exception:
                 _exp_identity = {}
+            try:
+                _gate = json.loads(m.get("gate_json") or "{}")
+            except Exception:
+                _gate = {}
+            _expected_direction = _factor_direction_metadata({
+                "expected_direction": _gate.get("expected_direction"),
+                "direction_source": _gate.get("direction_source"),
+            }) or expected_dir_of_fp.get(fp)
+            if _expected_direction not in ("positive", "negative"):
+                print(f"  [方向门] {fp} 缺少预评估方向，跳过写队列")
+                continue
             entries_src.append({
                 "fingerprint": fp, "node": node_map[fp], "ic": ic, "icir": icir,
                 "win_rate": m.get("win_rate"), "coverage": m.get("coverage"),
                 "horizon": h_of_fp.get(fp, FAST_LABEL_HORIZON),
                 "ic_5d": dual_5d.get(fp, (None, None))[0],
+                "expected_direction": _expected_direction,
                 "panel_version": m.get("panel_version"),
                 "label_version": m.get("label_version"),
                 "experiment_id": m.get("experiment_id"),

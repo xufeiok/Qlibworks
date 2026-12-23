@@ -79,8 +79,8 @@ def _rebuild_entry(f: dict) -> dict | None:
 
     入参:
         f: mining_admitted.yaml 的单条记录
-    出参:
-        admit_entry 结构的 dict；缺少深评指标时返回 None（无法判断方向/ICIR）
+        出参:
+            admit_entry 结构的 dict；缺少深评指标或预评估方向元数据时返回 None。
     """
     meta = f.get("mining_meta") or {}
     ev = meta.get("deep_evidence") or {}
@@ -97,6 +97,14 @@ def _rebuild_entry(f: dict) -> dict | None:
         "_source_file": "",
         "expression": {"qlib": expr},
         "horizon_profile": meta.get("horizon_profile") or {},
+        "logic": dict(f.get("logic") or {}),
+        "expected_direction": (
+            f.get("expected_direction")
+            or (f.get("logic") or {}).get("expected_direction")
+            or meta.get("expected_direction")
+            or ""
+        ),
+        "mining_meta": dict(meta),
     }
     tier = ev.get("tier") or "satellite"
     entry = admit_entry(str(f["name"]), factor_info, {}, tier,

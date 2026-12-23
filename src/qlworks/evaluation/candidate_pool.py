@@ -13,7 +13,7 @@
 
 [数据有效性门]（P0-2）
   - ic_mean 缺失或恒为 0（数据源缺失）→ 判为 pending_data，不入池
-  - 负 IC 因子允许入池，但强制记录 direction（A 股反转因子负 IC 是常态，方向稳定即可用）
+  - 方向必须由评估前元数据显式传入，不得由 IC/ICIR 回填；缺失即拒绝入池
   - 三级筛选统一使用 RELAXED 阈值作为准入线（STRICT 作为 core 判定线）
 """
 
@@ -294,12 +294,11 @@ class CandidatePool:
         return result
 
     @staticmethod
-    def _derive_direction(metrics: dict) -> str:
-        """[P0-2] 从真实 IC 均值符号推导方向（不做 abs，保留反转因子负方向）。"""
-        ic_mean = metrics.get("ic_mean")
-        if ic_mean is None or pd.isna(ic_mean) or float(ic_mean) == 0.0:
-            return "unknown"
-        return "positive" if float(ic_mean) > 0 else "negative"
+    def _validate_direction(direction: object) -> str:
+        """校验调用方传入的预评估方向；缺失、非法或冲突返回空串。"""
+        from .factor_stats import _factor_direction_metadata
+
+        return _factor_direction_metadata({"direction": direction}) or ""
 
     def add_candidate(self, factor_name: str, metrics: dict, screening: dict,
                       direction: str = "", tier: str = "") -> dict:
@@ -309,7 +308,7 @@ class CandidatePool:
             factor_name: 因子名
             metrics: 真实评测指标（ic_mean 必须为带符号原始值，不做 abs）
             screening: full_screening 结果
-            direction: 方向（可选，缺省由 ic_mean 符号推导）
+            direction: 评估前方向元数据（positive/negative）；缺失非法即拒绝
             tier: 档位（可选，缺省由 screening 判定）
 
         Returns:
@@ -327,8 +326,17 @@ class CandidatePool:
         data = self._load()
         pool = data.setdefault("factors", [])
 
+        direction = self._validate_direction(direction)
         if not direction:
-            direction = self._derive_direction(metrics)
+            print(
+                f"[candidate_pool] {factor_name}: "
+                "缺少或非法的预评估方向元数据，拒绝入池"
+            )
+            return {
+                "name": factor_name,
+                "status": "rejected",
+                "reason": "missing_or_invalid_pre_evaluation_direction",
+            }
 
         # tier 判定：STRICT 全过 → core，否则按 RELAXED 准入线 → satellite
         if not tier:
@@ -352,6 +360,8 @@ class CandidatePool:
             "name": factor_name,
             "tier": tier,
             "direction": direction,
+            "expected_direction": direction,
+            "direction_source": "pre_evaluation_metadata",
             "category": "",
             "sub_category": "",
             "meaning": "",

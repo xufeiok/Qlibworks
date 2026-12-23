@@ -171,24 +171,29 @@ def build_ashare_mask(
     filter_st: bool = True,
     filter_new_stocks: bool = True,
     data_dir: Optional[Path] = None,
+    execution_dates: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """构建 A 股逐行资格、停牌与涨跌停执行掩码。
 
     入参:
         panel: 含 datetime/instrument MultiIndex 的面板；可选列包括
-            suspended、volume、change_pct、limit_up、limit_down、is_st、
-            listed_days、delisted。
+            suspended、volume、change_pct、entry_gap、entry_one_liner、
+            limit_up、limit_down、is_st、listed_days、delisted。
         filter_st: 是否将 ST 股票判为不具备研究准入资格。
         filter_new_stocks: 是否剔除上市不足 250 个交易日的次新股。
         data_dir: 可选 qlib_data 根目录；提供时复用 build_tradeable_mask 的
             ST、IPO 250 日与退市资格，不传入时不读取任何真实数据文件。
+        execution_dates: 可选的逐行实际执行日；提供时文件级 ST/IPO/退市、
+            涨跌停阈值与 ST 限幅均按该日期计算，不按信号日索引日期计算。
     出参:
         与 panel 同索引的布尔 DataFrame，包含 is_st、ipo_too_new、delisted、
         research_eligible、suspended、limit_up、limit_down、can_buy、can_sell。
     边界:
         无外部状态列且 data_dir 为空时按非 ST、非次新、未退市处理；
         停牌优先使用显式 suspended 列，否则由 volume<=0 推导；
-        涨跌停合并显式标记与 change_pct 推导结果；提供 data_dir 时，
+        显式 suspended=False 不得覆盖执行日 volume<=0；
+        涨跌停合并显式标记、change_pct 与 T+1 entry_gap 推导结果；
+        entry_one_liner 视为无法成交并归入停牌；提供 data_dir 时，
         文件中的 ST 状态与显式 is_st 取并集，避免显式值低报 ST 风险。
     异常:
         panel 为空或缺少 MultiIndex 索引时返回空 DataFrame，由调用方拒绝；
@@ -210,6 +215,19 @@ def build_ashare_mask(
     else:
         codes_series = pd.Series("", index=frame.index, dtype=object)
         dates_series = pd.Series(pd.NaT, index=frame.index)
+    if execution_dates is not None:
+        if isinstance(execution_dates, pd.Series):
+            execution_series = pd.to_datetime(
+                execution_dates.reindex(frame.index), errors="coerce"
+            )
+        else:
+            execution_series = pd.Series(
+                pd.to_datetime(execution_dates, errors="coerce"),
+                index=frame.index,
+            )
+    else:
+        execution_series = pd.to_datetime(dates_series, errors="coerce")
+    valid_execution_date = execution_series.notna()
 
     explicit_is_st = (
         frame["is_st"].fillna(False).astype(bool)
@@ -217,7 +235,9 @@ def build_ashare_mask(
         else pd.Series(False, index=frame.index, dtype=bool)
     )
     file_is_st = (
-        _st_flags_for_index(frame.index, data_dir=path)
+        _st_flags_for_index(
+            frame.index, data_dir=path, dates=execution_series
+        )
         if path is not None and filter_st and isinstance(frame.index, pd.MultiIndex)
         else pd.Series(False, index=frame.index, dtype=bool)
     )
@@ -227,21 +247,32 @@ def build_ashare_mask(
     age_delisted = None
     if path is not None:
         age_too_new_arr, age_delisted_arr = _instrument_age_flags(
-            codes_series, dates_series, data_dir=path, min_days=MIN_LIST_DAYS
+            codes_series,
+            execution_series,
+            data_dir=path,
+            min_days=MIN_LIST_DAYS,
         )
         age_too_new = pd.Series(age_too_new_arr, index=frame.index, dtype=bool)
         age_delisted = pd.Series(age_delisted_arr, index=frame.index, dtype=bool)
 
     if "listed_days" in frame.columns:
         listed_days = pd.to_numeric(frame["listed_days"], errors="coerce")
-        ipo_too_new = listed_days.notna() & (listed_days < MIN_LIST_DAYS)
+        explicit_too_new = listed_days.notna() & (listed_days < MIN_LIST_DAYS)
+        ipo_too_new = (
+            explicit_too_new | age_too_new
+            if age_too_new is not None else explicit_too_new
+        )
     elif age_too_new is not None:
         ipo_too_new = age_too_new
     else:
         ipo_too_new = pd.Series(False, index=frame.index, dtype=bool)
 
     if "delisted" in frame.columns:
-        delisted = frame["delisted"].fillna(False).astype(bool)
+        explicit_delisted = frame["delisted"].fillna(False).astype(bool)
+        delisted = (
+            explicit_delisted | age_delisted
+            if age_delisted is not None else explicit_delisted
+        )
     elif age_delisted is not None:
         delisted = age_delisted
     else:
@@ -249,7 +280,7 @@ def build_ashare_mask(
 
     if path is not None:
         unique_codes = sorted({str(c).lower() for c in codes_series})
-        unique_dates = sorted(pd.unique(dates_series.dropna()))
+        unique_dates = sorted(pd.unique(execution_series.dropna()))
         authoritative = build_tradeable_mask(
             unique_codes,
             unique_dates,
@@ -259,7 +290,7 @@ def build_ashare_mask(
         )
         eligible_arr = np.zeros(len(frame), dtype=bool)
         if authoritative is not None and unique_dates:
-            dates_arr = dates_series.to_numpy(dtype="datetime64[ns]")
+            dates_arr = execution_series.to_numpy(dtype="datetime64[ns]")
             codes_arr = np.asarray([str(c).lower() for c in codes_series], dtype=object)
             order = np.argsort(dates_arr, kind="stable")
             sorted_dates = dates_arr[order]
@@ -284,6 +315,7 @@ def build_ashare_mask(
         research_eligible = (
             pd.Series(eligible_arr, index=frame.index, dtype=bool)
             & explicit_ok
+            & valid_execution_date
         )
     else:
         research_eligible = ~(
@@ -292,29 +324,48 @@ def build_ashare_mask(
             | delisted
         )
 
+    one_liner = (
+        frame["entry_one_liner"].fillna(False).astype(bool)
+        if "entry_one_liner" in frame.columns
+        else pd.Series(False, index=frame.index, dtype=bool)
+    )
     if "suspended" in frame.columns:
         suspended = frame["suspended"].fillna(False).astype(bool)
-    elif "volume" in frame.columns:
-        suspended = pd.to_numeric(
-            frame["volume"], errors="coerce"
-        ).fillna(0.0) <= 0.0
     else:
         suspended = pd.Series(False, index=frame.index, dtype=bool)
+    if "volume" in frame.columns:
+        volume_suspended = pd.to_numeric(
+            frame["volume"], errors="coerce"
+        ).fillna(0.0) <= 0.0
+        suspended = suspended | volume_suspended
+    suspended = (suspended | one_liner).astype(bool)
 
-    if "change_pct" in frame.columns:
-        change = pd.to_numeric(frame["change_pct"], errors="coerce")
+    bounds = None
+    if "change_pct" in frame.columns or "entry_gap" in frame.columns:
         bounds = [
             ashare_limit_thresholds(code, is_st=bool(st))
             for code, st in zip(codes_series, is_st)
         ]
         up = np.asarray([item[0] for item in bounds], dtype=float)
         down = np.asarray([item[1] for item in bounds], dtype=float)
+
+    if "change_pct" in frame.columns:
+        change = pd.to_numeric(frame["change_pct"], errors="coerce")
         change_arr = change.to_numpy(dtype=float)
         derived_up = np.isfinite(change_arr) & (change_arr >= up)
         derived_down = np.isfinite(change_arr) & (change_arr <= down)
     else:
         derived_up = np.zeros(len(frame), dtype=bool)
         derived_down = np.zeros(len(frame), dtype=bool)
+
+    if "entry_gap" in frame.columns:
+        gap = pd.to_numeric(frame["entry_gap"], errors="coerce")
+        gap_arr = gap.to_numpy(dtype=float)
+        gap_up = np.isfinite(gap_arr) & (gap_arr >= up)
+        gap_down = np.isfinite(gap_arr) & (gap_arr <= down)
+    else:
+        gap_up = np.zeros(len(frame), dtype=bool)
+        gap_down = np.zeros(len(frame), dtype=bool)
 
     explicit_up = (
         frame["limit_up"].fillna(False).astype(bool).to_numpy()
@@ -324,8 +375,12 @@ def build_ashare_mask(
         frame["limit_down"].fillna(False).astype(bool).to_numpy()
         if "limit_down" in frame.columns else np.zeros(len(frame), dtype=bool)
     )
-    limit_up = pd.Series(explicit_up | derived_up, index=frame.index, dtype=bool)
-    limit_down = pd.Series(explicit_down | derived_down, index=frame.index, dtype=bool)
+    limit_up = pd.Series(
+        explicit_up | derived_up | gap_up, index=frame.index, dtype=bool
+    )
+    limit_down = pd.Series(
+        explicit_down | derived_down | gap_down, index=frame.index, dtype=bool
+    )
     can_buy = research_eligible & ~suspended & ~limit_up
     can_sell = (~suspended) & (~limit_down) & (~delisted)
     return pd.DataFrame(
@@ -819,10 +874,18 @@ def _check_qlib_available():
         raise RuntimeError("qlib 未安装，无法执行标签可交易性过滤")
 
 
-def _st_flags_for_index(index, data_dir: Optional[Path] = None) -> pd.Series:
+def _st_flags_for_index(
+    index,
+    data_dir: Optional[Path] = None,
+    *,
+    dates: Optional[pd.Series] = None,
+) -> pd.Series:
     """按 MultiIndex(instrument, datetime) 计算逐行 ST 状态。
 
-    入参: index 为因子/标签索引；data_dir 为可选 qlib_data 根目录。
+    入参:
+        index: 因子/标签索引。
+        data_dir: 可选 qlib_data 根目录。
+        dates: 可选逐行执行日期序列；缺省使用 index 的 datetime 层级。
     出参: 与 index 对齐的 bool Series；无法识别索引时返回全 False。
     边界: 仅判断历史 ST 区间，不替代逐日新股/流动性过滤。
     异常: ST 基础数据缺失时由 _load_st_periods 抛出，按 fail-closed 处理。
@@ -843,8 +906,21 @@ def _st_flags_for_index(index, data_dir: Optional[Path] = None) -> pd.Series:
         [c.replace(".sh", "").replace(".sz", "") for c in raw_codes],
         dtype=object,
     )
-    dates = pd.to_datetime(index.get_level_values("datetime"))
-    date_int = np.asarray(dates.strftime("%Y%m%d"), dtype=np.int64)
+    if dates is None:
+        dates = pd.Series(
+            pd.to_datetime(index.get_level_values("datetime")),
+            index=index,
+        )
+    elif isinstance(dates, pd.Series):
+        dates = pd.to_datetime(dates.reindex(index), errors="coerce")
+    else:
+        dates = pd.Series(
+            pd.to_datetime(dates, errors="coerce"),
+            index=index,
+        )
+    date_int = pd.to_numeric(
+        dates.dt.strftime("%Y%m%d"), errors="coerce"
+    ).fillna(0).to_numpy(dtype=np.int64)
     out = np.zeros(len(index), dtype=bool)
     for code in pd.unique(codes):
         periods = st_periods.get(str(code), [])

@@ -73,7 +73,8 @@ def load_queue_factor(name: str, mining_dir: Optional[str | Path] = None) -> Opt
         兼容 factor_screen 的因子定义字典；未找到返回 None。
     说明:
         必须保留 mining_meta、parameters 与 label_horizon，避免 20 日慢变量
-        进入深评后被静默按 5 日标签重算。
+        进入深评后被静默按 5 日标签重算；同时保留预评估 expected_direction，
+        供组合净边际门按元数据确定方向。
     """
     base = Path(mining_dir) if mining_dir is not None else (_project_root() / "factor_data" / "mining")
     for filename, strategy_name in (("mining_queue.yaml", "mining_queue"),
@@ -96,9 +97,15 @@ def load_queue_factor(name: str, mining_dir: Optional[str | Path] = None) -> Opt
             meta = fd.get("mining_meta") or {}
             params = fd.get("parameters") or {}
             try:
-                horizon = int(meta.get("label_horizon") or params.get("label_horizon") or 5)
+                horizon = int(
+                    fd.get("label_horizon")
+                    or meta.get("label_horizon")
+                    or params.get("label_horizon")
+                    or 5
+                )
             except (TypeError, ValueError):
                 horizon = 5
+            logic = dict(fd.get("logic") or {})
             return {
                 "name": name,
                 "expr": str(expr),
@@ -108,6 +115,15 @@ def load_queue_factor(name: str, mining_dir: Optional[str | Path] = None) -> Opt
                 "sub_category": fd.get("sub_category", ""),
                 "meaning": fd.get("meaning", ""),
                 "_source_file": "",
+                "logic": logic,
+                "direction": fd.get("direction") or "",
+                "expected_direction": (
+                    fd.get("expected_direction")
+                    or logic.get("expected_direction")
+                    or meta.get("expected_direction")
+                    or meta.get("direction")
+                    or ""
+                ),
                 "mining_meta": dict(meta),
                 "parameters": dict(params),
                 "label_horizon": horizon,
@@ -291,6 +307,8 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
     出参:
         YAML 条目列表
     """
+    from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
     entries: List[Dict] = []
     for it in items:
         node: G.Node = it["node"]
@@ -302,6 +320,7 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
         fam = family or infer_family(node)
         label_horizon = int(it.get("horizon") or 5)
         horizon_profile = it.get("horizon_profile") or {}
+        expected_direction = _factor_direction_metadata(it)
         suggested_rebalance = (
             horizon_profile.get("suggested_rebalance_days") or label_horizon
         )
@@ -338,18 +357,20 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             mining_meta["experiment_identity"] = dict(it["experiment_identity"])
         if horizon_profile:
             mining_meta["horizon_profile"] = horizon_profile
+        logic = {
+            "return_source": _guess_return_source(node),
+            # 自动生成的候选没有真实经济学假设，如实标注，等人工转正时补
+            "theory": f"自动挖掘候选（{engine} 生成，待人工补经济含义）",
+        }
+        if expected_direction is not None:
+            logic["expected_direction"] = expected_direction
         entries.append({
             "name": name_for(fp),
             "version": "0.1-auto",
             "category": f"自动挖掘-{fam}",
             "sub_category": f"mining_{engine}",
             "expression": {"qlib": expr},
-            "logic": {
-                "return_source": _guess_return_source(node),
-                # 自动生成的候选没有真实经济学假设，如实标注，等人工转正时补
-                "theory": f"自动挖掘候选（{engine} 生成，待人工补经济含义）",
-                "expected_direction": "positive" if (icir or 0) >= 0 else "negative",
-            },
+            "logic": logic,
             "parameters": params,
             "data_source": "qlib",
             "meaning": f"自动生成表达式：{expr}",
@@ -449,6 +470,17 @@ def upsert_admitted(entries: Sequence[Dict], path: Optional[str] = None,
         幂等：同 fingerprint 已存在时只更新状态与证据，不重复追加。
         已存在且 status 为 retired 的，除非本次显式传 status="admitted"，否则不回滚。
     """
+    from qlworks.evaluation.factor_stats import _factor_direction_metadata
+
+    if str(status or "").strip().lower() in ("admitted", "admit"):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if _factor_direction_metadata(entry) is None:
+                raise ValueError(
+                    "归档 admitted 条目缺少合法预评估方向: "
+                    + str(entry.get("name") or "<unknown>")
+                )
     p = _admitted_path(path)
     catalog_root = _catalog_root_for_admitted(path)
     if catalog_root is not None:
@@ -509,6 +541,13 @@ def upsert_admitted(entries: Sequence[Dict], path: Optional[str] = None,
             by_fp[fp] = len(data["factors"]) - 1
             added += 1
 
+    for factor in data["factors"]:
+        if str(factor.get("status") or "").strip().lower() in ("admitted", "admit"):
+            if _factor_direction_metadata(factor) is None:
+                raise ValueError(
+                    "归档 admitted 条目缺少合法预评估方向: "
+                    + str(factor.get("name") or "<unknown>")
+                )
     _atomic_write_text(p, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     print(f"[admitted] 新增 {added} 条，更新 {updated} 条，当前共 {len(data['factors'])} 条 → {p}")
     return str(p)

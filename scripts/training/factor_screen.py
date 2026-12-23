@@ -122,6 +122,7 @@ from qlworks.evaluation.factor_stats import (
     build_admission_window as _build_admission_window,
     build_factor_horizon_profile as _build_factor_horizon_profile,
     prime_series_cache_from_frame as _fs_prime_series_cache,
+    _factor_direction_metadata,
 )
 from qlworks.evaluation.weekly_ic import (
     WEEKLY_IC_VERSION,
@@ -354,6 +355,52 @@ CONFIG = {
 # [家族因子加载] 直接按 family 读 factor_library yaml（不经过 category 分组）
 # ==============================================================================
 
+def _factor_metadata_fields(fd: dict) -> dict:
+    """提取因子定义中评估前已存在的方向、周期与挖掘元数据。
+
+    入参:
+        fd: 因子库或队列 YAML 条目。
+    出参:
+        含 logic、direction、expected_direction、mining_meta、parameters、
+        label_horizon 的字典；缺失字段保留空值，不根据评估结果补方向。
+    边界:
+        仅做字段承接，不修改原始表达式或校验方向语义；方向合法性由准入
+        组合门统一 fail-closed。
+    异常:
+        字段不是字典时按空字典处理，不抛出。
+    注意:
+        该函数用于生产收集链，防止因子经 --family 或全量扫描时丢失方向元数据。
+    """
+    logic = dict(fd.get("logic") or {}) if isinstance(fd.get("logic"), dict) else {}
+    mining_meta = (
+        dict(fd.get("mining_meta") or {})
+        if isinstance(fd.get("mining_meta"), dict) else {}
+    )
+    parameters = (
+        dict(fd.get("parameters") or {})
+        if isinstance(fd.get("parameters"), dict) else {}
+    )
+    expected_direction = (
+        fd.get("expected_direction")
+        or logic.get("expected_direction")
+        or mining_meta.get("expected_direction")
+        or mining_meta.get("direction")
+        or ""
+    )
+    return {
+        "logic": logic,
+        "direction": fd.get("direction") or "",
+        "expected_direction": expected_direction,
+        "mining_meta": mining_meta,
+        "parameters": parameters,
+        "label_horizon": (
+            fd.get("label_horizon")
+            or mining_meta.get("label_horizon")
+            or parameters.get("label_horizon")
+        ),
+    }
+
+
 def load_family_factors(family: str) -> list[dict]:
     """加载指定家族的因子定义列表。
 
@@ -385,8 +432,47 @@ def load_family_factors(family: str) -> list[dict]:
             "category": factor.get("category", ""),
             "source_file": fname,
             "meaning": factor.get("meaning", ""),
+            **_factor_metadata_fields(factor),
         })
     return out
+
+
+def _load_admission_raw_label_frame(
+    label_expr: str,
+    label_name: str,
+    instruments: str,
+    qlib_data_dir: Path,
+    start: str,
+    end: str,
+    horizon: int,
+):
+    """加载准入组合使用的原始 forward_returns。
+
+    入参:
+        label_expr/label_name: 按持有期构造的标签表达式与列名。
+        instruments/qlib_data_dir/start/end/horizon: 股票池、数据根、窗口与周期。
+    出参:
+        原始 forward return Series；加载失败返回 None 并由准入 fail-closed。
+    边界:
+        不做中性化，也不应用 ST/IPO/退市资格或未来一字板/跳空执行过滤；
+        执行约束统一在 T+1 开盘交易层按执行日判断。
+    异常:
+        底层加载异常由 factor_stats.load_label_frame 捕获并返回 None。
+    注意:
+        该入口专供 return_frame，不得与中性化 IC 标签混用。
+    """
+    return _fs_load_label_frame(
+        label_expr,
+        label_name,
+        instruments,
+        qlib_data_dir,
+        start,
+        end,
+        horizon=horizon,
+        neutralize=False,
+        apply_eligibility_filter=False,
+        apply_execution_filter=False,
+    )
 
 
 # ==============================================================================
@@ -1243,8 +1329,7 @@ def _find_factor_in_library(m, name, mining_dir=None):
                             "sub_category": fd.get("sub_category", ""),
                             "meaning": fd.get("meaning", ""),
                             "_source_file": fd.get("_source_file", ""),
-                            "mining_meta": fd.get("mining_meta") or {},
-                            "parameters": fd.get("parameters") or {},
+                            **_factor_metadata_fields(fd),
                             "label_horizon": _deep_eval.factor_label_horizon(fd)}
         except Exception:
             pass
@@ -1491,11 +1576,19 @@ def _run_deep_eval_mode(args, cfg):
                 duckdb_expr = str(expr.get("duckdb", ""))
                 expr = str(expr.get("qlib", str(expr)))
             # 类别口径统一：category=家族名；sub_category=YAML 中文子类；_source_file=家族文件 stem
-            factors.append({"name": fd["name"], "expr": str(expr),
-                            "duckdb_expr": duckdb_expr, "category": args.family,
-                            "sub_category": fd.get("category", ""),
-                            "meaning": fd.get("meaning", ""),
-                            "_source_file": fd.get("source_file", "")})
+            factor_info = dict(fd)
+            factor_info.pop("expression", None)
+            factor_info.pop("source_file", None)
+            factor_info.update({
+                "name": fd["name"],
+                "expr": str(expr),
+                "duckdb_expr": duckdb_expr,
+                "category": args.family,
+                "sub_category": fd.get("category", ""),
+                "meaning": fd.get("meaning", ""),
+                "_source_file": fd.get("source_file", ""),
+            })
+            factors.append(factor_info)
     else:
         for s in [s for s in m.list_strategies() if "dictionary" not in s]:
             try:
@@ -1509,11 +1602,19 @@ def _run_deep_eval_mode(args, cfg):
                     if isinstance(expr, dict):
                         duckdb_expr = str(expr.get("duckdb", ""))
                         expr = str(expr.get("qlib", str(expr)))
-                    factors.append({"name": name, "expr": str(expr),
-                                    "duckdb_expr": duckdb_expr, "category": s,
-                                    "sub_category": fd.get("sub_category", ""),
-                                    "meaning": fd.get("meaning", ""),
-                                    "_source_file": fd.get("_source_file", "")})
+                    factor_info = dict(fd)
+                    factor_info.pop("expression", None)
+                    factor_info.update({
+                        "name": name,
+                        "expr": str(expr),
+                        "duckdb_expr": duckdb_expr,
+                        "category": s,
+                        "sub_category": fd.get("sub_category", ""),
+                        "meaning": fd.get("meaning", ""),
+                        "_source_file": fd.get("_source_file", ""),
+                        **_factor_metadata_fields(fd),
+                    })
+                    factors.append(factor_info)
             except Exception:
                 pass
 
@@ -1722,6 +1823,7 @@ def _run_deep_eval_mode(args, cfg):
             "icir_improve_min": float(ICIR_IMPROVE_MIN),
             "cost_bps": tuple(COST_BPS),
             "min_net_long_short": float(MIN_NET_LONG_SHORT),
+            "require_portfolio_net_marginal": True,
             "require_walk_forward": bool(REQUIRE_WALK_FORWARD),
             "min_wf_icir": 0.5,
             "min_wf_direction_match": 0.55,
@@ -1735,6 +1837,7 @@ def _run_deep_eval_mode(args, cfg):
         # 准入窗口标签（严格早于 ADMISSION_CUTOFF_DATE；20 日等慢周期使用更长前置窗口）
         label_frames: dict[tuple[int, str, str], object] = {}
         raw_label_frames: dict[tuple[int, str, str], object] = {}
+        portfolio_contexts: dict[tuple[int, str, str], object] = {}
         warehouse_series_cache: dict = {}
         admission_store = _FactorStore(_DEFAULT_CONFIG)
 
@@ -1790,12 +1893,49 @@ def _run_deep_eval_mode(args, cfg):
             key = (h, str(win["corr_start"])[:10], str(win["corr_end"])[:10])
             if key not in raw_label_frames:
                 lexpr, lname = _deep_eval.build_label_spec(h)
-                raw_label_frames[key] = _fs_load_label_frame(
-                    lexpr, lname, cfg["instruments"],
-                    QLIB_DATA_DIR, win["corr_start"], win["corr_end"],
-                    horizon=h, neutralize=False,
+                raw_label_frames[key] = _load_admission_raw_label_frame(
+                    lexpr,
+                    lname,
+                    cfg["instruments"],
+                    QLIB_DATA_DIR,
+                    win["corr_start"],
+                    win["corr_end"],
+                    h,
                 )
             return raw_label_frames[key]
+
+        def _admission_portfolio_context(horizon: int, window: dict | None = None):
+            """按准入窗口缓存可实施组合评估的市场上下文。
+
+            入参:
+                horizon: 因子持有交易日数。
+                window: 可选准入窗口；缺省按持有期构造。
+            出参:
+                含 industry/volume/change_pct/amount 的面板；数据缺失返回 None，
+                由组合净边际门 fail-closed。
+            边界:
+                不覆盖原始标签，不读取生产候选池；仅复用深评辅助字段加载。
+            异常:
+                字段加载异常由 deep_eval 记录并返回缺失列，由门禁判定拒绝。
+            注意:
+                资格与执行掩码仍由 build_ashare_mask 在组合模拟器内统一执行。
+            """
+            h = max(int(horizon or 5), 1)
+            win = window or _admission_window_for(h)
+            key = (h, str(win["corr_start"])[:10], str(win["corr_end"])[:10])
+            if key not in portfolio_contexts:
+                raw = _admission_raw_label_frame(h, win)
+                if raw is None or raw.empty:
+                    portfolio_contexts[key] = None
+                else:
+                    portfolio_contexts[key] = _deep_eval.load_portfolio_context(
+                        raw.index,
+                        win["corr_start"],
+                        win["corr_end"],
+                        QLIB_DATA_DIR,
+                        log,
+                    )
+            return portfolio_contexts[key]
 
         # ── [seed-quota] 首批建池种子配额（机构 seed alpha 策略）──
         # 仅当候选池为空（种子阶段）且启用配额时生效：每家族最多 N 个、按 |ICIR_NW| 降序截断，
@@ -2017,10 +2157,13 @@ def _run_deep_eval_mode(args, cfg):
                 _factor_name=name,
                 _factor_horizon=factor_horizon,
                 _profile_win=profile_win,
-                _ic_mean=ic_mean,
+                _factor_info=factor_info,
             ) -> dict:
                 """仅在四关通过后计算多周期画像，避免拒绝候选加载五套标签。"""
                 try:
+                    metadata_direction = _factor_direction_metadata(_factor_info)
+                    if metadata_direction is None:
+                        raise ValueError("缺少合法预评估方向元数据")
                     profile_labels = {
                         h: _admission_label_frame(h, _profile_win)
                         for h in HORIZON_SCAN
@@ -2032,7 +2175,7 @@ def _run_deep_eval_mode(args, cfg):
                         horizons=HORIZON_SCAN,
                         start=_profile_win["corr_start"],
                         end=_profile_win["corr_end"],
-                        direction="positive" if (_ic_mean or 0) >= 0 else "negative",
+                        direction=metadata_direction,
                         series_cache=warehouse_series_cache,
                     )
                 except Exception as exc:
@@ -2062,6 +2205,8 @@ def _run_deep_eval_mode(args, cfg):
                 name, factor_info, tier, ic_mean, icir_nw,
                 label_frame=_admission_label_frame(factor_horizon), eval_tags=eval_tags,
                 return_frame=_admission_raw_label_frame(factor_horizon),
+                portfolio_panel=_admission_portfolio_context(factor_horizon),
+                qlib_data_dir=QLIB_DATA_DIR,
                 walk_forward=((r.get("result") or {}).get("walk_forward")),
                 label_horizon=factor_horizon,
                 admission_window=_admission_window_for(factor_horizon),
@@ -2341,11 +2486,16 @@ def _archive_admitted(rec, name: str) -> None:
         icir_nw = float(rec.get("icir_nw")) if rec.get("icir_nw") is not None else None
         result = rec.get("result") or {}
         mining_meta = info.get("mining_meta") or {}
+        expected_direction = _factor_direction_metadata(info)
+        if expected_direction is None:
+            print(f"  [入池存档] {name} 缺少合法预评估方向，跳过存档")
+            return
         items = [{"fingerprint": fp, "node": node,
                   "ic": ic_mean, "icir": icir_nw,
                   "coverage": 1.0, "win_rate": 0.5,
                   "horizon": horizon,
                   "horizon_profile": horizon_profile,
+                  "expected_direction": expected_direction,
                   "panel_version": mining_meta.get("panel_version"),
                   "label_version": (
                       mining_meta.get("label_version") or f"LABEL_{horizon}D"

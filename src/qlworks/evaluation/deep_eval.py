@@ -526,7 +526,8 @@ def _load_aux_frame(index: pd.Index, start_time, end_time,
         start_time/end_time: 评估区间。
         qlib_data_dir: Qlib 数据目录。
     出参:
-        含 circ_mv、sw_l1、volume、change_pct 的 DataFrame（按需尽力加载）。
+        含 circ_mv、sw_l1、volume、amount、change_pct、entry_gap 的 DataFrame
+        （按需尽力加载）。
     说明:
         同一 horizon 的所有因子共享同一份标签索引，因此只加载一次，避免
         N 个因子重复拉取 Qlib / ClickHouse 暴露字段。
@@ -549,7 +550,12 @@ def _load_aux_frame(index: pd.Index, start_time, end_time,
         instruments = index.get_level_values("instrument").unique().tolist()
         extra = _D.features(
             instruments,
-            ["$volume", "Ref($close, 1) / $close - 1"],
+            [
+                "$volume",
+                "$amount",
+                "$close / Ref($close, 1) - 1",
+                "Ref($open, -1) / $close - 1",
+            ],
             str(start_time)[:10],
             str(end_time)[:10],
         )
@@ -558,18 +564,70 @@ def _load_aux_frame(index: pd.Index, start_time, end_time,
                 extra.columns = extra.columns.droplevel(1)
             extra = extra.rename(columns={
                 "$volume": "volume",
-                "Ref($close, 1) / $close - 1": "change_pct",
+                "$amount": "amount",
+                "$close / Ref($close, 1) - 1": "change_pct",
+                "Ref($open, -1) / $close - 1": "entry_gap",
             })
             if extra.index.names != base.index.names:
                 extra = extra.swaplevel()
             extra = extra.reindex(base.index)
-            for col in ("volume", "change_pct"):
+            for col in (
+                "volume", "amount", "change_pct", "entry_gap",
+            ):
                 if col in extra.columns:
                     base[col] = extra[col]
     except Exception as exc:
         if log:
-            log.warning(f"[数据质量] volume/change_pct 批量加载失败: {exc}")
+            log.warning(f"[数据质量] 执行/质量辅助字段批量加载失败: {exc}")
     return base
+
+
+def load_portfolio_context(
+    index: pd.Index,
+    start_time,
+    end_time,
+    qlib_data_dir: Path,
+    log: Optional[logging.Logger] = None,
+) -> Optional[pd.DataFrame]:
+    """加载可实施组合净边际评估所需市场上下文。
+
+    入参:
+        index: 准入原始标签索引，须为 (instrument, datetime) MultiIndex。
+        start_time/end_time: 与准入窗口一致的起止日期。
+        qlib_data_dir: Qlib 数据目录，供辅助字段和共享资格掩码读取。
+        log: 可选日志器。
+    出参:
+        含 industry/volume/change_pct/amount/entry_gap 的面板；辅助数据全缺失
+        时返回 None。
+    边界:
+        本函数只加载市场字段，不判断资格；最终 ST、IPO、退市、停牌及涨跌停
+        约束由共享 build_ashare_mask 在组合模拟器中统一执行。
+    异常:
+        辅助字段加载异常由 _load_aux_frame 内部记录并返回空列，由净边际门
+        fail-closed 处理，不在本函数伪造默认状态。
+    注意:
+        amount 缺失时保留 NaN；普通净边际门不依赖资金参与率，提供 aum 与
+        max_participation 时才要求 amount 覆盖有效。entry_gap 是信号日 T 对齐的
+        T+1 开盘跳空，供共享掩码判断开盘涨跌停；不加载 T+1 收盘高低点等未来字段。
+    """
+    aux = _load_aux_frame(index, start_time, end_time, qlib_data_dir, log)
+    if aux is None or aux.empty:
+        return None
+    context = pd.DataFrame(index=index)
+    if "sw_l1" in aux.columns:
+        context["industry"] = (
+            aux["sw_l1"].reindex(index).fillna("Unknown").astype(str)
+        )
+    else:
+        context["industry"] = "Unknown"
+    for col in ("volume", "change_pct", "amount", "entry_gap"):
+        if col in aux.columns:
+            context[col] = pd.to_numeric(
+                aux[col].reindex(index), errors="coerce"
+            ).astype(float)
+        else:
+            context[col] = float("nan")
+    return context
 
 
 def evaluate_factor_list(
