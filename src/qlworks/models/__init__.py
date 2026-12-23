@@ -19,6 +19,7 @@ from .training import (
 )
 from .tuning import tune_lgbm_hyperparameters
 from .attribution import factor_attribution
+from .evaluation import evaluate_prediction_frame, select_top_instruments
 
 __all__ = [
     "FeatureSelectionResult",
@@ -39,4 +40,6 @@ __all__ = [
     "predict_ensemble_models",
     "tune_lgbm_hyperparameters",
     "factor_attribution",
+    "select_top_instruments",
+    "evaluate_prediction_frame",
 ]

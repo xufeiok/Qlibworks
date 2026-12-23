@@ -45,3 +45,7 @@ target-version = "py38"
 select = ["E", "F", "B", "I", "UP", "S", "NPY", "PD"]
 ignore = ["E501"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+

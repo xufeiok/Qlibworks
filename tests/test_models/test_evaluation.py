@@ -12,7 +12,7 @@ def test_select_top_instruments():
     s = pd.Series([0.1, 0.5, 0.3, 0.2, 0.6, 0.4], index=idx)
     top = select_top_instruments(s, top_k=2)
     assert len(top) == 2
-    assert all(len(v) <= 2 for v in top.values)
+    assert all(len(v) <= 2 for v in top.values())
 
 
 def test_evaluate_prediction_frame():

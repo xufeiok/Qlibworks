@@ -133,82 +133,76 @@ class TestDataset(unittest.TestCase):
         self.assertEqual(result.iloc[0][("feature", "f3")], 2.5)
         self.assertNotIn("f3", cache.qlib_feature_expr_map)
 
-    def test_build_static_warehouse_frame_avoids_full_dataframe_sort(self):
-        idx = pd.MultiIndex.from_tuples(
-            [
-                ("000002.SZ", pd.Timestamp("2020-01-02")),
-                ("000001.SZ", pd.Timestamp("2020-01-01")),
-                ("000001.SZ", pd.Timestamp("2020-01-02")),
-            ],
-            names=["instrument", "datetime"],
-        )
-        loaded_factors = {
-            "f1": pd.Series([3.0, 1.0, 2.0], index=idx),
-            "f2": pd.Series([30.0, 10.0, 20.0], index=idx),
+    def test_build_static_warehouse_frame_preserves_lazy_meta_without_sorting(self):
+        meta = {
+            "f1": {
+                "files": ["f1.parquet"],
+                "has_value_col": True,
+                "value_col_name": "value",
+            },
         }
-
-        original_sort_index = pd.DataFrame.sort_index
 
         def guarded_sort_index(self, *args, **kwargs):
             raise AssertionError("不应对整张 warehouse_df 执行 DataFrame.sort_index()")
 
         with patch.object(pd.DataFrame, "sort_index", new=guarded_sort_index):
-            result = _build_static_warehouse_frame(
-                loaded_factors,
-                start_time="2020-01-01",
-                end_time="2020-01-02",
+            result, meta_out = _build_static_warehouse_frame(
+                meta,
+                start_time="2020-01-01", end_time="2020-01-02",
                 instruments=["000001.SZ", "000002.SZ"],
+            )
+
+        self.assertTrue(result.empty)
+        self.assertEqual(meta_out, meta)
+
+    def test_lazy_warehouse_loading_filters_date_and_instruments(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "f1.parquet"
+            pd.DataFrame({
+                "instrument": ["000001.SZ", "000001.SZ", "000002.SZ", "000003.SZ"],
+                "datetime": pd.to_datetime([
+                    "2020-01-01", "2020-01-02", "2020-01-02", "2020-01-03"
+                ]),
+                "value": [1.0, 2.0, 3.0, 4.0],
+            }).to_parquet(path, index=False)
+            meta = {
+                "f1": {
+                    "files": [str(path)],
+                    "has_value_col": True,
+                    "value_col_name": "value",
+                },
+            }
+            cache = CustomFeatureCache(
+                warehouse_df=pd.DataFrame(),
+                qlib_feature_expr_map={},
+                label_exprs=[],
+                label_names=[],
+                freq="day",
+                feature_order=["f1"],
+                resolved_instruments=["000001.SZ", "000002.SZ"],
+                factor_parquet_meta=meta,
+            )
+            result = cache.get_warehouse_df(
+                ["f1"], start_time="2020-01-02", end_time="2020-01-02"
             )
 
         expected_index = pd.MultiIndex.from_tuples(
             [
-                (pd.Timestamp("2020-01-01"), "000001.sz"),
-                (pd.Timestamp("2020-01-02"), "000001.sz"),
-                (pd.Timestamp("2020-01-02"), "000002.sz"),
-            ],
-            names=["datetime", "instrument"],
-        )
-
-        self.assertTrue(result.index.equals(expected_index))
-        self.assertEqual(result.loc[(pd.Timestamp("2020-01-02"), "000002.sz"), ("feature", "f1")], 3.0)
-
-    def test_build_static_warehouse_frame_filters_date_and_instruments(self):
-        idx = pd.MultiIndex.from_tuples(
-            [
-                ("000001.SZ", pd.Timestamp("2020-01-01")),
-                ("000001.SZ", pd.Timestamp("2020-01-02")),
-                ("000002.SZ", pd.Timestamp("2020-01-02")),
-                ("000003.SZ", pd.Timestamp("2020-01-03")),
+                ("000001.sz", pd.Timestamp("2020-01-02")),
+                ("000002.sz", pd.Timestamp("2020-01-02")),
             ],
             names=["instrument", "datetime"],
         )
-        loaded_factors = {
-            "f1": pd.Series([1.0, 2.0, 3.0, 4.0], index=idx),
-            "f2": pd.Series([10.0, 20.0, 30.0, 40.0], index=idx),
-        }
-
-        result = _build_static_warehouse_frame(
-            loaded_factors,
-            start_time="2020-01-02",
-            end_time="2020-01-02",
-            instruments=["000001.SZ", "000002.SZ"],
-        )
-
-        expected_index = pd.MultiIndex.from_tuples(
-            [
-                (pd.Timestamp("2020-01-02"), "000001.sz"),
-                (pd.Timestamp("2020-01-02"), "000002.sz"),
-            ],
-            names=["datetime", "instrument"],
-        )
         expected_columns = pd.MultiIndex.from_tuples(
-            [("feature", "f1"), ("feature", "f2")]
+            [("feature", "f1")]
         )
 
         self.assertTrue(result.index.equals(expected_index))
         self.assertTrue(result.columns.equals(expected_columns))
-        self.assertEqual(result.loc[(pd.Timestamp("2020-01-02"), "000001.sz"), ("feature", "f1")], 2.0)
-        self.assertEqual(result.loc[(pd.Timestamp("2020-01-02"), "000002.sz"), ("feature", "f2")], 30.0)
+        self.assertEqual(
+            result.loc[("000001.sz", pd.Timestamp("2020-01-02")), ("feature", "f1")],
+            2.0,
+        )
 
     def test_slice_feature_cache_filters_columns_and_date_range(self):
         idx = pd.MultiIndex.from_tuples(
@@ -402,8 +396,8 @@ class TestDataset(unittest.TestCase):
             model_type="linear",
             normalize_features=True,
         )
-        self.assertEqual(infer_linear[0]["class"], "RobustZScoreNorm")
-        self.assertEqual(learn_linear[1]["class"], "RobustZScoreNorm")
+        self.assertEqual(infer_linear[0]["class"], "CSQuantileGaussNorm")
+        self.assertEqual(learn_linear[1]["class"], "CSQuantileGaussNorm")
 
     def test_build_processors_linear_renormalizes_after_feature_neutralize(self):
         infer_processors, learn_processors = _build_processors(
@@ -414,11 +408,12 @@ class TestDataset(unittest.TestCase):
         )
         self.assertEqual(
             [p["class"] for p in infer_processors],
-            ["RobustZScoreNorm", "Fillna", "CSNeutralize", "RobustZScoreNorm", "Fillna"],
+            ["CSQuantileGaussNorm", "Fillna", "CSNeutralize", "CSQuantileGaussNorm", "Fillna"],
         )
         self.assertEqual(
             [p["class"] for p in learn_processors],
-            ["DropnaLabel", "RobustZScoreNorm", "Fillna", "CSNeutralize", "RobustZScoreNorm", "Fillna"],
+            ["DropnaLabel", "CSQuantileGaussNorm", "Fillna", "CSNeutralize",
+             "CSQuantileGaussNorm", "Fillna"],
         )
 
     def test_build_processors_tree_does_not_renormalize_after_feature_neutralize_by_default(self):

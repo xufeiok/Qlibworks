@@ -51,9 +51,11 @@ def test_catalog_monitor_statuses_are_point_in_time(tmp_path):
             "_meta": {"version": "2.0", "set_version": "v1"},
             "factors": [
                 {"name": "F_A", "category": "quality", "status": "admitted",
-                 "direction": "positive"},
+                 "direction": "positive", "expected_direction": "positive",
+                 "direction_source": "unknown_backfill"},
                 {"name": "F_W", "category": "quality", "status": "admitted",
-                 "direction": "positive"},
+                 "direction": "positive", "expected_direction": "positive",
+                 "direction_source": "unknown_backfill"},
             ],
             "watchlist": [], "rejected": [], "retired": [],
         })
@@ -95,9 +97,11 @@ def test_resolve_factor_set_applies_active_watch_policy(tmp_path):
             "_meta": {"version": "2.0", "set_version": "v1"},
             "factors": [
                 {"name": "F_ACTIVE", "category": "quality", "status": "admitted",
-                 "direction": "positive"},
+                 "direction": "positive", "expected_direction": "positive",
+                 "direction_source": "unknown_backfill"},
                 {"name": "F_WATCH", "category": "quality", "status": "admitted",
-                 "direction": "positive"},
+                 "direction": "positive", "expected_direction": "positive",
+                 "direction_source": "unknown_backfill"},
             ],
             "watchlist": [], "rejected": [], "retired": [],
         })
