@@ -3,32 +3,32 @@
   "generated_at": "2026-12-23T16:06:55",
   "admission_cutoff_date": "2023-01-01",
   "source_paths": {
-    "candidate_pool": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\registry\\candidate_pool.json",
-    "warehouse": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\warehouse",
-    "qlib_data": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\qlib_data"
+    "candidate_pool": "factor_data/registry/candidate_pool.json",
+    "warehouse": "factor_data/warehouse",
+    "qlib_data": "qlib_data"
   },
   "source_inventory": {
     "candidate_pool": {
-      "path": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\registry\\candidate_pool.json",
+      "path": "factor_data/registry/candidate_pool.json",
       "size_bytes": 104711,
       "set_version": "v39",
       "updated_at": "2026-12-22T10:49:53"
     },
     "warehouse": {
-      "path": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\warehouse",
+      "path": "factor_data/warehouse",
       "candidate_count": 13,
       "present_count": 13,
       "missing": []
     },
     "qlib_data": {
-      "path": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\qlib_data",
+      "path": "qlib_data",
       "calendar_first_date": "2010-01-04",
       "calendar_last_date": "2026-12-11",
       "calendar_rows": 4114,
       "main_board_instruments": 3489
     },
     "deep_eval_cache": {
-      "path": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\mining\\cache\\deep_eval",
+      "path": "factor_data/mining/cache/deep_eval",
       "files": [
         {
           "name": "deep_aux_h20_3f0caf1b57e5d0354eb2.parquet",
@@ -134,7 +134,7 @@
       "note": "仅审计既有深评缓存；缺 entry_gap/amount 时由只读 Qlib 字段补足"
     },
     "trials_db": {
-      "path": "C:\\Users\\Administrator\\orca\\workspaces\\Qlibworks\\factor-research\\factor_data\\mining\\trials.db",
+      "path": "factor_data/mining/trials.db",
       "factor_assets_rows": 81,
       "trials_rows": 18345,
       "catalog_runs_rows": 53,

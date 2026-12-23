@@ -54,8 +54,23 @@ _THRESHOLDS = {
 }
 
 
-def _read_admitted(path: Path) -> list:
-    """读入池存档，返回因子条目列表；文件缺失或损坏返回空列表。"""
+def _read_admitted(
+    path: Path, *, allow_catalog_fallback: bool = False
+) -> list:
+    """读入池存档，返回因子条目列表。
+
+    入参:
+        path: admitted 存档路径。
+        allow_catalog_fallback: 是否显式允许目录读取失败后回退 YAML。
+    出参:
+        有效因子条目列表；文件缺失返回空列表。
+    边界:
+        标准路径优先读统一资产目录；目录异常默认显式失败，禁止静默降级。
+    异常:
+        目录读取失败且未显式允许回退，或 YAML 解析失败时抛出 RuntimeError。
+    注意:
+        回退分支必须打印 WARNING，避免把降级结果误认为资产目录事实源。
+    """
     if path.resolve() == ADMIT_PATH.resolve():
         try:
             return [
@@ -63,14 +78,20 @@ def _read_admitted(path: Path) -> list:
                 if isinstance(f, dict) and f.get("name")
             ]
         except Exception as exc:
-            print(f"[对账] 统一资产目录读取失败（{exc}），回退 YAML 存档")
+            if not allow_catalog_fallback:
+                raise RuntimeError(
+                    f"统一资产目录读取失败，拒绝静默回退 YAML: {exc}"
+                ) from exc
+            print(
+                "[WARNING][对账] 显式允许统一资产目录读取失败回退 YAML 存档"
+                f"（{exc}）"
+            )
     if not path.exists():
         return []
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception as exc:
-        print(f"[对账] admitted 存档解析失败（{exc}），按空处理")
-        return []
+        raise RuntimeError(f"admitted 存档解析失败: {exc}") from exc
     return [f for f in (data.get("factors") or []) if isinstance(f, dict) and f.get("name")]
 
 
@@ -104,6 +125,12 @@ def _rebuild_entry(f: dict) -> dict | None:
             or meta.get("expected_direction")
             or ""
         ),
+        "direction_source": (
+            f.get("direction_source")
+            or (f.get("logic") or {}).get("direction_source")
+            or meta.get("direction_source")
+            or "unknown_backfill"
+        ),
         "mining_meta": dict(meta),
     }
     tier = ev.get("tier") or "satellite"
@@ -126,9 +153,17 @@ def _rebuild_entry(f: dict) -> dict | None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="候选池断链对账（幂等）")
     ap.add_argument("--apply", action="store_true", help="实际写回；缺省只打印差异")
+    ap.add_argument(
+        "--allow-catalog-fallback",
+        action="store_true",
+        help="显式允许统一资产目录读取失败时回退 YAML 并打印 WARNING",
+    )
     args = ap.parse_args(argv)
 
-    admitted = _read_admitted(ADMIT_PATH)
+    admitted = _read_admitted(
+        ADMIT_PATH,
+        allow_catalog_fallback=bool(args.allow_catalog_fallback),
+    )
     pool = load_candidate_pool(POOL_PATH, _THRESHOLDS)
 
     in_factors = {str(f.get("name")) for f in (pool.get("factors") or []) if isinstance(f, dict)}

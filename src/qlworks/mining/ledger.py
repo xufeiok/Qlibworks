@@ -170,19 +170,35 @@ class Ledger:
     """试次账本。所有方法内部自行提交事务，适合脚本内反复调用。"""
 
     def __init__(self, db_path: Optional[str] = None):
-        """入参 db_path 为 None 时落到 factor_data/mining/trials.db。"""
+        """初始化账本连接。
+
+        入参: db_path 为 None 时落到 factor_data/mining/trials.db。
+        出参: 无；成功时建立 SQLite 连接并完成 schema 迁移。
+        边界: 同库 WAL 模式，busy_timeout=30s；多进程共享时仍应保持单写入者。
+        异常: 打开或初始化失败时关闭半开连接并抛出带路径的 RuntimeError。
+        注意: 失败不得回退到临时库或 YAML，避免静默丢失试次计数。
+        """
         if db_path is None:
             root = Path(__file__).resolve().parents[3]
             db_path = str(root / "factor_data" / "mining" / "trials.db")
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path), timeout=30.0)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=30000")
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(_SCHEMA)
-        self._migrate_schema()
-        self.conn.commit()
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self.path), timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(_SCHEMA)
+            self.conn = conn
+            self._migrate_schema()
+            self.conn.commit()
+        except sqlite3.Error as exc:
+            if conn is not None:
+                conn.close()
+            raise RuntimeError(
+                f"Ledger 数据库打开或初始化失败（{self.path}）: {exc}"
+            ) from exc
 
     def _migrate_schema(self) -> None:
         """兼容旧账本：补 horizon/version 列并回填历史口径。

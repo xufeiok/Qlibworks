@@ -31,29 +31,34 @@ def main(argv=None) -> int:
     parser.add_argument("--catalog-db", default=None, help="可选自定义 SQLite 路径")
     args = parser.parse_args(argv)
 
-    with FactorAssetCatalog(db_path=args.catalog_db, root=ROOT) as catalog:
-        if args.bootstrap or args.force_bootstrap:
-            counts = catalog.bootstrap_from_legacy(
-                ROOT, force=bool(args.force_bootstrap)
-            )
-            print(json.dumps({"bootstrap": counts}, ensure_ascii=False, indent=2))
-        else:
-            catalog.ensure_bootstrapped(ROOT)
+    try:
+        with FactorAssetCatalog(db_path=args.catalog_db, root=ROOT) as catalog:
+            if args.bootstrap or args.force_bootstrap:
+                counts = catalog.bootstrap_from_legacy(
+                    ROOT, force=bool(args.force_bootstrap)
+                )
+                print(json.dumps({"bootstrap": counts}, ensure_ascii=False, indent=2))
+            else:
+                catalog.ensure_bootstrapped(ROOT)
 
-        if args.sync_projections:
-            hashes = catalog.sync_projections(ROOT)
-            print(json.dumps({"projection_hashes": hashes}, ensure_ascii=False, indent=2))
+            if args.sync_projections:
+                hashes = catalog.sync_projections(ROOT)
+                print(json.dumps({"projection_hashes": hashes}, ensure_ascii=False, indent=2))
 
-        if args.lineage:
-            print(json.dumps(catalog.get_lineage(args.lineage), ensure_ascii=False, indent=2))
-            return 0
+            if args.lineage:
+                print(json.dumps(catalog.get_lineage(args.lineage), ensure_ascii=False, indent=2))
+                return 0
 
-        if args.verify or not args.bootstrap:
-            summary = catalog.summary()
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            if args.verify:
-                bad = [p for p in summary["projections"] if not p.get("in_sync")]
-                return 1 if bad else 0
+            if args.verify or not args.bootstrap:
+                summary = catalog.summary()
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                if args.verify:
+                    bad = [p for p in summary["projections"] if not p.get("in_sync")]
+                    return 1 if bad else 0
+    except Exception as exc:
+        raise RuntimeError(
+            f"统一资产目录操作失败（拒绝静默降级）: {exc}"
+        ) from exc
     return 0
 
 

@@ -8,10 +8,10 @@
 
 ## 数据源与截止日
 
-- 候选池：`C:\Users\Administrator\orca\workspaces\Qlibworks\factor-research\factor_data\registry\candidate_pool.json`，版本 `v39`，大小 104711 bytes
-- 因子仓库：`C:\Users\Administrator\orca\workspaces\Qlibworks\factor-research\factor_data\warehouse`，候选落盘 13/13
-- `trials.db`：`C:\Users\Administrator\orca\workspaces\Qlibworks\factor-research\factor_data\mining\trials.db`，factor_assets=81、trials=18345、catalog_runs=53、latest_data_cutoff=2025-12-31
-- 共享行情：`C:\Users\Administrator\orca\workspaces\Qlibworks\factor-research\qlib_data`，日历 2010-01-04 ~ 2026-12-11，主池证券 3489 只
+- 候选池：`factor_data/registry/candidate_pool.json`，版本 `v39`，大小 104711 bytes
+- 因子仓库：`factor_data/warehouse`，候选落盘 13/13
+- `trials.db`：`factor_data/mining/trials.db`，factor_assets=81、trials=18345、catalog_runs=53、latest_data_cutoff=2025-12-31
+- 共享行情：`qlib_data`，日历 2010-01-04 ~ 2026-12-11，主池证券 3489 只
 - 深评缓存：8 个 Parquet，字段集合含 `entry_gap=False`、`amount=False`；校准缺失字段由只读 Qlib bin 补足
 
 ## 候选池与样本量

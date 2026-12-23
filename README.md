@@ -74,6 +74,8 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
 
 - `mining_admitted.yaml` 会保留 `status: retired` 条目（例如 `M_D9D1045C`、`M_52ECEE13`），按 `status == admitted` 过滤才是当前入池数；不要把它的条目数当作入池数。
 - 干净清单与 active 版由统一资产目录 `factor_data/mining/trials.db` 的 `factor_assets` 生成，入池/退役后自动刷新。
+- **候选池方向溯源**：`candidate_pool.json` 的 `factors`（admitted）条目必须同时具备合法 `direction`、`expected_direction` 与 `direction_source`，且方向一致；缺字段或冲突在写入/导出前 fail-closed。合法来源为 `pre_evaluation_metadata`、`pre_evaluation_hypothesis` 与历史回填专用 `unknown_backfill`。当前 13 条历史记录的数据库中未保存原始来源标记，统一保守标为 `unknown_backfill`，未伪装为评估前假设。
+- **资产目录读取失败显式化**：`pool_reconcile.py` 默认在目录读取失败时显式报错，仅 `--allow-catalog-fallback` 才回退 YAML 并打印 WARNING；`audit_admitted_factors.py` 的目录读取/因子集刷新失败同样默认报错，仅显式开关允许 WARNING 续跑；`sync_asset_catalog.py` 不静默降级。
 
 ## 统计与审计口径
 
@@ -116,8 +118,10 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
 - **组合净边际默认值校准**：`scripts/research/calibrate_portfolio_net_marginal.py` 在
   `ADMISSION_CUTOFF_DATE` 前按 horizon purge 标签并对真实候选池执行时间分块审计，复用生产
   `evaluate_portfolio_net_marginal` 与资格/成本实现。最新摘要见
-  `docs/reports/portfolio_net_marginal_calibration.json` / `.md`；当前仅 8 个 5 日、5 个 20 日准入因子，
-  低于每 horizon 20 个的可信门槛，结论为 `insufficient_sample` 并保持现有保守默认值。
+  `docs/reports/portfolio_net_marginal_calibration.json` / `.md`；报告 `source_paths` 与
+  `source_inventory.path` 统一使用相对仓库根目录的 POSIX 路径（跨盘外部路径保留 POSIX 绝对路径）。
+  当前仅 8 个 5 日、5 个 20 日准入因子，低于每 horizon 20 个的可信门槛，结论为
+  `insufficient_sample` 并保持现有保守默认值。
 
 ## 测试
 

@@ -432,4 +432,40 @@ def test_run_calibration_positive_path_reports_blocks_and_keeps_small_sample(tmp
     assert report["defaults"]["changed"] == []
     assert report["source_inventory"]["candidate_pool"]["set_version"] == "2.0"
     assert report["source_inventory"]["qlib_data"]["calendar_rows"] == len(calendar)
+    assert report["source_paths"]["candidate_pool"] == (
+        "factor_data/registry/candidate_pool.json"
+    )
+    assert report["source_paths"]["warehouse"] == "factor_data/warehouse"
+    assert report["source_paths"]["qlib_data"] == "../qlib_data"
+    assert report["source_inventory"]["candidate_pool"]["path"] == (
+        "factor_data/registry/candidate_pool.json"
+    )
+    assert report["source_inventory"]["warehouse"]["path"] == "factor_data/warehouse"
+    assert report["source_inventory"]["qlib_data"]["path"] == "../qlib_data"
+    assert report["source_inventory"]["trials_db"]["path"] == (
+        "factor_data/mining/trials.db"
+    )
+    assert report["source_inventory"]["deep_eval_cache"]["path"] == (
+        "factor_data/mining/cache/deep_eval"
+    )
     assert "数据源与截止日" in pc.render_markdown(report)
+
+
+def test_committed_calibration_report_paths_are_relative_posix():
+    """仓库内校准报告不得泄漏绝对路径或 Windows 分隔符。"""
+    report_path = (
+        Path(__file__).resolve().parents[2]
+        / "docs"
+        / "reports"
+        / "portfolio_net_marginal_calibration.json"
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    paths = dict(report.get("source_paths") or {})
+    for key, value in (report.get("source_inventory") or {}).items():
+        if isinstance(value, dict) and isinstance(value.get("path"), str):
+            paths[f"source_inventory.{key}"] = value["path"]
+    assert paths
+    for key, value in paths.items():
+        assert "\\" not in value, key
+        assert not Path(value).is_absolute(), key
+        assert ":" not in value, key

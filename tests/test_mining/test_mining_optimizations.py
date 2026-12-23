@@ -973,3 +973,135 @@ def test_production_direction_chain_reaches_admission_and_archive(
     assert missing_entries == []
     assert skipped and "方向" in skipped[0]
     assert fs.admit_entry(name, {"category": "momentum_price"}, result, "satellite", 0.03, 1.2) is None
+
+
+def test_candidate_pool_direction_provenance_roundtrip_and_fail_closed(tmp_path):
+    """候选池必须保留方向溯源字段；admitted 缺字段时写入和导出均需失败。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+    from qlworks.evaluation.factor_stats import (
+        load_candidate_pool,
+        save_candidate_pool,
+    )
+
+    good = {
+        "name": "F_TRACE",
+        "category": "quality",
+        "status": "admitted",
+        "direction": "negative",
+        "expected_direction": "negative",
+        "direction_source": "unknown_backfill",
+        "tier": "satellite",
+    }
+    pool = {
+        "_meta": {"version": "2.0", "set_version": "v1"},
+        "factors": [good],
+        "watchlist": [],
+        "rejected": [],
+        "retired": [],
+    }
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        catalog.sync_candidate_pool(pool)
+        exported = catalog.export_candidate_pool({})
+    assert exported["factors"][0]["expected_direction"] == "negative"
+    assert exported["factors"][0]["direction_source"] == "unknown_backfill"
+
+    missing = dict(good, name="F_MISSING_TRACE")
+    missing.pop("expected_direction")
+    missing.pop("direction_source")
+    bad_pool = {**pool, "factors": [missing]}
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        with pytest.raises(ValueError, match="expected_direction|direction_source"):
+            catalog.sync_candidate_pool(bad_pool)
+        assert catalog.get_asset("F_MISSING_TRACE") is None
+
+    # 非标准路径同样 fail-closed，不得静默写出缺溯源字段的候选池。
+    direct_path = tmp_path / "candidate_pool.json"
+    with pytest.raises(ValueError, match="expected_direction|direction_source"):
+        save_candidate_pool(bad_pool, direct_path)
+    assert not direct_path.exists()
+
+    direct_path.write_text(
+        json.dumps(bad_pool, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expected_direction|direction_source"):
+        load_candidate_pool(direct_path, {})
+
+
+def test_asset_catalog_export_rejects_admitted_without_direction_provenance(tmp_path):
+    """资产目录导出候选池前必须校验 admitted 方向溯源，缺字段不得落盘。"""
+    from qlworks.asset_catalog import FactorAssetCatalog
+
+    with FactorAssetCatalog(root=tmp_path) as catalog:
+        catalog.sync_admitted_archive({
+            "strategy_name": "mining_admitted",
+            "factors": [{
+                "name": "M_ARCHIVE_ONLY",
+                "expression": {"qlib": "Mean($close, 5)"},
+                "logic": {"expected_direction": "positive"},
+                "mining_meta": {
+                    "fingerprint": "archiveonly000001",
+                    "label_horizon": 5,
+                },
+                "status": "admitted",
+            }],
+        })
+        with pytest.raises(ValueError, match="expected_direction|direction_source"):
+            catalog.export_candidate_pool({})
+
+
+def test_catalog_failures_in_reconcile_audit_and_sync_are_explicit(
+    tmp_path, monkeypatch, capsys
+):
+    """目录读取失败默认显式报错；仅显式开关允许 WARNING 回退。"""
+    reconcile = _load_script(
+        "test_pool_reconcile_failure", "scripts/mining/pool_reconcile.py"
+    )
+    admit_path = tmp_path / "mining_admitted.yaml"
+    admit_path.write_text(
+        yaml.safe_dump({
+            "strategy_name": "mining_admitted",
+            "factors": [{"name": "M_FALLBACK", "status": "admitted"}],
+        }, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reconcile, "ADMIT_PATH", admit_path)
+
+    def _boom():
+        raise RuntimeError("database disk I/O error")
+
+    monkeypatch.setattr(reconcile, "load_admitted", _boom)
+    with pytest.raises(RuntimeError, match="资产目录读取失败"):
+        reconcile._read_admitted(admit_path)
+    rows = reconcile._read_admitted(admit_path, allow_catalog_fallback=True)
+    assert [row["name"] for row in rows] == ["M_FALLBACK"]
+    assert "WARNING" in capsys.readouterr().out
+
+    audit = _load_script(
+        "test_audit_catalog_failure", "scripts/mining/audit_admitted_factors.py"
+    )
+
+    class _BrokenCatalog:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("database disk I/O error")
+
+    monkeypatch.setattr(audit, "FactorAssetCatalog", _BrokenCatalog)
+    with pytest.raises(RuntimeError, match="资产目录读取失败"):
+        audit.load_admitted_groups(tmp_path)
+
+    sync = _load_script(
+        "test_sync_catalog_failure", "scripts/mining/sync_asset_catalog.py"
+    )
+    monkeypatch.setattr(sync, "FactorAssetCatalog", _BrokenCatalog)
+    with pytest.raises(RuntimeError, match="资产目录"):
+        sync.main(["--verify"])
+
+
+def test_ledger_db_open_failure_is_explicit(tmp_path):
+    """Ledger 打开/初始化失败必须带路径显式报错，不得静默降级。"""
+    from qlworks.mining.ledger import Ledger
+
+    invalid_db = tmp_path / "trials.db"
+    invalid_db.mkdir()
+    with pytest.raises(RuntimeError, match="Ledger 数据库打开或初始化失败"):
+        Ledger(str(invalid_db))

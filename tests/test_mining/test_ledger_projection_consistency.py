@@ -47,6 +47,8 @@ def _pool_payload() -> dict:
         "factors": [
             {"name": "F_ADMIT", "category": "quality", "status": "admitted",
              "direction": "positive",
+             "expected_direction": "positive",
+             "direction_source": "pre_evaluation_metadata",
              "corr_check": {"passed": True}, "marginal_check": {"passed": True},
              "direction_check": {"passed": True}},
         ],

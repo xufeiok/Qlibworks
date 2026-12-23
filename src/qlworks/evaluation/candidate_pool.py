@@ -131,6 +131,9 @@ class CandidatePool:
                     json.dump(payload, f, ensure_ascii=False, indent=2)
 
     def _save(self, data: dict):
+        from .factor_stats import _validate_candidate_pool_directions
+
+        _validate_candidate_pool_directions(data)
         if self._uses_catalog():
             from .factor_stats import save_candidate_pool
 

@@ -997,6 +997,11 @@ class FactorAssetCatalog:
     ) -> None:
         """把候选池四个区段同步到资产目录。"""
         try:
+            from qlworks.evaluation.factor_stats import (
+                _validate_candidate_pool_directions,
+            )
+
+            _validate_candidate_pool_directions(pool)
             self._meta_set("candidate_pool_meta", pool.get("_meta") or {}, commit=False)
             if "version" in pool:
                 self._meta_set("candidate_pool_compat_version", pool.get("version"), commit=False)
@@ -1200,7 +1205,10 @@ class FactorAssetCatalog:
         return None
 
     def _candidate_entry(self, asset: dict, section: str) -> dict:
-        from qlworks.evaluation.factor_stats import _factor_direction_metadata
+        from qlworks.evaluation.factor_stats import (
+            _factor_direction_metadata,
+            _validate_admitted_direction_traceability,
+        )
 
         raw = self._entry_for(asset, (section, "factors"))
         admitted = asset.get("status") == "admitted" or section == "factors"
@@ -1211,11 +1219,22 @@ class FactorAssetCatalog:
         )
         if raw is not None:
             entry = dict(raw)
-            if admitted and not _has_direction_metadata(entry) and direction:
+            if admitted:
+                entry_direction, _ = _validate_admitted_direction_traceability(entry)
+                if entry_direction != direction:
+                    raise ValueError(
+                        "admitted 资产候选池方向与目录方向冲突: "
+                        + str(asset.get("name") or "")
+                    )
                 entry["direction"] = direction
                 entry["expected_direction"] = direction
-                entry["logic"] = {"expected_direction": direction}
             return entry
+        if admitted:
+            raise ValueError(
+                "admitted 资产缺少候选池方向溯源元数据"
+                "（expected_direction/direction_source）: "
+                + str(asset.get("name") or "")
+            )
         metrics = asset.get("metrics") or {}
         definition = asset.get("definition") or {}
         entry = {
@@ -1234,15 +1253,6 @@ class FactorAssetCatalog:
             "_metrics": metrics,
             "_screening": asset.get("evidence") or {},
         }
-        if admitted and direction:
-            entry["direction"] = direction
-            entry["expected_direction"] = direction
-            logic = (
-                dict(entry.get("logic"))
-                if isinstance(entry.get("logic"), dict) else {}
-            )
-            logic["expected_direction"] = direction
-            entry["logic"] = logic
         return entry
 
     def export_candidate_pool(self, thresholds: Optional[dict] = None) -> dict:

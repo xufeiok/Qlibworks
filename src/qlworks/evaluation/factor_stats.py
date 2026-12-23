@@ -166,6 +166,16 @@ def resolve_portfolio_gate_config(
 # 五大家族；其余归入 other
 FACTOR_FAMILIES = ("quality", "value", "momentum_price", "sentiment", "risk")
 
+# 候选池 admitted 方向溯源合法来源；未知历史回填必须显式标注，禁止伪装为假设先验。
+DIRECTION_SOURCE_PRE_EVALUATION = "pre_evaluation_metadata"
+DIRECTION_SOURCE_HYPOTHESIS = "pre_evaluation_hypothesis"
+DIRECTION_SOURCE_UNKNOWN_BACKFILL = "unknown_backfill"
+KNOWN_DIRECTION_SOURCES = frozenset({
+    DIRECTION_SOURCE_PRE_EVALUATION,
+    DIRECTION_SOURCE_HYPOTHESIS,
+    DIRECTION_SOURCE_UNKNOWN_BACKFILL,
+})
+
 # 关键词用于把"家族名 / 策略(文件 stem)名 / YAML 中文子类"统一归一化到家族口径
 # [2026-12-15 补全中文子类] 此前只收录部分中文词，导致 420 条已入库因子里 164 条
 # （39%）落到 other——other 在 FAMILY_DEFS 里没有配置，ic_min/icir_min 均为 None，
@@ -1673,6 +1683,71 @@ def _factor_direction_metadata(factor_info: Optional[Mapping]) -> Optional[str]:
     return next(iter(parsed)) if len(parsed) == 1 else None
 
 
+def _validate_admitted_direction_traceability(entry: Mapping) -> tuple[str, str]:
+    """校验 admitted 条目的方向与溯源字段，缺失或冲突时 fail-closed。
+
+    入参:
+        entry: 候选池 admitted 条目，必须含 direction、expected_direction
+            与 direction_source。
+    出参:
+        (规范化方向, direction_source)。
+    边界:
+        仅接受合法方向值；direction 与 expected_direction 必须一致，且不得与
+        logic/mining_meta 中的方向字段冲突。
+    异常:
+        条目结构非法、字段缺失、冲突或来源不在白名单时抛出 ValueError。
+    注意:
+        direction_source 必须来自真实链路或显式 unknown_backfill，禁止用
+        IC/ICIR 证据伪装为预评估来源。
+    """
+    if not isinstance(entry, Mapping):
+        raise ValueError("admitted 候选池条目结构非法")
+    label = str(entry.get("name") or "<unknown>")
+    direction = _factor_direction_metadata({"direction": entry.get("direction")})
+    expected = _factor_direction_metadata({
+        "expected_direction": entry.get("expected_direction"),
+    })
+    combined = _factor_direction_metadata(entry)
+    if direction is None:
+        raise ValueError(f"admitted 条目缺少合法方向 direction: {label}")
+    if expected is None:
+        raise ValueError(f"admitted 条目缺少合法方向 expected_direction: {label}")
+    if direction != expected or combined != direction:
+        raise ValueError(
+            f"admitted 条目方向 direction 与 expected_direction 冲突: {label}"
+        )
+    source = str(entry.get("direction_source") or "").strip()
+    if source not in KNOWN_DIRECTION_SOURCES:
+        raise ValueError(
+            f"admitted 条目缺少合法方向溯源 direction_source: {label} ({source!r})"
+        )
+    return str(direction), source
+
+
+def _validate_candidate_pool_directions(pool: Mapping) -> None:
+    """校验候选池 factors 区所有 admitted 条目的方向溯源字段。
+
+    入参:
+        pool: 候选池字典。
+    出参:
+        无；校验通过时静默返回。
+    边界:
+        仅校验 factors 区；watchlist/rejected/retired 不要求方向溯源。
+    异常:
+        factors 区结构非法或任一 admitted 条目缺字段/冲突时抛出 ValueError。
+    注意:
+        在目录同步与文件落盘前调用，保证失败时不留下部分写入。
+    """
+    if not isinstance(pool, Mapping):
+        raise ValueError("候选池结构非法")
+    for entry in pool.get("factors") or []:
+        if not isinstance(entry, Mapping):
+            raise ValueError("候选池 factors 条目结构非法")
+        if entry.get("status") not in (None, "admitted"):
+            continue
+        _validate_admitted_direction_traceability(entry)
+
+
 def admit_factor(new_factor_name: str, new_factor_info: dict,
                  existing_factors: list[dict], corr_matrix: pd.DataFrame,
                  label_frame: Optional[pd.Series],
@@ -1822,6 +1897,7 @@ def load_candidate_pool(pool_path: Path, thresholds: dict) -> dict:
             }
         data.setdefault("watchlist", [])
         data.setdefault("stats", {})
+        _validate_candidate_pool_directions(data)
         return data
     return {
         "_meta": {"version": "2.0", "set_version": "v1",
@@ -1837,6 +1913,7 @@ def load_candidate_pool(pool_path: Path, thresholds: dict) -> dict:
 
 def save_candidate_pool(pool: dict, pool_path: Path, run_id: str = ""):
     """同步统一资产目录并原子写候选池投影，避免状态分叉与截断。"""
+    _validate_candidate_pool_directions(pool)
     catalog_root = _catalog_root_for_pool_path(pool_path)
     catalog = None
     target_pool = pool
@@ -1930,6 +2007,17 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         print(f"[admit] {factor_name}: 缺少合法预评估方向元数据，拒绝入池")
         return None
     direction = metadata_direction
+    explicit_source = str(factor_info.get("direction_source") or "").strip()
+    if explicit_source:
+        if explicit_source not in KNOWN_DIRECTION_SOURCES:
+            print(
+                f"[admit] {factor_name}: 非法 direction_source="
+                f"{explicit_source!r}，拒绝入池"
+            )
+            return None
+        direction_source = explicit_source
+    else:
+        direction_source = DIRECTION_SOURCE_PRE_EVALUATION
     horizon = _resolve_factor_horizon(factor_info, label_horizon)
     horizon_profile = factor_info.get("horizon_profile") or {}
     now = datetime.now().isoformat(timespec="seconds")
@@ -1942,7 +2030,7 @@ def admit_entry(factor_name: str, factor_info: dict, result: dict, tier: str,
         "tier": tier,
         "direction": direction,
         "expected_direction": direction,
-        "direction_source": "pre_evaluation_metadata",
+        "direction_source": direction_source,
         "category": normalize_factor_family(factor_info.get("category", "")),
         "sub_category": factor_info.get("sub_category", ""),
         "meaning": factor_info.get("meaning", ""),

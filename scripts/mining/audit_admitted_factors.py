@@ -116,30 +116,35 @@ def load_admitted_groups(root: Path) -> tuple[dict[int, list[dict]], dict[str, d
     """从统一资产目录读取全部 admitted 因子（不依赖导出清单，避免审计/过滤循环依赖）。"""
     groups: dict[int, list[dict]] = {}
     assets: dict[str, dict] = {}
-    with FactorAssetCatalog(root=root) as catalog:
-        for asset in catalog.list_assets(statuses=("admitted",)):
-            nm = asset["name"]
-            assets[nm] = asset
-            horizon = asset.get("label_horizon")
-            if horizon is None:
-                horizon = asset.get("suggested_rebalance_days")
-            try:
-                h = int(round(float(horizon)))
-            except (TypeError, ValueError):
-                continue
-            definition = asset.get("definition") or {}
-            expression = definition.get("expression") or {}
-            qlib_expr = asset.get("expression_qlib") or (
-                expression.get("qlib") if isinstance(expression, dict) else ""
-            ) or ""
-            if not qlib_expr:
-                continue
-            groups.setdefault(h, []).append({
-                "name": nm,
-                "category": asset.get("family") or "",
-                "horizon": h,
-                "expression": qlib_expr,
-            })
+    try:
+        with FactorAssetCatalog(root=root) as catalog:
+            for asset in catalog.list_assets(statuses=("admitted",)):
+                nm = asset["name"]
+                assets[nm] = asset
+                horizon = asset.get("label_horizon")
+                if horizon is None:
+                    horizon = asset.get("suggested_rebalance_days")
+                try:
+                    h = int(round(float(horizon)))
+                except (TypeError, ValueError):
+                    continue
+                definition = asset.get("definition") or {}
+                expression = definition.get("expression") or {}
+                qlib_expr = asset.get("expression_qlib") or (
+                    expression.get("qlib") if isinstance(expression, dict) else ""
+                ) or ""
+                if not qlib_expr:
+                    continue
+                groups.setdefault(h, []).append({
+                    "name": nm,
+                    "category": asset.get("family") or "",
+                    "horizon": h,
+                    "expression": qlib_expr,
+                })
+    except Exception as exc:
+        raise RuntimeError(
+            f"统一资产目录读取失败，拒绝静默跳过 admitted 因子: {exc}"
+        ) from exc
     return groups, assets
 
 
@@ -1107,6 +1112,11 @@ def main(argv=None) -> int:
                         help="审计股票池名（默认取 pipeline_config.INSTRUMENTS；参与暴露/OOS 缓存键）")
     parser.add_argument("--qlib-data-dir", default=str(QLIB_DATA_DIR),
                         help="Qlib 数据根目录（默认取 config.QLIB_DATA_DIR；参与缓存键）")
+    parser.add_argument(
+        "--allow-catalog-fallback",
+        action="store_true",
+        help="显式允许资产目录刷新失败时保留旧因子集并继续（打印 WARNING）",
+    )
     args = parser.parse_args(argv)
     pool = str(args.instruments or INSTRUMENTS)
     qdir = str(args.qlib_data_dir or QLIB_DATA_DIR)
@@ -1216,7 +1226,14 @@ def main(argv=None) -> int:
             print("[审计] 已刷新入池因子集合: " + ", ".join(
                 f"{k}({v})" for k, v in sorted(_written.items())))
         except Exception as exc:  # noqa: BLE001
-            print(f"[审计] 刷新入池因子集合失败: {exc}")
+            if not args.allow_catalog_fallback:
+                raise RuntimeError(
+                    f"刷新入池因子集合失败，拒绝静默跳过: {exc}"
+                ) from exc
+            print(
+                "[WARNING][审计] 显式允许资产目录刷新失败后继续: "
+                f"{exc}"
+            )
         if args.quarantine_failed:
             quarantine_failed_factors(entries)
     else:

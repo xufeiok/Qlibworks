@@ -292,6 +292,13 @@ def build_queue_entries(rows: list[dict]) -> tuple[list[dict], list[str]]:
         if expected_direction not in ("positive", "negative"):
             skipped.append(f"{fp}(缺少或冲突的预评估方向)")
             continue
+        direction_source = (
+            str(gate.get("direction_source") or "").strip()
+            if gate.get("direction_source") in (
+                "pre_evaluation_hypothesis", "pre_evaluation_metadata"
+            )
+            else ""
+        )
         fam = r.get("family") if r.get("family") in FIVE_FAMS else None
         entry = bridge.build_entries([{
             "fingerprint": fp,
@@ -303,6 +310,7 @@ def build_queue_entries(rows: list[dict]) -> tuple[list[dict], list[str]]:
             "horizon": _effective_horizon(r, gate),
             "ic_5d": None,
             "expected_direction": expected_direction,
+            "direction_source": direction_source,
         }], family=fam, engine="promote")[0]
         entries.append(entry)
     return entries, skipped

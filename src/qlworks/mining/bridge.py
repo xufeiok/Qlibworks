@@ -321,6 +321,7 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
         label_horizon = int(it.get("horizon") or 5)
         horizon_profile = it.get("horizon_profile") or {}
         expected_direction = _factor_direction_metadata(it)
+        direction_source = str(it.get("direction_source") or "").strip()
         suggested_rebalance = (
             horizon_profile.get("suggested_rebalance_days") or label_horizon
         )
@@ -364,7 +365,7 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
         }
         if expected_direction is not None:
             logic["expected_direction"] = expected_direction
-        entries.append({
+        entry = {
             "name": name_for(fp),
             "version": "0.1-auto",
             "category": f"自动挖掘-{fam}",
@@ -376,7 +377,12 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             "meaning": f"自动生成表达式：{expr}",
             "ref": "auto-mining",
             "mining_meta": mining_meta,
-        })
+        }
+        if expected_direction is not None:
+            entry["expected_direction"] = expected_direction
+        if direction_source:
+            entry["direction_source"] = direction_source
+        entries.append(entry)
     return entries
 
 

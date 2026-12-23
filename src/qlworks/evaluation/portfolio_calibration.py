@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import warnings
 from contextlib import contextmanager
@@ -869,6 +870,36 @@ def _audit_eligibility_sources(qlib_data_dir: Path | str) -> dict:
     return out
 
 
+def _repo_relative_posix(path: Path | str, repo_root: Path | str) -> str:
+    """把路径规范化为相对仓库根目录的 POSIX 字符串。
+
+    入参:
+        path: 待记录路径，可为绝对或相对路径。
+        repo_root: 仓库根目录。
+    出参:
+        同一磁盘内返回相对仓库根的 POSIX 路径（可含 `..`）；跨盘无法相对时
+        保留 POSIX 绝对路径，避免伪造不存在的相对位置。
+    边界:
+        使用 abspath 而非 resolve，保留仓库内 junction 的逻辑相对路径。
+    异常:
+        跨盘路径触发 relpath ValueError 时回退为 POSIX 绝对路径。
+    注意:
+        报告仅记录稳定路径，不改变实际文件读写行为。
+    """
+    root_abs = os.path.abspath(os.fspath(repo_root))
+    raw = os.fspath(path)
+    path_abs = (
+        os.path.abspath(raw)
+        if os.path.isabs(raw)
+        else os.path.abspath(os.path.join(root_abs, raw))
+    )
+    try:
+        rel = os.path.relpath(path_abs, root_abs)
+    except ValueError:
+        return Path(raw).as_posix()
+    return Path(rel).as_posix()
+
+
 def _source_inventory(
     repo_root: Path,
     qlib_data_dir: Path,
@@ -885,47 +916,61 @@ def _source_inventory(
     异常: 单数据源读取失败记入对应 error 字段，不伪造统计。
     注意: 既有 deep_aux 缓存缺 entry_gap/amount 时，校准改为只读 Qlib bin。
     """
-    calendar = load_qlib_calendar(qlib_data_dir)
-    periods = _load_qlib_periods(qlib_data_dir, instruments)
-    pool_payload = load_candidate_pool(pool_file)
+    root = Path(repo_root)
+    qlib_root = Path(qlib_data_dir)
+    if not qlib_root.is_absolute():
+        qlib_root = root / qlib_root
+    warehouse = Path(warehouse_root)
+    if not warehouse.is_absolute():
+        warehouse = root / warehouse
+    pool = Path(pool_file)
+    if not pool.is_absolute():
+        pool = root / pool
+    calendar = load_qlib_calendar(qlib_root)
+    periods = _load_qlib_periods(qlib_root, instruments)
+    pool_payload = load_candidate_pool(pool)
     pool_meta = pool_payload.get("_meta") or {}
     warehouse_present = [
         name
         for name in candidate_names
-        if (Path(warehouse_root) / name / "data.parquet").exists()
+        if (warehouse / name / "data.parquet").exists()
     ]
     out = {
         "candidate_pool": {
-            "path": str(pool_file),
-            "size_bytes": int(pool_file.stat().st_size) if pool_file.exists() else 0,
+            "path": _repo_relative_posix(pool, root),
+            "size_bytes": int(pool.stat().st_size) if pool.exists() else 0,
             "set_version": pool_meta.get("set_version"),
             "updated_at": pool_meta.get("updated_at"),
         },
         "warehouse": {
-            "path": str(warehouse_root),
+            "path": _repo_relative_posix(warehouse, root),
             "candidate_count": int(len(candidate_names)),
             "present_count": int(len(warehouse_present)),
             "missing": sorted(set(candidate_names) - set(warehouse_present)),
         },
         "qlib_data": {
-            "path": str(qlib_data_dir),
+            "path": _repo_relative_posix(qlib_root, root),
             "calendar_first_date": calendar[0].date().isoformat(),
             "calendar_last_date": calendar[-1].date().isoformat(),
             "calendar_rows": int(len(calendar)),
             "main_board_instruments": int(len(periods)),
         },
         "deep_eval_cache": {
-            "path": str(
-                Path(repo_root) / "factor_data" / "mining" / "cache" / "deep_eval"
+            "path": _repo_relative_posix(
+                root / "factor_data" / "mining" / "cache" / "deep_eval",
+                root,
             ),
             "files": [],
             "note": "仅审计既有深评缓存；缺 entry_gap/amount 时由只读 Qlib 字段补足",
         },
         "trials_db": {
-            "path": str(Path(repo_root) / "factor_data" / "mining" / "trials.db"),
+            "path": _repo_relative_posix(
+                root / "factor_data" / "mining" / "trials.db",
+                root,
+            ),
         },
     }
-    cache_dir = Path(out["deep_eval_cache"]["path"])
+    cache_dir = root / "factor_data" / "mining" / "cache" / "deep_eval"
     if cache_dir.exists():
         try:
             import pyarrow.parquet as pq
@@ -943,7 +988,7 @@ def _source_inventory(
         except Exception as exc:
             out["deep_eval_cache"]["error"] = f"{type(exc).__name__}: {exc}"
 
-    db_path = Path(out["trials_db"]["path"])
+    db_path = root / "factor_data" / "mining" / "trials.db"
     if db_path.exists():
         try:
             uri = f"file:{db_path.as_posix()}?mode=ro"
@@ -1909,9 +1954,9 @@ def run_calibration(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "admission_cutoff_date": str(cutoff_date),
         "source_paths": {
-            "candidate_pool": str(pool_file),
-            "warehouse": str(warehouse),
-            "qlib_data": str(qdir),
+            "candidate_pool": _repo_relative_posix(pool_file, root),
+            "warehouse": _repo_relative_posix(warehouse, root),
+            "qlib_data": _repo_relative_posix(qdir, root),
         },
         "source_inventory": source_inventory,
         "assumptions": {
