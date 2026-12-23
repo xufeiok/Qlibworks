@@ -54,6 +54,296 @@ MIN_AVG_DAILY_AMOUNT = 5_000_000  # 500万
 MIN_LIST_DAYS = 250
 
 
+def ashare_limit_thresholds(
+    instrument: str,
+    *,
+    is_st: bool = False,
+) -> tuple[float, float]:
+    """返回 A 股单日涨跌停判定阈值。
+
+    入参:
+        instrument: 股票代码，兼容 sh600000 / 600000.SH / 纯数字格式。
+        is_st: 是否处于 ST/风险警示状态；为真时使用 5% 涨跌停的安全阈值。
+    出参:
+        (涨停阈值, 跌停阈值) 小数元组；按既有实现预留价格取整缓冲。
+    边界:
+        主板 ±9.5%、创业板/科创板 ±19.5%、北交所 ±29.5%、ST ±4.8%
+        （相对交易所名义限幅分别预留 0.5/0.5/0.5/0.2 个百分点）；
+        未知代码前缀按主板阈值兜底。
+    异常:
+        输入仅做字符串归一化，不抛出异常。
+    注意:
+        快筛/深评标签过滤与可实施组合必须复用本函数，禁止各自硬编码阈值。
+    """
+    if bool(is_st):
+        return 0.048, -0.048
+    code = str(instrument or "").lower()
+    digits = "".join(ch for ch in code if ch.isdigit())
+    head3 = digits[:3]
+    if head3 in ("600", "601", "603", "605", "000", "001", "002", "003"):
+        return 0.095, -0.095
+    if head3 in ("300", "301", "688"):
+        return 0.195, -0.195
+    if digits.startswith(("8", "4")):
+        return 0.295, -0.295
+    return 0.095, -0.095
+
+
+def _instrument_age_flags(
+    codes,
+    dates,
+    *,
+    data_dir: Optional[Path] = None,
+    min_days: int = MIN_LIST_DAYS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """按交易日历计算次新与退市状态。
+
+    入参:
+        codes/dates: 等长股票代码与日期序列，日期可转 pandas Timestamp。
+        data_dir: qlib_data 根目录；None 时按默认目录解析。
+        min_days: 上市资格所需最少交易日数，默认 250。
+    出参:
+        (ipo_too_new, delisted) 两个与输入等长的 bool 数组。
+    边界:
+        all.txt 中 2010-01-01 或日历首日视为历史池起点占位，不按次新处理；
+        缺少股票代码映射时两项均保持 False，由 build_tradeable_mask 统一判不合格。
+    异常:
+        all.txt/日历解析异常沿用现有加载函数的失败语义，不静默吞错。
+    注意:
+        本函数只服务状态分类；最终研究资格仍以 build_tradeable_mask 为准。
+    """
+    codes_arr = np.asarray([str(c).lower().strip() for c in codes], dtype=object)
+    dates_arr = pd.to_datetime(dates).to_numpy(dtype="datetime64[ns]")
+    n = len(codes_arr)
+    too_new = np.zeros(n, dtype=bool)
+    delisted = np.zeros(n, dtype=bool)
+    if n == 0:
+        return too_new, delisted
+    name_map = _load_stock_name_map(data_dir)
+    if not name_map:
+        return too_new, delisted
+    calendar = _load_calendar_dates(data_dir)
+    data_start = (
+        pd.Timestamp(calendar[0]).strftime("%Y-%m-%d")
+        if len(calendar) else "2010-01-01"
+    )
+    code_codes, unique_codes = pd.factorize(codes_arr, sort=False)
+    for pos_code, code in enumerate(unique_codes):
+        info = name_map.get(str(code))
+        if info is None:
+            continue
+        positions = np.flatnonzero(code_codes == pos_code)
+        entry_text = str(info[0])[:10]
+        exit_text = str(info[1])[:10]
+        try:
+            entry_ts = pd.Timestamp(entry_text)
+        except Exception:
+            continue
+        row_dates = pd.to_datetime(dates_arr[positions])
+        if exit_text and not exit_text.startswith("9999"):
+            try:
+                exit_ts = pd.Timestamp(exit_text)
+                delisted[positions] = row_dates > exit_ts
+            except Exception:
+                pass
+        if entry_text in ("2010-01-01", data_start):
+            too_new[positions] = False
+        elif len(calendar):
+            start_pos = int(np.searchsorted(
+                calendar, np.datetime64(entry_ts, "ns"), side="left"
+            ))
+            end_pos = np.searchsorted(
+                calendar, row_dates.to_numpy(dtype="datetime64[ns]"), side="right"
+            )
+            too_new[positions] = (end_pos - start_pos) < int(min_days)
+        else:
+            bdays = np.asarray([
+                len(pd.bdate_range(entry_ts, dt)) for dt in row_dates
+            ])
+            too_new[positions] = bdays < int(min_days)
+    too_new &= ~delisted
+    return too_new, delisted
+
+
+def build_ashare_mask(
+    panel: pd.DataFrame,
+    *,
+    filter_st: bool = True,
+    filter_new_stocks: bool = True,
+    data_dir: Optional[Path] = None,
+) -> pd.DataFrame:
+    """构建 A 股逐行资格、停牌与涨跌停执行掩码。
+
+    入参:
+        panel: 含 datetime/instrument MultiIndex 的面板；可选列包括
+            suspended、volume、change_pct、limit_up、limit_down、is_st、
+            listed_days、delisted。
+        filter_st: 是否将 ST 股票判为不具备研究准入资格。
+        filter_new_stocks: 是否剔除上市不足 250 个交易日的次新股。
+        data_dir: 可选 qlib_data 根目录；提供时复用 build_tradeable_mask 的
+            ST、IPO 250 日与退市资格，不传入时不读取任何真实数据文件。
+    出参:
+        与 panel 同索引的布尔 DataFrame，包含 is_st、ipo_too_new、delisted、
+        research_eligible、suspended、limit_up、limit_down、can_buy、can_sell。
+    边界:
+        无外部状态列且 data_dir 为空时按非 ST、非次新、未退市处理；
+        停牌优先使用显式 suspended 列，否则由 volume<=0 推导；
+        涨跌停合并显式标记与 change_pct 推导结果；提供 data_dir 时，
+        文件中的 ST 状态与显式 is_st 取并集，避免显式值低报 ST 风险。
+    异常:
+        panel 为空或缺少 MultiIndex 索引时返回空 DataFrame，由调用方拒绝；
+        all.txt 或 ST 历史状态缺失时按 fail-closed 抛出异常。
+    注意:
+        can_buy 同时要求研究资格与可买入执行条件；can_sell 仅排除停牌、
+        跌停和退市，允许已持有的 ST/次新股票退出，避免资格变化导致无法卖出。
+    """
+    if panel is None or getattr(panel, "empty", True):
+        return pd.DataFrame()
+    if not isinstance(panel.index, pd.MultiIndex):
+        return pd.DataFrame(index=panel.index)
+
+    frame = panel
+    path = Path(data_dir) if data_dir is not None else None
+    if "instrument" in frame.index.names and "datetime" in frame.index.names:
+        codes_series = frame.index.get_level_values("instrument").astype(str)
+        dates_series = pd.to_datetime(frame.index.get_level_values("datetime"))
+    else:
+        codes_series = pd.Series("", index=frame.index, dtype=object)
+        dates_series = pd.Series(pd.NaT, index=frame.index)
+
+    explicit_is_st = (
+        frame["is_st"].fillna(False).astype(bool)
+        if "is_st" in frame.columns
+        else pd.Series(False, index=frame.index, dtype=bool)
+    )
+    file_is_st = (
+        _st_flags_for_index(frame.index, data_dir=path)
+        if path is not None and filter_st and isinstance(frame.index, pd.MultiIndex)
+        else pd.Series(False, index=frame.index, dtype=bool)
+    )
+    is_st = explicit_is_st | file_is_st
+
+    age_too_new = None
+    age_delisted = None
+    if path is not None:
+        age_too_new_arr, age_delisted_arr = _instrument_age_flags(
+            codes_series, dates_series, data_dir=path, min_days=MIN_LIST_DAYS
+        )
+        age_too_new = pd.Series(age_too_new_arr, index=frame.index, dtype=bool)
+        age_delisted = pd.Series(age_delisted_arr, index=frame.index, dtype=bool)
+
+    if "listed_days" in frame.columns:
+        listed_days = pd.to_numeric(frame["listed_days"], errors="coerce")
+        ipo_too_new = listed_days.notna() & (listed_days < MIN_LIST_DAYS)
+    elif age_too_new is not None:
+        ipo_too_new = age_too_new
+    else:
+        ipo_too_new = pd.Series(False, index=frame.index, dtype=bool)
+
+    if "delisted" in frame.columns:
+        delisted = frame["delisted"].fillna(False).astype(bool)
+    elif age_delisted is not None:
+        delisted = age_delisted
+    else:
+        delisted = pd.Series(False, index=frame.index, dtype=bool)
+
+    if path is not None:
+        unique_codes = sorted({str(c).lower() for c in codes_series})
+        unique_dates = sorted(pd.unique(dates_series.dropna()))
+        authoritative = build_tradeable_mask(
+            unique_codes,
+            unique_dates,
+            filter_new_stocks=bool(filter_new_stocks),
+            filter_st=bool(filter_st),
+            data_dir=path,
+        )
+        eligible_arr = np.zeros(len(frame), dtype=bool)
+        if authoritative is not None and unique_dates:
+            dates_arr = dates_series.to_numpy(dtype="datetime64[ns]")
+            codes_arr = np.asarray([str(c).lower() for c in codes_series], dtype=object)
+            order = np.argsort(dates_arr, kind="stable")
+            sorted_dates = dates_arr[order]
+            boundaries = np.r_[
+                0,
+                np.flatnonzero(sorted_dates[1:] != sorted_dates[:-1]) + 1,
+                len(sorted_dates),
+            ]
+            for left, right in zip(boundaries[:-1], boundaries[1:]):
+                positions = order[left:right]
+                dt = pd.Timestamp(sorted_dates[left])
+                allowed = authoritative.get(dt, set())
+                if allowed:
+                    eligible_arr[positions] = np.isin(
+                        codes_arr[positions], list(allowed)
+                    )
+        explicit_ok = ~(
+            (is_st & bool(filter_st))
+            | (ipo_too_new & bool(filter_new_stocks))
+            | delisted
+        )
+        research_eligible = (
+            pd.Series(eligible_arr, index=frame.index, dtype=bool)
+            & explicit_ok
+        )
+    else:
+        research_eligible = ~(
+            (is_st & bool(filter_st))
+            | (ipo_too_new & bool(filter_new_stocks))
+            | delisted
+        )
+
+    if "suspended" in frame.columns:
+        suspended = frame["suspended"].fillna(False).astype(bool)
+    elif "volume" in frame.columns:
+        suspended = pd.to_numeric(
+            frame["volume"], errors="coerce"
+        ).fillna(0.0) <= 0.0
+    else:
+        suspended = pd.Series(False, index=frame.index, dtype=bool)
+
+    if "change_pct" in frame.columns:
+        change = pd.to_numeric(frame["change_pct"], errors="coerce")
+        bounds = [
+            ashare_limit_thresholds(code, is_st=bool(st))
+            for code, st in zip(codes_series, is_st)
+        ]
+        up = np.asarray([item[0] for item in bounds], dtype=float)
+        down = np.asarray([item[1] for item in bounds], dtype=float)
+        change_arr = change.to_numpy(dtype=float)
+        derived_up = np.isfinite(change_arr) & (change_arr >= up)
+        derived_down = np.isfinite(change_arr) & (change_arr <= down)
+    else:
+        derived_up = np.zeros(len(frame), dtype=bool)
+        derived_down = np.zeros(len(frame), dtype=bool)
+
+    explicit_up = (
+        frame["limit_up"].fillna(False).astype(bool).to_numpy()
+        if "limit_up" in frame.columns else np.zeros(len(frame), dtype=bool)
+    )
+    explicit_down = (
+        frame["limit_down"].fillna(False).astype(bool).to_numpy()
+        if "limit_down" in frame.columns else np.zeros(len(frame), dtype=bool)
+    )
+    limit_up = pd.Series(explicit_up | derived_up, index=frame.index, dtype=bool)
+    limit_down = pd.Series(explicit_down | derived_down, index=frame.index, dtype=bool)
+    can_buy = research_eligible & ~suspended & ~limit_up
+    can_sell = (~suspended) & (~limit_down) & (~delisted)
+    return pd.DataFrame(
+        {
+            "is_st": is_st,
+            "ipo_too_new": ipo_too_new,
+            "delisted": delisted,
+            "research_eligible": research_eligible,
+            "suspended": suspended,
+            "limit_up": limit_up,
+            "limit_down": limit_down,
+            "can_buy": can_buy,
+            "can_sell": can_sell,
+        },
+        index=frame.index,
+    )
+
+
 def _resolve_data_dir() -> Path:
     """获取项目 qlib_data 目录路径。"""
     # 尝试从 QLIB_DATA_DIR 环境变量读取
@@ -290,10 +580,15 @@ def _filter_new_stocks(
 
     返回:
         过滤后的股票代码列表
+    异常:
+        instruments/all.txt 缺失或为空时抛出 RuntimeError，按 fail-closed 处理。
     """
     name_map = _load_stock_name_map(data_dir)
     if not name_map:
-        return codes  # 无数据时不做过滤
+        raise RuntimeError(
+            "股票上市/退市状态缺失：instruments/all.txt 不存在或为空，"
+            "无法执行 IPO 250 日与退市过滤"
+        )
 
     current_ts = pd.Timestamp(current_date)
     calendar = _load_calendar_dates(data_dir)
@@ -578,7 +873,7 @@ def filter_untradeable_labels(label_df, instruments, start_time, end_time,
     2. T+horizon 收盘时是否停牌（成交量=0，收盘价可能为停牌前价格）
 
     检测逻辑：
-    1. 跳空检测：T+1 开盘相对 T 收盘涨跌幅 ≥ ±9%
+    1. 跳空检测：T+1 开盘相对 T 收盘涨跌幅达到对应板块或 ST 涨跌停阈值
     2. 一字板检测：T+1 全天 high==low（无成交/无对手盘）
     3. 持仓期末停牌检测：T+horizon 成交量=0（收盘价不可靠）
 
@@ -628,21 +923,32 @@ def filter_untradeable_labels(label_df, instruments, start_time, end_time,
         price_df = price_df.reindex(label_df_clean.index)
         untradeable_mask = pd.Series(True, index=label_df_clean.index)
 
-    # 跳空检测：T+1 open / T close - 1 ≥ ±9%
+    # 跳空检测：T+1 open / T close - 1 达到对应板块或 ST 涨跌停阈值
     gap_val = price_df[gap_col]
-    if filter_st:
-        st_flags = _st_flags_for_index(label_df_clean.index, data_dir=data_dir)
-        st_arr = st_flags.to_numpy(dtype=bool)
-        gap_arr = gap_val.to_numpy(dtype=float)
-        limit = np.where(st_arr, 0.048, 0.095)
-        untradeable = pd.Series(
-            (gap_arr >= limit) | (gap_arr <= -limit),
-            index=label_df_clean.index,
-        )
+    st_flags = (
+        _st_flags_for_index(label_df_clean.index, data_dir=data_dir)
+        if filter_st else pd.Series(False, index=label_df_clean.index, dtype=bool)
+    )
+    if (
+        isinstance(label_df_clean.index, pd.MultiIndex)
+        and "instrument" in label_df_clean.index.names
+    ):
+        codes = label_df_clean.index.get_level_values("instrument").astype(str)
     else:
-        untradeable = (gap_val >= 0.095) | (gap_val <= -0.095)
+        codes = pd.Series("", index=label_df_clean.index, dtype=object)
+    bounds = [
+        ashare_limit_thresholds(code, is_st=bool(st))
+        for code, st in zip(codes, st_flags)
+    ]
+    up = np.asarray([item[0] for item in bounds], dtype=float)
+    down = np.asarray([item[1] for item in bounds], dtype=float)
+    gap_arr = gap_val.to_numpy(dtype=float)
+    untradeable = pd.Series(
+        (gap_arr >= up) | (gap_arr <= down),
+        index=label_df_clean.index,
+    )
 
-    # 一字板检测：T+1 全天一字板时 open≈close，gap 可能 < 9%，
+    # 一字板检测：T+1 全天一字板时 open≈close，gap 可能未达涨跌停阈值，
     # 但实际无成交/无对手盘，无法买入。用 Ref($high,-1)==Ref($low,-1) 取 T+1 日数据。
     try:
         one_liner = D.features(

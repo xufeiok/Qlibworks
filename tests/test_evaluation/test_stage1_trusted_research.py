@@ -357,6 +357,171 @@ def test_ashare_portfolio_derives_tradability_from_board_rules():
     assert report["final_holdings"][:2] == ["B", "C"]
 
 
+def test_ashare_portfolio_uses_shared_eligibility_and_st_limit_mask():
+    """组合选股必须剔除 ST、上市不足 250 日和退市股票，并识别 ST 5% 涨停。"""
+    from qlworks.evaluation.ashare_portfolio import simulate_long_only
+
+    dt = pd.Timestamp("2020-01-02")
+    rows = [
+        {
+            "datetime": dt,
+            "instrument": "600001.SH",
+            "score": 4.0,
+            "ret": 0.01,
+            "industry": "X",
+            "amount": 1e9,
+            "volume": 1e7,
+            "suspended": False,
+            "limit_up": False,
+            "limit_down": False,
+            "change_pct": 0.052,
+            "is_st": True,
+            "listed_days": 500,
+            "delisted": False,
+        },
+        {
+            "datetime": dt,
+            "instrument": "600002.SH",
+            "score": 3.0,
+            "ret": 0.01,
+            "industry": "Y",
+            "amount": 1e9,
+            "volume": 1e7,
+            "suspended": False,
+            "limit_up": False,
+            "limit_down": False,
+            "change_pct": 0.0,
+            "is_st": False,
+            "listed_days": 10,
+            "delisted": False,
+        },
+        {
+            "datetime": dt,
+            "instrument": "600003.SH",
+            "score": 2.0,
+            "ret": 0.01,
+            "industry": "Z",
+            "amount": 1e9,
+            "volume": 1e7,
+            "suspended": False,
+            "limit_up": False,
+            "limit_down": False,
+            "change_pct": 0.0,
+            "is_st": False,
+            "listed_days": 500,
+            "delisted": True,
+        },
+        {
+            "datetime": dt,
+            "instrument": "600004.SH",
+            "score": 1.0,
+            "ret": 0.0,
+            "industry": "W",
+            "amount": 1e9,
+            "volume": 1e7,
+            "suspended": False,
+            "limit_up": False,
+            "limit_down": False,
+            "change_pct": 0.0,
+            "is_st": False,
+            "listed_days": 500,
+            "delisted": False,
+        },
+    ]
+    panel = pd.DataFrame(rows).set_index(["datetime", "instrument"]).sort_index()
+    report = simulate_long_only(
+        panel,
+        pd.Series(0.0, index=[dt]),
+        top_k=1,
+        max_position_weight=1.0,
+        max_industry_weight=1.0,
+        rebalance_days=1,
+        cost_bps=0.0,
+    )
+    assert report["final_holdings"] == ["600004.SH"]
+    assert report["eligibility_summary"]["masked_rows"] == 3
+    assert report["eligibility_summary"]["st_masked"] == 1
+    assert report["eligibility_summary"]["limit_up_rows"] >= 1
+
+
+def test_ashare_portfolio_reads_shared_eligibility_mask_from_qlib_data_dir(tmp_path):
+    """组合模拟应复用 build_tradeable_mask 的 ST、IPO 250 日与退市资格。"""
+    from qlworks.evaluation.ashare_portfolio import simulate_long_only
+    from qlworks.factors import filter_utils as fu
+
+    dates = pd.bdate_range("2020-01-02", periods=260)
+    target = dates[-1]
+    (tmp_path / "instruments").mkdir(parents=True)
+    (tmp_path / "calendars").mkdir(parents=True)
+    (tmp_path / "calendars" / "day.txt").write_text(
+        "\n".join(d.strftime("%Y-%m-%d") for d in dates),
+        encoding="utf-8",
+    )
+    (tmp_path / "instruments" / "all.txt").write_text(
+        "\n".join(
+            [
+                "600001.SH 2010-01-01 9999-12-31",
+                f"600002.SH {(target - pd.Timedelta(days=20)).strftime('%Y-%m-%d')} 9999-12-31",
+                f"600003.SH 2010-01-01 {(target - pd.Timedelta(days=1)).strftime('%Y-%m-%d')}",
+                "600004.SH 2010-01-01 9999-12-31",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "instruments" / "st_periods.csv").write_text(
+        "code,start_date,end_date\n600001,20200101,20201231\n",
+        encoding="utf-8",
+    )
+
+    rows = []
+    for score, code in zip(
+        [4.0, 3.0, 2.0, 1.0],
+        ["600001.SH", "600002.SH", "600003.SH", "600004.SH"],
+    ):
+        rows.append(
+            {
+                "datetime": target,
+                "instrument": code,
+                "score": score,
+                "ret": 0.0,
+                "industry": code[-2:],
+                "amount": 1e9,
+                "volume": 1e7,
+                "suspended": False,
+                "limit_up": False,
+                "limit_down": False,
+                "change_pct": 0.0,
+            }
+        )
+    panel = pd.DataFrame(rows).set_index(["datetime", "instrument"]).sort_index()
+    benchmark = pd.Series(0.0, index=[target])
+
+    fu._load_stock_name_map.cache_clear()
+    fu._load_calendar_dates.cache_clear()
+    fu._load_st_periods.cache_clear()
+    try:
+        report = simulate_long_only(
+            panel,
+            benchmark,
+            top_k=1,
+            max_position_weight=1.0,
+            max_industry_weight=1.0,
+            rebalance_days=1,
+            cost_bps=0.0,
+            qlib_data_dir=tmp_path,
+        )
+    finally:
+        fu._load_stock_name_map.cache_clear()
+        fu._load_calendar_dates.cache_clear()
+        fu._load_st_periods.cache_clear()
+
+    assert report["final_holdings"] == ["600004.SH"]
+    assert report["eligibility_summary"]["masked_rows"] == 3
+    assert report["eligibility_summary"]["st_masked"] == 1
+    assert report["eligibility_summary"]["ipo_masked"] == 1
+    assert report["eligibility_summary"]["delisted_masked"] == 1
+
+
 def test_frozen_model_ablation_is_deterministic_and_injectable():
     """冻结切分、配置和种子后，模型消融可复现且不根据候选表现调参。"""
     from qlworks.models.ablation import FrozenAblationSpec, run_frozen_ablation

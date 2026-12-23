@@ -8,16 +8,19 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
 from qlworks.evaluation.group_analysis import (
-    _board_limit_pct,
     calc_ls_stats,
     long_short_returns,
     quantile_returns,
+)
+from qlworks.factors.filter_utils import (
+    build_ashare_mask,
 )
 from qlworks.pipeline_config import TransactionCostModel
 
@@ -34,8 +37,27 @@ _REQUIRED_COLUMNS = (
 def _normalise_panel(
     panel: pd.DataFrame,
     benchmark_returns: pd.Series,
+    *,
+    qlib_data_dir: Optional[Path | str] = None,
 ) -> tuple[pd.DataFrame, pd.Series, list[str]]:
-    """校验并规范化组合输入，缺失必需列时 fail-closed。"""
+    """校验并规范化组合输入，缺失必需列时 fail-closed。
+
+    入参:
+        panel: (datetime, instrument) MultiIndex 面板，必须含
+            score/ret/industry/amount/volume。
+        benchmark_returns: 与面板日期一致的基准收益序列。
+        qlib_data_dir: 可选 qlib_data 根目录；提供时加载共享 ST/IPO/退市状态。
+    出参:
+        (规范化面板, 对齐基准, 排序后的股票列表)。
+    边界:
+        不传 qlib_data_dir 时不读取外部数据文件；资格与执行状态由面板显式列
+        或量价字段推导，缺失必需列时拒绝运行。
+    异常:
+        面板为空、索引/必需列/基准缺失或基准未覆盖全部日期时抛出 ValueError。
+    注意:
+        共享掩码会覆盖 panel 中传入的 suspended/limit_up/limit_down，
+        防止调用方与共享规则混用造成口径漂移。
+    """
     if panel is None or panel.empty:
         raise ValueError("组合面板为空")
     if not isinstance(panel.index, pd.MultiIndex) or set(
@@ -51,32 +73,12 @@ def _normalise_panel(
     frame = panel.sort_index().copy()
     for col in ("score", "ret", "amount", "volume"):
         frame[col] = pd.to_numeric(frame[col], errors="coerce").astype(float)
-    if "suspended" in frame.columns:
-        suspended = frame["suspended"].fillna(False).astype(bool)
-    else:
-        suspended = frame["volume"].fillna(0.0) <= 0.0
-    frame["suspended"] = suspended
-
-    if "change_pct" in frame.columns:
-        change = pd.to_numeric(frame["change_pct"], errors="coerce").fillna(0.0)
-        bounds = frame.index.get_level_values("instrument").map(_board_limit_pct)
-        up = np.asarray([item[0] for item in bounds], dtype=float)
-        down = np.asarray([item[1] for item in bounds], dtype=float)
-        derived_up = change.to_numpy(dtype=float) >= up
-        derived_down = change.to_numpy(dtype=float) <= down
-    else:
-        derived_up = np.zeros(len(frame), dtype=bool)
-        derived_down = np.zeros(len(frame), dtype=bool)
-    explicit_up = (
-        frame["limit_up"].fillna(False).astype(bool).to_numpy()
-        if "limit_up" in frame.columns else np.zeros(len(frame), dtype=bool)
+    shared_mask = build_ashare_mask(
+        frame,
+        data_dir=Path(qlib_data_dir) if qlib_data_dir is not None else None,
     )
-    explicit_down = (
-        frame["limit_down"].fillna(False).astype(bool).to_numpy()
-        if "limit_down" in frame.columns else np.zeros(len(frame), dtype=bool)
-    )
-    frame["limit_up"] = explicit_up | derived_up
-    frame["limit_down"] = explicit_down | derived_down
+    for col in shared_mask.columns:
+        frame[col] = shared_mask[col]
     frame["industry"] = frame["industry"].fillna("Unknown").astype(str)
 
     bench = pd.to_numeric(benchmark_returns, errors="coerce").astype(float)
@@ -175,16 +177,20 @@ def simulate_long_only(
     aum: Optional[float] = None,
     max_participation: Optional[float] = None,
     impact_coeff_bps: float = 0.0,
+    qlib_data_dir: Optional[Path | str] = None,
 ) -> dict:
     """模拟受 A 股约束的可实施多头组合。
 
     入参:
-        panel: 含 score/ret/industry/amount/volume/suspended/limit_up/limit_down 的面板。
+        panel: 含 score/ret/industry/amount/volume 及可选 suspended/limit_up/
+            limit_down/change_pct/is_st/listed_days/delisted 的面板。
         benchmark_returns: 与组合日期一致的基准收益 Series。
         top_k/max_position_weight/max_industry_weight: 选股数与权重硬约束。
         rebalance_days: 调仓间隔交易日数；首日建仓。
         cost_model/cost_bps: 统一成本模型；默认按往返成本 bps 构造买卖对称模型。
         aum/max_participation/impact_coeff_bps: 资金规模、参与率上限和平方根冲击系数。
+        qlib_data_dir: 可选 qlib_data 根目录；提供时复用共享 ST/IPO/退市资格掩码，
+            省略时不读取真实数据文件。
     出参:
         可 JSON 序列化的多头组合指标、递延日数、未成交/违约统计与最终持仓。
     边界:
@@ -217,9 +223,19 @@ def simulate_long_only(
         if cost_model is not None
         else TransactionCostModel.from_round_trip_cost_bps(float(cost_bps))
     )
-    frame, bench, instruments = _normalise_panel(panel, benchmark_returns)
+    frame, bench, instruments = _normalise_panel(
+        panel, benchmark_returns, qlib_data_dir=qlib_data_dir
+    )
     dates = list(frame.index.get_level_values("datetime").unique().sort_values())
     all_inst = list(instruments)
+    eligibility_summary = {
+        "masked_rows": int((~frame["research_eligible"]).sum()),
+        "st_masked": int(frame["is_st"].sum()),
+        "ipo_masked": int(frame["ipo_too_new"].sum()),
+        "delisted_masked": int(frame["delisted"].sum()),
+        "limit_up_rows": int(frame["limit_up"].sum()),
+        "limit_down_rows": int(frame["limit_down"].sum()),
+    }
     weights = pd.Series(0.0, index=all_inst, dtype=float)
     rows: list[dict] = []
     deferred_holding_days = 0
@@ -245,9 +261,15 @@ def simulate_long_only(
             suspended = day["suspended"].fillna(True).astype(bool)
             limit_up = day["limit_up"].fillna(False).astype(bool)
             limit_down = day["limit_down"].fillna(False).astype(bool)
+            eligible = day["research_eligible"].fillna(False).astype(bool)
+            delisted = day["delisted"].fillna(False).astype(bool)
             amount = day["amount"].fillna(0.0).astype(float)
             industry = day["industry"].fillna("Unknown").astype(str).to_dict()
-            valid_scores = scores.dropna().sort_values(ascending=False, kind="stable")
+            valid_scores = (
+                scores.where(eligible)
+                .dropna()
+                .sort_values(ascending=False, kind="stable")
+            )
             ranked = valid_scores.index.tolist()
             desired = ranked[: int(top_k)]
             desired_set = set(desired)
@@ -257,7 +279,7 @@ def simulate_long_only(
             for name, w in weights.items():
                 if w <= 1e-12:
                     continue
-                if bool(suspended.get(name, True)):
+                if bool(suspended.get(name, True)) or bool(delisted.get(name, False)):
                     fixed[name] = float(w)
                     if name not in desired_set:
                         new_deferred_sell.add(name)
@@ -422,6 +444,7 @@ def simulate_long_only(
         "deferred_holding_days": int(deferred_holding_days),
         "unfilled_orders": int(unfilled_orders),
         "participation_violations": int(participation_violations),
+        "eligibility_summary": eligibility_summary,
         "max_participation": (
             None if not np.isfinite(max_participation_seen) else float(max_participation_seen)
         ),
@@ -528,6 +551,7 @@ def run_capacity_curve(
     max_industry_weight: float = 0.30,
     rebalance_days: int = 5,
     impact_coeff_bps: float = 10.0,
+    qlib_data_dir: Optional[Path | str] = None,
 ) -> dict:
     """复用可实施多头模拟器生成资金规模与参与率情景曲线。
 
@@ -536,6 +560,7 @@ def run_capacity_curve(
         aum_levels: 资金规模情景；不得据此宣称真实容量上限。
         max_participation/cost_bps/impact_coeff_bps: 参与率上限、成本与冲击假设。
         top_k/max_position_weight/max_industry_weight/rebalance_days: 固定交易规则。
+        qlib_data_dir: 可选 qlib_data 根目录，透传给共享 A 股资格掩码。
     出参:
         evidence_status、assumptions 与 rows；每行报告净收益、换手和约束违约。
     边界:
@@ -559,6 +584,7 @@ def run_capacity_curve(
             aum=aum,
             max_participation=max_participation,
             impact_coeff_bps=impact_coeff_bps,
+            qlib_data_dir=qlib_data_dir,
         )
         rows.append({
             "aum": aum,
@@ -603,6 +629,7 @@ def run_implementable_study(
     aum_levels: Sequence[float] = (1e8, 5e8, 1e9, 5e9),
     max_participation: float = 0.10,
     impact_coeff_bps: float = 10.0,
+    qlib_data_dir: Optional[Path | str] = None,
 ) -> dict:
     """运行阶段 1 的可实施多头、独立研究多空与容量情景报告。
 
@@ -610,6 +637,7 @@ def run_implementable_study(
         panel/benchmark_returns: 与 simulate_long_only 一致。
         cost_bps_scenarios: 完整往返成本情景，至少包含 25/50bp 等档位。
         aum_levels: 资金规模情景；结果仅为离线情景，不输出无依据容量结论。
+        qlib_data_dir: 可选 qlib_data 根目录，透传给共享 A 股资格掩码。
     出参:
         long_only: {成本档位: 指标}；
         long_short_research: 与可实施多头分开的现有分层多空指标；
@@ -632,6 +660,7 @@ def run_implementable_study(
             max_industry_weight=max_industry_weight,
             rebalance_days=rebalance_days,
             cost_bps=c_bps,
+            qlib_data_dir=qlib_data_dir,
         )
 
     flat = panel.reset_index()
@@ -654,6 +683,7 @@ def run_implementable_study(
         max_industry_weight=max_industry_weight,
         rebalance_days=rebalance_days,
         impact_coeff_bps=impact_coeff_bps,
+        qlib_data_dir=qlib_data_dir,
     )
     return {
         "long_only": long_only,

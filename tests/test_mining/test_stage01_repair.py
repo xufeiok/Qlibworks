@@ -210,6 +210,102 @@ def test_filter_untradeable_labels_uses_st_specific_limit(monkeypatch):
     assert out.loc[("000002.SZ", pd.Timestamp("2020-01-02")), "LABEL_5D"] == 0.2
 
 
+def test_filter_untradeable_labels_uses_board_specific_limit_thresholds(monkeypatch):
+    """创业板 20% 涨跌停不得被主板 9.5% 阈值误杀，主板仍按 9.5% 识别。"""
+    from qlworks.factors import filter_utils as fu
+
+    idx = pd.MultiIndex.from_tuples(
+        [
+            ("300001.SZ", pd.Timestamp("2020-01-02")),
+            ("600001.SH", pd.Timestamp("2020-01-02")),
+        ],
+        names=["instrument", "datetime"],
+    )
+    label_df = pd.DataFrame({"LABEL_5D": [0.2, 0.3]}, index=idx)
+
+    class FakeD:
+        @staticmethod
+        def features(instruments, exprs, start_time, end_time, freq="day"):
+            expr = exprs[0]
+            if "Ref($open, -1)" in str(expr):
+                vals = [0.12, 0.12]
+            else:
+                vals = [False, False]
+            return pd.DataFrame({expr: vals}, index=idx)
+
+    monkeypatch.setattr(fu, "_HAS_QLIB", True)
+    monkeypatch.setattr(fu, "D", FakeD, raising=False)
+    monkeypatch.setattr(fu, "_load_st_periods", lambda data_dir=None: {})
+    out = fu.filter_untradeable_labels(
+        label_df,
+        ["300001.SZ", "600001.SH"],
+        "2020-01-01",
+        "2020-02-01",
+        horizon=5,
+        filter_st=True,
+    )
+    assert out.loc[("300001.SZ", pd.Timestamp("2020-01-02")), "LABEL_5D"] == 0.2
+    assert np.isnan(out.loc[("600001.SH", pd.Timestamp("2020-01-02")), "LABEL_5D"])
+
+
+def test_shared_ashare_mask_fails_closed_when_all_txt_missing(tmp_path):
+    """IPO 250 日与退市来源缺失时不得静默放行。"""
+    from qlworks.factors import filter_utils as fu
+
+    idx = pd.MultiIndex.from_tuples(
+        [("600001.SH", pd.Timestamp("2020-07-01"))],
+        names=["instrument", "datetime"],
+    )
+    panel = pd.DataFrame(
+        {"volume": [1e7], "change_pct": [0.0]},
+        index=idx,
+    )
+    fu._load_stock_name_map.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="all.txt"):
+            fu.build_ashare_mask(
+                panel,
+                filter_st=False,
+                filter_new_stocks=True,
+                data_dir=tmp_path,
+            )
+    finally:
+        fu._load_stock_name_map.cache_clear()
+
+
+def test_shared_ashare_mask_keeps_file_st_when_explicit_false(tmp_path):
+    """qlib_data_dir 的 ST 状态不得被显式 is_st=False 覆盖，仍按 5% 识别跌停。"""
+    from qlworks.factors import filter_utils as fu
+
+    (tmp_path / "instruments").mkdir(parents=True)
+    (tmp_path / "instruments" / "st_periods.csv").write_text(
+        "code,start_date,end_date\n600001,20200101,20201231\n",
+        encoding="utf-8",
+    )
+    idx = pd.MultiIndex.from_tuples(
+        [("600001.SH", pd.Timestamp("2020-07-01"))],
+        names=["instrument", "datetime"],
+    )
+    panel = pd.DataFrame(
+        {"is_st": [False], "volume": [1e7], "change_pct": [-0.052]},
+        index=idx,
+    )
+    fu._load_stock_name_map.cache_clear()
+    fu._load_st_periods.cache_clear()
+    try:
+        mask = fu.build_ashare_mask(
+            panel,
+            filter_st=True,
+            filter_new_stocks=False,
+            data_dir=tmp_path,
+        )
+    finally:
+        fu._load_stock_name_map.cache_clear()
+        fu._load_st_periods.cache_clear()
+    assert bool(mask.loc[idx[0], "is_st"]) is True
+    assert bool(mask.loc[idx[0], "limit_down"]) is True
+
+
 def test_shared_tradeable_mask_masks_labels_and_fails_closed(monkeypatch):
     """共享资格掩码只置空标签，数据异常时向上抛出。"""
     from qlworks.factors import filter_utils as fu
