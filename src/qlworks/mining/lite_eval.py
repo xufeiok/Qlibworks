@@ -13,8 +13,8 @@
 [口径说明 — 必须与 A 段一致的部分]
     1) 标签：pipeline_config.LABEL_EXPR → 可交易性过滤 → DK_L（行业+市值中性化
        + 截面分位化），直接复用 label_pipeline，不自行重算。
-    2) IC：逐日截面 Spearman → 每 5 个交易日一期取均值 → 周频 IC。
-       与 scripts/training/factor_screen.py:450 起的口径逐位一致。
+    2) IC：逐日截面 Spearman → 日历 W-FRI 分组有效日均值 → 周频 IC。
+       与 scripts/training/factor_screen.py、deep_eval 共用 weekly_ic 工具。
     3) ICIR：周频 IC 均值 / Newey-West 修正后的样本标准差
        （5 日重叠标签会让原生 std 虚高 √5，必须用 NW）。
 
@@ -51,6 +51,11 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from qlworks.evaluation.weekly_ic import (
+    WEEKLY_IC_VERSION,
+    aggregate_weekly_ic,
+    weekly_index,
+)
 from qlworks.mining import grammar as G
 from qlworks.pipeline_config import (
     DEFAULT_COST_MODEL,
@@ -330,7 +335,7 @@ _REF_JOB: Dict[str, object] = {}
 
 
 def _ref_worker_init(wh_dir: str, inst_list, t0: str, t1: str,
-                     idx, cols, y_vals, week_idx, wk_index) -> None:
+                     idx, cols, y_vals, wk_index) -> None:
     """子进程初始化：一次性接收只读的标签宽表与面板配置（避免每条因子重复传参）。"""
     _REF_JOB.clear()
     _REF_JOB.update(
@@ -338,7 +343,7 @@ def _ref_worker_init(wh_dir: str, inst_list, t0: str, t1: str,
         t0=pd.Timestamp(t0), t1=pd.Timestamp(t1),
         idx=idx, cols=cols,
         y=pd.DataFrame(y_vals, index=idx, columns=cols),
-        week_idx=week_idx, wk_index=wk_index,
+        wk_index=wk_index,
     )
 
 
@@ -368,8 +373,9 @@ def _ref_worker_one(name: str):
         xr = w.where(mask2).rank(axis=1).to_numpy(dtype="float64")
         yr = y_df.where(mask2).rank(axis=1).to_numpy(dtype="float64")
         ic = LiteEval._rowwise_corr(xr, yr)  # 逐日 Spearman IC
-        wk = pd.Series(ic, index=idx).groupby(st["week_idx"]).mean()
-        wk.index = st["wk_index"]
+        wk = aggregate_weekly_ic(
+            pd.Series(ic, index=idx), min_valid_days=1, drop_empty=False
+        ).mean.reindex(st["wk_index"])
         return name, wk.to_numpy(dtype="float64")
     except Exception:
         return name, None
@@ -1477,15 +1483,22 @@ class LiteEval:
                 print(f"  [警告] 行业市值正交 IC 计算失败: {exc}", file=sys.stderr)
                 ic_mat = None
             if ic_mat is not None and not ic_mat.empty:
-                n_rows = len(ic_mat)
-                wk_idx = np.arange(n_rows) // 5
+                weekly_frame = aggregate_weekly_ic(
+                    ic_mat, min_valid_days=1
+                ).mean
                 for name in neu_wides:
                     if name not in ic_mat.columns:
                         continue
-                    s_full = pd.Series(ic_mat[name].to_numpy(dtype="float64"))
+                    s_full = pd.to_numeric(
+                        ic_mat[name], errors="coerce"
+                    ).replace([np.inf, -np.inf], np.nan).dropna()
                     if int(s_full.notna().sum()) < 60:
                         continue
-                    wk = s_full.groupby(wk_idx).mean().dropna()
+                    wk = (
+                        weekly_frame[name].dropna()
+                        if name in weekly_frame.columns
+                        else pd.Series(dtype=float)
+                    )
                     sd_w = float(wk.std(ddof=1)) if len(wk) > 2 else np.nan
                     out[name]["indmv_ic"] = float(s_full.mean())
                     out[name]["indmv_icir"] = (
@@ -1499,7 +1512,7 @@ class LiteEval:
         """对照池周频 IC 缓存路径，包含抽样版本、字段集合与标签周期。"""
         h = max(int(horizon or 5), 1)
         return self.cache_dir / (
-            f"ref_v2_h{h}_{self.n}_{self.start}_{self.end}_s{self.seed}_"
+            f"ref_v2_h{h}_{WEEKLY_IC_VERSION}_{self.n}_{self.start}_{self.end}_s{self.seed}_"
             f"{self._sample_sig()}_{self._fields_sig()}.parquet"
         )
 
@@ -1563,11 +1576,9 @@ class LiteEval:
                 )
             y_df = self._label_wide
             idx, cols = y_df.index, y_df.columns
-            week_idx = np.arange(len(idx)) // 5
-            wk_index = pd.DatetimeIndex(
-                pd.to_datetime(idx).to_series().groupby(week_idx).last().values)
+            wk_index = weekly_index(idx)
             init_args = (str(wh), list(self.instruments), self.start, self.end,
-                         idx, cols, y_df.to_numpy(dtype="float64"), week_idx, wk_index)
+                         idx, cols, y_df.to_numpy(dtype="float64"), wk_index)
             new_cols: Dict[str, np.ndarray] = {}
             n_proc = max(1, min(8, (os.cpu_count() or 4), len(missing)))
             try:
@@ -1764,20 +1775,25 @@ class LiteEval:
     def _metrics_core(self, daily_ic: pd.DataFrame, cov: pd.Series, nuniq: pd.Series,
                       names: Sequence[str],
                       progress: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """逐日 IC → 周频聚合（每 5 个交易日一期）→ 指标表。"""
+        """逐日 IC → 日历 W-FRI 有效日均值 → 指标表。"""
         from qlworks.evaluation.ic_analysis import calc_newey_west_tstat
 
         if daily_ic.empty:
             metrics = pd.DataFrame({"coverage": cov, "nunique": nuniq})
             return metrics, pd.DataFrame()
 
-        # 周频口径：每 5 个交易日一期（与 factor_screen.py:459 一致）
-        n_rows = len(daily_ic)
-        week_idx = np.arange(n_rows) // 5
-        weekly = daily_ic.groupby(week_idx).mean()
-        date_idx = pd.to_datetime(daily_ic.index)
-        last_dates = date_idx.to_series().groupby(week_idx).last()
-        weekly.index = pd.DatetimeIndex(last_dates.values)
+        # 周频口径：日历 W-FRI 分组的有效日均值（与 factor_screen/deep_eval 共用）
+        weekly_bundle = aggregate_weekly_ic(daily_ic, min_valid_days=1)
+        weekly = weekly_bundle.mean.copy()
+        weekly.attrs["weekly_ic_version"] = weekly_bundle.version
+        weekly.attrs["weekly_ic_counts"] = weekly_bundle.counts.astype(int).to_dict(
+            orient="list"
+        )
+        weekly.attrs["weekly_ic_count_index"] = [
+            pd.Timestamp(ts).date().isoformat() for ts in weekly_bundle.counts.index
+        ]
+        weekly.attrs["weekly_ic_boundary_week_rule"] = weekly_bundle.boundary_week_rule
+        weekly.attrs["weekly_ic_min_valid_days"] = weekly_bundle.min_valid_days
 
         ic_mean = weekly.mean(axis=0)
         ic_std = weekly.std(axis=0, ddof=1).replace(0, np.nan)

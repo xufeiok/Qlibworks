@@ -256,6 +256,24 @@ class TransactionCostModel:
         """用单腿往返总成本构造模型，供准入门槛档位复用。"""
         return cls(entry_bps=float(bps), exit_bps=0.0, impact_bps=0.0)
 
+    @classmethod
+    def from_round_trip_cost_bps(cls, bps: float) -> "TransactionCostModel":
+        """用完整往返成本构造买卖对称模型，供多头净值情景复用。
+
+        入参:
+            bps: 单腿完整买入+卖出的往返成本（基点），必须非负有限。
+        出参:
+            买卖各占一半的 TransactionCostModel。
+        边界:
+            初始建仓只支付买入侧成本；完整换手（全卖+全买）才支付完整往返成本。
+        异常:
+            非法 bps 由 __post_init__ 抛出 ValueError。
+        注意:
+            仅用于显式成本情景；旧 from_leg_round_trip_bps 口径保持不变。
+        """
+        half = float(bps) / 2.0
+        return cls(entry_bps=half, exit_bps=half, impact_bps=0.0)
+
     def long_short_cost_rate(self, turnover: float) -> float:
         """计算多空组合扣费比例。
 
@@ -267,6 +285,27 @@ class TransactionCostModel:
         """
         t = max(float(turnover or 0.0), 0.0)
         return 2.0 * t * self.round_trip_per_leg_bps / 10000.0
+
+    def long_only_cost_rate(self, buy_turnover: float, sell_turnover: float) -> float:
+        """计算可实施多头组合的买入与卖出成本率。
+
+        入参:
+            buy_turnover: 组合权重口径的买入成交比例。
+            sell_turnover: 组合权重口径的卖出成交比例。
+        出参:
+            小数成本率；完整卖出+买入支付 entry+exit+impact 的往返成本。
+        边界:
+            负换手按 0 处理；冲击成本按买卖各半分摊。
+        异常:
+            float 转换失败时抛出 ValueError。
+        注意:
+            该口径只用于多头组合，多空研究口径继续使用 long_short_cost_rate。
+        """
+        buys = max(float(buy_turnover or 0.0), 0.0)
+        sells = max(float(sell_turnover or 0.0), 0.0)
+        entry_rate = (self.entry_bps + self.impact_bps / 2.0) / 10000.0
+        exit_rate = (self.exit_bps + self.impact_bps / 2.0) / 10000.0
+        return buys * entry_rate + sells * exit_rate
 
     def version(self) -> str:
         """返回成本模型版本摘要，供实验身份绑定。"""

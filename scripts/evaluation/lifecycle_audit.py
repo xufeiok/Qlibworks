@@ -41,6 +41,7 @@ LIFECYCLE_LOG_PATH = REGISTRY_DIR / "lifecycle_log.json"
 MONITOR_PATH = WAREHOUSE_DIR / "lifecycle_monitor.csv"
 
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
+from qlworks.evaluation.weekly_ic import aggregate_weekly_ic  # noqa: E402
 from qlworks.pipeline_config import LABEL_EXPR, LABEL_NAME, INSTRUMENTS  # noqa: E402
 
 # ── 状态机参数（对齐计划 §5 P2-2） ──
@@ -138,7 +139,7 @@ def load_factor_series(name: str, start: str, end: str) -> pd.Series | None:
 
 
 def weekly_ic_series(factor_s: pd.Series, label_s: pd.Series, min_cross: int = MIN_CROSS) -> pd.Series:
-    """周频 IC（每周最后一个交易日截面的 Spearman IC，与筛选端周频面板口径一致）"""
+    """周频 IC（日历 W-FRI 分组的有效日 Spearman IC 均值）。"""
     frame = pd.concat({"f": factor_s, "y": label_s}, axis=1).dropna()
     if frame.empty:
         return pd.Series(dtype=float)
@@ -156,10 +157,14 @@ def weekly_ic_series(factor_s: pd.Series, label_s: pd.Series, min_cross: int = M
     ds = pd.Series(daily, dtype=float)
     if ds.empty:
         return ds
-    # 周频聚合：取每周最后交易日 IC（周内最后一截面）
-    ds.index = pd.to_datetime(ds.index)
-    weekly = ds.groupby(pd.Grouper(freq="W-FRI")).last().dropna()
-    return weekly
+    bundle = aggregate_weekly_ic(ds, min_valid_days=1)
+    out = bundle.mean.dropna()
+    out.attrs["weekly_ic_version"] = bundle.version
+    out.attrs["weekly_ic_counts"] = (
+        bundle.counts.reindex(out.index).astype(int).tolist()
+    )
+    out.attrs["weekly_ic_boundary_week_rule"] = bundle.boundary_week_rule
+    return out
 
 
 def rolling_icir(weekly_ic: pd.Series, window: int = ICIR_WINDOW_WEEKS) -> pd.Series:

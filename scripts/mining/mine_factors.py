@@ -50,12 +50,14 @@ from qlworks.mining.ledger import (  # noqa: E402
 )
 from qlworks.mining.lite_eval import LiteEval       # noqa: E402
 from qlworks.runtime_manifest import collect_runtime_manifest  # noqa: E402
+from qlworks.evaluation.weekly_ic import WEEKLY_IC_VERSION  # noqa: E402
 from qlworks.experiment_identity import build_experiment_identity  # noqa: E402
 from qlworks.pipeline_config import (  # noqa: E402
     COST_MODEL_VERSION,
     ELIGIBILITY_VERSION,
     FAMILY_CORE_THRESHOLDS,
     FAMILY_DEFAULT_HORIZON,
+    INSTRUMENTS,
     MINING_END_DATE,
     MINING_START_DATE,
 )
@@ -100,6 +102,40 @@ def _horizon_for_family(family: str) -> int:
     return int(FAMILY_DEFAULT_HORIZON.get(family, FAST_LABEL_HORIZON))
 
 
+def _build_identity_context(args, lite, panel_version: str, manifest: dict) -> Dict[str, str]:
+    """构造挖掘阶段统一实验身份上下文。
+
+    入参:
+        args: 含 engine/start/end/n_instruments 的运行参数。
+        lite: LiteEval 实例，提供样本与 Qlib 数据源签名。
+        panel_version: 由抽样与面板配置生成的版本。
+        manifest: 运行时数据快照清单。
+    出参:
+        可直接传入 build_experiment_identity 的上下文字典。
+    边界:
+        universe_version 同时编码基础股票池、抽样数量与样本签名，池变化必产生新身份。
+    异常:
+        lite 缺少签名方法时向上抛出，避免用空版本静默生成身份。
+    注意:
+        searcher 记录真实搜索来源；trial_kind 固定 auto，仅生产自动挖掘入口使用。
+    """
+    return {
+        "data_snapshot_id": str(manifest.get("data_snapshot_id") or ""),
+        "qlib_source_sig": lite.qlib_source_sig(),
+        "panel_version": str(panel_version),
+        "eligibility_version": ELIGIBILITY_VERSION,
+        "engine": str(args.engine),
+        "window_start": str(args.start),
+        "window_end": str(args.end),
+        "universe_version": (
+            f"{INSTRUMENTS}:sample_n={int(args.n_instruments)}:{lite._sample_sig()}"
+        ),
+        "searcher": str(args.engine),
+        "trial_kind": "auto",
+        "weekly_ic_version": WEEKLY_IC_VERSION,
+    }
+
+
 def _risk_fast_gate(row: dict, min_coverage: float) -> bool:
     """risk 家族快筛门。
 
@@ -118,7 +154,8 @@ def _risk_fast_gate(row: dict, min_coverage: float) -> bool:
     )
 
 
-def _dsr_from_weekly_icir(icir: float, n_eff: float, sr_std: float, n_obs: int) -> float:
+def _dsr_from_weekly_icir(icir: float, n_eff: float, sr_std: float, n_obs: int,
+                          skew: float = 0.0, kurt: float = 3.0) -> float:
     """用周频未年化 ICIR 计算 Deflated Sharpe Ratio。
 
     入参:
@@ -126,6 +163,8 @@ def _dsr_from_weekly_icir(icir: float, n_eff: float, sr_std: float, n_obs: int) 
         n_eff: 有效独立试次数。
         sr_std: 周频 ICIR 的经验标准差。
         n_obs: 周频观测数。
+        skew/kurt: 显式传入的经验偏度与非超额峰度；省略时为高斯近似，
+            由上层报告中的 statistics_mode 明确标注。
     出参:
         DSR 概率。
     """
@@ -136,6 +175,8 @@ def _dsr_from_weekly_icir(icir: float, n_eff: float, sr_std: float, n_obs: int) 
         n_trials=max(int(round(float(n_eff))), 1),
         sr_std=float(sr_std),
         n_obs=max(int(n_obs), 2),
+        skew=float(skew),
+        kurt=float(kurt),
     )
 
 
@@ -229,10 +270,11 @@ def _load_pbo_series(led, family: str, horizon: int, panel_version: str,
         sql += " AND panel_version IN (?, ?, '')"
         args.extend([str(panel_version), LEGACY_PANEL_VERSION])
     sql += (
+        " AND weekly_ic_version = ? "
         " AND ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
         "ORDER BY rowid DESC LIMIT ?"
     )
-    args.append(int(limit))
+    args.extend([WEEKLY_IC_VERSION, int(limit)])
     rows = led.conn.execute(sql, args).fetchall()
     out: List[np.ndarray] = []
     for row in rows:
@@ -265,6 +307,7 @@ def _apply_overfit_gate(
     min_dsr: float,
     max_pbo: float,
     rejected: dict,
+    weekly_of: Optional[Dict[str, Sequence[float]]] = None,
 ) -> Tuple[List[Tuple[str, float, float]], dict]:
     """DSR/PBO 硬门：DSR 不足或家族 PBO 过热时拦截 alpha 候选。
 
@@ -276,6 +319,8 @@ def _apply_overfit_gate(
         min_dsr: 允许准入的最低 DSR。
         max_pbo: 超过即冻结该家族/周期分组的 PBO 上限。
         rejected: 拒绝计数（就地累加 overfit）。
+        weekly_of: 指纹到周频 IC 序列的映射。传入时启用经验矩 DSR；
+            任一候选缺序列即 fail-closed。仅旧调用不传时保留显式标注的高斯近似。
     出参:
         (通过候选, 过拟合报告)；计算异常或证据不足时 fail-closed 拦截 alpha。
     异常:
@@ -325,41 +370,142 @@ def _apply_overfit_gate(
                     (fam, h, panel_version, LEGACY_PANEL_VERSION),
                 ).fetchall()
                 nw = int(np.median([r[0] for r in rows])) if rows else 0
-                n_eff = float(
-                    ledger.effective_n(
+                n_eff_method = ""
+                series_coverage = None
+                legacy_weekly_ic_count = 0
+                requires_reevaluation = False
+                try:
+                    mult = ledger.multiplicity_summary(
                         family=fam, horizon=h, panel_version=panel_version
-                    ) or 0.0
-                )
-                hist = ledger.icir_history(
-                    limit=2000, family=fam, horizon=h,
-                    panel_version=panel_version,
-                )
-                sr_std = _sr_std_from_signed_history(hist, nw)
+                    )
+                    n_eff = float(mult.get("n_eff") or 0.0)
+                    n_eff_method = str(mult.get("method") or "")
+                    series_coverage = float(mult.get("series_coverage", 0.0))
+                    legacy_weekly_ic_count = int(
+                        mult.get("legacy_weekly_ic_count", 0) or 0
+                    )
+                    requires_reevaluation = bool(
+                        mult.get("requires_reevaluation", False)
+                    )
+                except (AttributeError, TypeError):
+                    n_eff = float(
+                        ledger.effective_n(
+                            family=fam, horizon=h, panel_version=panel_version
+                        ) or 0.0
+                    )
+                    n_eff_method = "effective_n_fallback"
+                if weekly_of is None:
+                    hist = ledger.icir_history(
+                        limit=2000, family=fam, horizon=h,
+                        panel_version=panel_version,
+                    )
+                    history_transform = "reported_icir_legacy"
+                    sr_std = _sr_std_from_signed_history(hist, nw)
+                    sr_std_reason = ""
+                else:
+                    try:
+                        hist = ledger.icir_history(
+                            limit=2000, family=fam, horizon=h,
+                            panel_version=panel_version,
+                            transform="weekly_raw_sharpe",
+                        )
+                    except TypeError:
+                        # 旧/替身账本不支持显式变换时，严禁回退旧 reported ICIR。
+                        hist = []
+                    history_transform = "weekly_raw_sharpe"
+                    if len(hist) < 2:
+                        sr_std = float("nan")
+                        sr_std_reason = "insufficient_comparable_history"
+                    else:
+                        sr_std = _sr_std_from_signed_history(hist, nw)
+                        sr_std_reason = ""
                 group_stats[key] = {
                     "n_weeks": nw,
                     "n_eff": n_eff,
                     "sr_std": sr_std,
                     "history_n": len(hist),
+                    "history_transform": history_transform,
+                    "sr_std_reason": sr_std_reason,
+                    "n_eff_method": n_eff_method,
+                    "series_coverage": series_coverage,
+                    "legacy_weekly_ic_count": legacy_weekly_ic_count,
+                    "requires_reevaluation": requires_reevaluation,
+                    "statistics_mode": (
+                        "empirical" if weekly_of is not None else "assumed_gaussian"
+                    ),
                 }
             gs = group_stats[key]
             nw = int(gs["n_weeks"])
             n_eff = float(gs["n_eff"])
             sr_std = float(gs["sr_std"])
             dv = np.nan
-            if nw >= 2 and n_eff > 0 and icir is not None and np.isfinite(icir):
-                dv = _dsr_from_weekly_icir(
-                    abs(float(icir)), n_eff, sr_std, nw
-                )
+            stats_mode = "assumed_gaussian" if weekly_of is None else "empirical"
+            dsr_reason = ""
+            skew_val = 0.0 if weekly_of is None else None
+            kurt_val = 3.0 if weekly_of is None else None
+            n_obs_val = nw
+            sr_weekly_val = (
+                round(abs(float(icir)), 4)
+                if icir is not None and np.isfinite(icir) else None
+            )
+            sharpe_transform = "reported_icir_legacy"
+            annualized = None
+            if weekly_of is None:
+                if nw >= 2 and n_eff > 0 and icir is not None and np.isfinite(icir):
+                    dv = _dsr_from_weekly_icir(
+                        abs(float(icir)), n_eff, sr_std, nw
+                    )
+            else:
+                from qlworks.mining.overfit import deflated_sharpe_from_series
+
+                series = weekly_of.get(fp)
+                if series is None:
+                    dsr_reason = "missing_weekly_series"
+                elif icir is None or not np.isfinite(icir):
+                    dsr_reason = "invalid_icir"
+                elif int(gs["history_n"]) < 2 or not np.isfinite(sr_std):
+                    dsr_reason = "insufficient_comparable_history"
+                else:
+                    dsr_res = deflated_sharpe_from_series(
+                        series,
+                        n_trials=max(int(round(float(n_eff))), 1),
+                        sr_std=sr_std,
+                        min_obs=20,
+                        direction=1 if float(icir) >= 0.0 else -1,
+                    )
+                    stats_mode = str(dsr_res.get("statistics_mode") or "empirical")
+                    dsr_reason = str(dsr_res.get("reason") or "")
+                    skew_val = dsr_res.get("skew")
+                    kurt_val = dsr_res.get("kurt")
+                    n_obs_val = int(dsr_res.get("n_obs") or 0)
+                    sr_weekly_val = dsr_res.get("sr_weekly")
+                    sharpe_transform = str(
+                        dsr_res.get("sharpe_transform") or "weekly_raw"
+                    )
+                    annualized = bool(dsr_res.get("annualized", False))
+                    if dsr_res.get("valid"):
+                        dv = float(dsr_res["dsr"])
             row = {
                 "fp": fp,
                 "family": fam,
                 "horizon": h,
-                "sr_weekly": round(abs(float(icir)), 4)
-                if icir is not None and np.isfinite(icir) else None,
+                "sr_weekly": (
+                    round(float(sr_weekly_val), 4)
+                    if sr_weekly_val is not None and np.isfinite(float(sr_weekly_val))
+                    else None
+                ),
                 "n_eff": round(n_eff, 1),
-                "sr_std": round(sr_std, 4),
-                "n_obs": nw,
+                "sr_std": round(sr_std, 4) if np.isfinite(sr_std) else None,
+                "n_obs": n_obs_val,
                 "dsr": round(float(dv), 4) if np.isfinite(dv) else None,
+                "skew": round(float(skew_val), 6) if skew_val is not None else None,
+                "kurt": round(float(kurt_val), 6) if kurt_val is not None else None,
+                "statistics_mode": stats_mode,
+                "sharpe_transform": sharpe_transform,
+                "annualized": annualized,
+                "history_transform": gs["history_transform"],
+                "history_n": int(gs["history_n"]),
+                "reason": dsr_reason,
             }
             dsr_rows.append(row)
             if np.isfinite(dv) and float(dv) >= float(min_dsr):
@@ -370,9 +516,19 @@ def _apply_overfit_gate(
         grouped_report = {
             f"{fam}_{h}d": {
                 "n_eff": round(float(v["n_eff"]), 1),
-                "sr_std": round(float(v["sr_std"]), 4),
+                "sr_std": (
+                    round(float(v["sr_std"]), 4)
+                    if np.isfinite(float(v["sr_std"])) else None
+                ),
                 "n_obs": int(v["n_weeks"]),
                 "history_n": int(v["history_n"]),
+                "history_transform": v["history_transform"],
+                "sr_std_reason": v["sr_std_reason"],
+                "n_eff_method": v["n_eff_method"],
+                "series_coverage": v["series_coverage"],
+                "legacy_weekly_ic_count": int(v["legacy_weekly_ic_count"]),
+                "requires_reevaluation": bool(v["requires_reevaluation"]),
+                "statistics_mode": v["statistics_mode"],
             }
             for (fam, h), v in sorted(group_stats.items())
         }
@@ -381,16 +537,20 @@ def _apply_overfit_gate(
             only = next(iter(group_stats.values()))
             overfit["dsr"].update({
                 "n_eff": round(float(only["n_eff"]), 1),
-                "sr_std": round(float(only["sr_std"]), 4),
+                "sr_std": (
+                    round(float(only["sr_std"]), 4)
+                    if np.isfinite(float(only["sr_std"])) else None
+                ),
                 "n_obs": int(only["n_weeks"]),
+                "history_transform": only["history_transform"],
             })
 
         mark_errors: Dict[str, str] = {}
         for item, row, raw_dv in dsr_fails:
             rejected["overfit"] += 1
             reason = (
-                "dsr_below_min" if np.isfinite(raw_dv)
-                else "dsr_not_estimable"
+                row.get("reason")
+                or ("dsr_below_min" if np.isfinite(raw_dv) else "dsr_not_estimable")
             )
             err = _safe_mark(
                 item[0],
@@ -1058,15 +1218,9 @@ def main() -> None:
                   f"panel_seed={args.panel_seed},sample_version={lite._sample_sig()}")
     panel_version = hashlib.sha1(sample_cfg.encode("utf-8")).hexdigest()[:12]
     _manifest = collect_runtime_manifest(data_cutoff=args.end)
-    _identity_context = {
-        "data_snapshot_id": str(_manifest.get("data_snapshot_id") or ""),
-        "qlib_source_sig": lite.qlib_source_sig(),
-        "panel_version": panel_version,
-        "eligibility_version": ELIGIBILITY_VERSION,
-        "engine": args.engine,
-        "window_start": args.start,
-        "window_end": args.end,
-    }
+    _identity_context = _build_identity_context(
+        args, lite, panel_version, _manifest
+    )
 
     print("=" * 70)
     print(f"因子自动挖掘   预算={args.budget}  引擎={args.engine}  家族={args.family}")
@@ -1551,6 +1705,7 @@ def main() -> None:
             ic_mean=ic, ic_std=r["ic_std"],
             icir=icir, icir_nw=icir, win_rate=r["win_rate"],
             n_weeks=r["n_weeks"], ic_weekly=r["weekly"],
+            weekly_ic_version=WEEKLY_IC_VERSION,
             max_corr_inlib=max_corr if np.isfinite(max_corr) else None,
             max_corr_name=max_corr_name,
             verdict=verdict,
@@ -1662,6 +1817,7 @@ def main() -> None:
     passing, _overfit = _apply_overfit_gate(
         passing, ledger, fam_of_fp, h_of_fp, panel_version,
         args.min_dsr, args.max_pbo, rejected,
+        weekly_of={r["fp"]: r["weekly"] for r in rows if not r["error"]},
     )
     t_judge = time.time() - t0 - t_eval
     print(f"  判定+记账耗时 {t_judge:.1f}s")

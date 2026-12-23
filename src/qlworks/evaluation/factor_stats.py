@@ -27,6 +27,12 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from .weekly_ic import (
+    WEEKLY_IC_VERSION,
+    WeeklyICBundle,
+    aggregate_weekly_ic,
+)
+
 logger = logging.getLogger("factor_stats")
 
 
@@ -595,6 +601,46 @@ def nw_icir(ic_series: pd.Series, annual_factor: float = 252.0,
     if nw_std_series <= 1e-12:
         return 0.0
     return mean / nw_std_series * np.sqrt(annual_factor)
+
+
+def weekly_ic_from_daily(
+    daily_ic,
+    *,
+    min_valid_days: int = 1,
+) -> WeeklyICBundle:
+    """复用日历 W-FRI 口径聚合日频 IC，保留每周有效计数。"""
+    if daily_ic is None:
+        daily_ic = pd.Series(dtype=float)
+    elif not isinstance(daily_ic, (pd.Series, pd.DataFrame)):
+        daily_ic = pd.Series(daily_ic, dtype=float)
+    return aggregate_weekly_ic(daily_ic, min_valid_days=min_valid_days)
+
+
+def attach_weekly_ic_stats(
+    ic_stats: dict,
+    *,
+    min_valid_days: int = 1,
+) -> dict:
+    """把统一周频 IC 结果、计数与口径版本写入深评 ic_stats。
+
+    入参:
+        ic_stats: 至少可含 ic_series（日频 IC Series）；缺失时输出空周频结果。
+        min_valid_days: 每周最少有效日数，默认 1（包含首尾部分交易周）。
+    出参:
+        原字典（就地更新）并返回，新增 weekly_ic/weekly_ic_counts 与版本元数据。
+    边界:
+        缺失或非法日频序列不伪造零信号，由下游 DSR/准入门 fail-closed。
+    """
+    stats = ic_stats if isinstance(ic_stats, dict) else {}
+    bundle = weekly_ic_from_daily(
+        stats.get("ic_series"), min_valid_days=min_valid_days
+    )
+    stats["weekly_ic"] = bundle.mean
+    stats["weekly_ic_counts"] = bundle.counts
+    stats["weekly_ic_version"] = bundle.version
+    stats["weekly_ic_boundary_week_rule"] = bundle.boundary_week_rule
+    stats["weekly_ic_min_valid_days"] = bundle.min_valid_days
+    return stats
 
 
 # ══════════════════════════════════════════════════════════════════════

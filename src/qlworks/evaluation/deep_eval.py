@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 import pandas as pd
 
@@ -147,6 +147,111 @@ def factor_label_horizon(factor: dict) -> int:
         if h > 0:
             return h
     return 5
+
+
+def build_eval_experiment_identity(
+    factor: Mapping[str, object],
+    *,
+    horizon: int,
+    pool: str,
+    start_time: str,
+    end_time: str,
+    identity_manifest: Optional[Mapping[str, object]] = None,
+    source_sig: str = "",
+    cost_model_version: Optional[str] = None,
+):
+    """为深评构造统一实验身份。
+
+    入参:
+        factor: 因子定义，含 expr 与 mining_meta（可携带原挖掘身份）。
+        horizon: 当前深评标签周期。
+        pool/start_time/end_time: 股票池与评估窗口。
+        identity_manifest: 运行时数据快照清单。
+        source_sig: Qlib 数据源签名。
+        cost_model_version: 当前深评成本模型版本；省略时沿用原身份或默认模型。
+    出参:
+        ExperimentIdentity；表达式缺失时返回 None。
+    边界:
+        searcher/universe_version 承接原搜索来源，engine 固定 factor_screen，
+        trial_kind 显式标为 deep_eval，使深评与快速挖掘身份隔离但可追溯。
+    异常:
+        身份构造参数非法时向上抛出，不生成降级身份。
+    注意:
+        面板版本、标签版本与窗口全部进入摘要，任一变化都产生新 experiment_id。
+    """
+    from qlworks.experiment_identity import (
+        build_experiment_identity,
+        expression_fingerprint,
+    )
+    from qlworks.evaluation.weekly_ic import WEEKLY_IC_VERSION
+    from qlworks.pipeline_config import DEFAULT_COST_MODEL, ELIGIBILITY_VERSION
+
+    f = dict(factor or {})
+    mining_meta = dict(f.get("mining_meta") or {})
+    prev = dict(
+        mining_meta.get("experiment_identity")
+        or f.get("experiment_identity")
+        or {}
+    )
+    expr = f.get("expr") or f.get("expression") or ""
+    if isinstance(expr, Mapping):
+        expr = expr.get("qlib") or ""
+    fp = expression_fingerprint(
+        str(expr or ""),
+        str(mining_meta.get("fingerprint") or f.get("fingerprint") or ""),
+    )
+    if not fp:
+        return None
+    manifest = dict(identity_manifest or {})
+    h = max(int(horizon or 5), 1)
+    panel_version = str(
+        f.get("panel_version")
+        or mining_meta.get("panel_version")
+        or prev.get("panel_version")
+        or ""
+    )
+    label_version = str(
+        f.get("label_version")
+        or mining_meta.get("label_version")
+        or prev.get("label_version")
+        or f"LABEL_{h}D"
+    )
+    universe_version = str(
+        f.get("universe_version")
+        or mining_meta.get("universe_version")
+        or prev.get("universe_version")
+        or f"{pool}:pit"
+    )
+    searcher = str(
+        prev.get("searcher")
+        or mining_meta.get("searcher")
+        or mining_meta.get("engine")
+        or f.get("searcher")
+        or "manual"
+    )
+    return build_experiment_identity(
+        fp,
+        data_snapshot_id=str(manifest.get("data_snapshot_id") or ""),
+        qlib_source_sig=str(source_sig or ""),
+        panel_version=panel_version,
+        label_version=label_version,
+        cost_model_version=str(
+            cost_model_version
+            or prev.get("cost_model_version")
+            or DEFAULT_COST_MODEL.version()
+        ),
+        eligibility_version=str(
+            prev.get("eligibility_version") or ELIGIBILITY_VERSION
+        ),
+        engine="factor_screen",
+        window_start=start_time,
+        window_end=end_time,
+        horizon=h,
+        universe_version=universe_version,
+        searcher=searcher,
+        trial_kind="deep_eval",
+        weekly_ic_version=WEEKLY_IC_VERSION,
+    )
 
 
 def meta_val(meta: dict, key: str, default=None):
@@ -503,17 +608,13 @@ def evaluate_factor_list(
     from qlworks.evaluation.runner import FactorEvaluator
     from qlworks.config import QLIB_DATA_DIR
     from qlworks.pipeline_config import (
-        ELIGIBILITY_VERSION,
         FILTER_LIMIT_UPDOWN,
         FILTER_NEW_STOCKS,
         FILTER_ST,
         filter_df_by_instrument_periods,
     )
-    from qlworks.experiment_identity import (
-        build_experiment_identity,
-        expression_fingerprint,
-    )
     from qlworks.runtime_manifest import collect_runtime_manifest
+    from .factor_stats import attach_weekly_ic_stats
     from .factor_stats import qlib_source_signature
 
     if qlib_data_dir is None:
@@ -721,34 +822,24 @@ def evaluate_factor_list(
                     category=f.get("category", "satellite"),
                     report_extras=report_extras,
                 )
+            if isinstance(result, dict):
+                result["ic_stats"] = attach_weekly_ic_stats(
+                    result.get("ic_stats") or {}
+                )
             mining_meta = f.get("mining_meta") or {}
-            exp_fp = expression_fingerprint(
-                str(expr or ""), str(mining_meta.get("fingerprint") or "")
-            )
             experiment_id = ""
             experiment_identity: dict = {}
-            if exp_fp:
-                identity_obj = build_experiment_identity(
-                    exp_fp,
-                    data_snapshot_id=str(
-                        identity_manifest.get("data_snapshot_id") or ""
-                    ),
-                    qlib_source_sig=str(source_sig or ""),
-                    panel_version=str(
-                        f.get("panel_version")
-                        or mining_meta.get("panel_version")
-                        or ""
-                    ),
-                    label_version=str(
-                        mining_meta.get("label_version") or label_name or ""
-                    ),
-                    cost_model_version=config.transaction_cost_model().version(),
-                    eligibility_version=ELIGIBILITY_VERSION,
-                    engine=str(mining_meta.get("engine") or "factor_screen"),
-                    window_start=start_time,
-                    window_end=end_time,
-                    horizon=horizon,
-                )
+            identity_obj = build_eval_experiment_identity(
+                f,
+                horizon=horizon,
+                pool=pool,
+                start_time=start_time,
+                end_time=end_time,
+                identity_manifest=identity_manifest,
+                source_sig=source_sig,
+                cost_model_version=config.transaction_cost_model().version(),
+            )
+            if identity_obj is not None:
                 experiment_id = identity_obj.experiment_id
                 experiment_identity = identity_obj.to_dict()
                 result["experiment_id"] = experiment_id

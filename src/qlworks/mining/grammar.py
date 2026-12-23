@@ -45,43 +45,27 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from qlworks.mining import operator_spec as OS
+
 # 表达式语言语义版本：算子集合或求值口径发生不兼容变化时必须递增版本，
 # 试次账本据此生成新的实验身份，避免跨版本复用同名指纹的评估结论。
 GRAMMAR_VERSION = "factor_dsl_v1"
 
-# ───────────────────────────── 算子树白名单 ─────────────────────────────
+# ───────────────────────────── 算子白名单（单源自 OperatorSpec） ─────────────────────────────
 
-# 时序窗口算子：(序列, 窗口/偏移)
-# EMA 与 Mean 同形但权重按衰减分配，更贴近实战的滚动窗口权重，且 qlib 原生支持。
-# 新增 P0 窗口算子：Delta/WMA/Med/Resi/Rsquare 均为 qlib 0.9.7 原生二参数接口。
-TS_WINDOW_OPS = (
-    "Ref", "Mean", "Std", "Sum", "Max", "Min", "Skew", "Kurt", "Rank", "EMA",
-    "Delta", "WMA", "Med", "Resi", "Rsquare",
-)
-# 极值位置算子：(序列, 窗口) → 窗口内最大值/最小值位置 + 1（qlib 0.9.7 口径，1 起）
-# 语义: qlib 原生支持（2026-12-15 探测通过），是"距 N 日高点/低点多少天"这类
-#       经典量价形态的直接表达，此前躺在 UNSUPPORTED_OPS 里白扔掉。
-IDX_OPS = ("IdxMax", "IdxMin")
-# 时序双序列算子：(x, y, 窗口)
-TS_PAIR_OPS = ("Corr", "Cov")
-# 时序回归算子：(y, 窗口)，自变量为窗口内时间索引
-TS_SLOPE_OPS = ("Slope",)
-# 逐元素一元
-UNARY_OPS = ("Abs", "Log", "Sign")
-# 逐元素二元幂
-POWER_OPS = ("Power",)
-# 逻辑与比较
-# 与 qlib 完全同名同义（见 qlib/data/ops.py）：
-#   Greater/Less 是逐元素取大/取小（np.maximum/np.minimum），不是布尔比较；
-#   Gt/Lt/Ge/Le 才是布尔比较，输出 1/0；If 以"非零为真"取左分支。
+# 以下公开常量保留既有导入兼容，实际内容全部由 operator_spec 生成，禁止再手写第二份名单。
+TS_WINDOW_OPS = OS.operator_names("ts_window")
+IDX_OPS = OS.operator_names("idx_window")
+TS_PAIR_OPS = OS.operator_names("pair_window")
+TS_SLOPE_OPS = OS.operator_names("slope_window")
+UNARY_OPS = OS.operator_names("unary")
+POWER_OPS = OS.operator_names("power")
 LOGIC_ARITY = {
-    "If": 3,
-    "Greater": 2, "Less": 2,
-    "Gt": 2, "Lt": 2, "Ge": 2, "Le": 2,
-    "And": 2, "Or": 2,
+    spec.name: spec.arity
+    for spec in OS.list_operator_specs()
+    if spec.category == "logic"
 }
-# 四则
-ARITH_OPS = ("+", "-", "*", "/")
+ARITH_OPS = OS.operator_names("arithmetic")
 # [取值过少修复 2026-12-16] 布尔比较算子：输出只有 {0,1} 两档，单调变换不会增加档位数。
 # 实测本批 40 条中含比较算子的 12 条 12 条全被"取值过少(nunique<50)"拒掉（100% 死亡率），
 # 占整批算力的 30%。唯一有价值的写法是被长窗累加连续化（如 Sum(Ge(...), 60) 得到 61 档）。
@@ -90,10 +74,13 @@ COMPARE_OPS = ("Gt", "Ge", "Lt", "Le", "Eq")
 _ACCUMULATE_OPS = ("Sum", "Mean", "EMA")
 # 布尔比较被累加所需的最短窗口：窗口 w 给出约 w+1 个档位。
 _COMPARE_ACCUM_MIN_WINDOW = 60
-# 已注册但本批次暂不启用：Quantile 为三参数分位算子，按 P1 排期；Resi/Rsquare 已转入 P0。
-UNSUPPORTED_OPS = ("Quantile",)
+# 已注册但未启用算子（仅 Quantile；Eq 保持历史未启用状态）。
+UNSUPPORTED_OPS = tuple(
+    spec.name for spec in OS.list_operator_specs()
+    if not spec.supported and spec.category == "unsupported"
+)
 
-COMMUTATIVE_OPS = ("+", "*", "And", "Or", "Greater", "Less")
+COMMUTATIVE_OPS = OS.commutative_operators()
 
 # 结构上限（超过即判违规，防止表达式爆炸导致求值成本失控）
 # MAX_DEPTH=5：取 4 时 `Std(收益率, 20)` 这类 5 层结构直接被挡，导致挖出来全是浅结构。
@@ -102,7 +89,7 @@ MAX_DEPTH = 5
 MAX_NODES = 12
 
 # 默认窗口集（交易日）
-DEFAULT_WINDOWS = (5, 10, 20, 60, 120, 250)
+DEFAULT_WINDOWS = OS.DEFAULT_WINDOWS
 
 # 季频字段允许的最长时序窗口（交易日）。一个季度约 60 个交易日，
 # 超过这个长度后窗口内有效财务观测仍不足 3 个，Std/Corr/Slope 测的是前向填充痕迹。
@@ -170,6 +157,10 @@ class FieldMeta:
     unit: str = ""
     desc: str = ""
     dim: str = ""
+
+    def to_dict(self) -> dict:
+        """返回字段规格字典，保留 source/freq/pit_lag/dim 等 PIT 元信息。"""
+        return OS.field_spec(self)
 
 
 def default_registry() -> Dict[str, FieldMeta]:
@@ -522,59 +513,29 @@ def _validate(node: Node, errs: List[str], registry: Dict[str, FieldMeta],
         errs.append("空运算节点")
         return
 
-    if op in UNSUPPORTED_OPS:
-        errs.append(f"P0 未实现算子: {op}")
-        return
-
-    # 参数个数
-    if op in TS_WINDOW_OPS or op in IDX_OPS:
-        if len(node.args) != 2:
-            errs.append(f"{op} 需要 2 个参数，实际 {len(node.args)}")
-            return
-    elif op in TS_PAIR_OPS:
-        if len(node.args) != 3:
-            errs.append(f"{op} 需要 3 个参数，实际 {len(node.args)}")
-            return
-    elif op in TS_SLOPE_OPS:
-        if len(node.args) != 2:
-            errs.append(f"{op} 需要 2 个参数，实际 {len(node.args)}")
-            return
-    elif op in UNARY_OPS:
-        if len(node.args) != 1:
-            errs.append(f"{op} 需要 1 个参数，实际 {len(node.args)}")
-            return
-    elif op in POWER_OPS:
-        if len(node.args) != 2:
-            errs.append(f"{op} 需要 2 个参数，实际 {len(node.args)}")
-            return
-    elif op in LOGIC_ARITY:
-        if len(node.args) != LOGIC_ARITY[op]:
-            errs.append(f"{op} 需要 {LOGIC_ARITY[op]} 个参数，实际 {len(node.args)}")
-            return
-    elif op in ARITH_OPS:
-        if len(node.args) != 2:
-            errs.append(f"{op} 需要 2 个参数，实际 {len(node.args)}")
-            return
-    else:
+    spec = OS.get_operator_spec(op)
+    if spec is None:
         errs.append(f"未登记算子: {op}")
         return
+    if not spec.supported:
+        errs.append(f"P0 未实现算子: {op}")
+        return
+    if len(node.args) != spec.arity:
+        errs.append(f"{op} 需要 {spec.arity} 个参数，实际 {len(node.args)}")
+        return
 
-    # 窗口/偏移参数必须是整数常量
-    if op in TS_WINDOW_OPS or op in IDX_OPS:
-        win = _is_int_const(node.args[1])
+    # 窗口/偏移参数必须是整数常量；允许集合与语义由 OperatorSpec 统一提供。
+    if spec.window_arg is not None:
+        win = _is_int_const(node.args[spec.window_arg])
         if win is None:
             errs.append(f"{op} 的窗口必须是整数常量")
-        elif op == "Ref":
-            if win < 1:
-                errs.append(f"Ref 偏移必须 >=1（负偏移会读未来，仅标签表达式允许），实际 {win}")
-        elif win not in DEFAULT_WINDOWS:
-            errs.append(f"{op} 窗口 {win} 不在允许集合 {list(DEFAULT_WINDOWS)}")
-    elif op in TS_PAIR_OPS or op in TS_SLOPE_OPS:
-        win = _is_int_const(node.args[-1])
-        if win is None:
-            errs.append(f"{op} 的窗口必须是整数常量")
-        elif win not in DEFAULT_WINDOWS:
-            errs.append(f"{op} 窗口 {win} 不在允许集合 {list(DEFAULT_WINDOWS)}")
+        elif spec.min_window is not None and win < spec.min_window:
+            label = "Ref 偏移" if op == "Ref" else f"{op} 窗口"
+            errs.append(
+                f"{label}必须 >={spec.min_window}，实际 {win}"
+            )
+        elif spec.allowed_windows is not None and win not in spec.allowed_windows:
+            errs.append(f"{op} 窗口 {win} 不在允许集合 {list(spec.allowed_windows)}")
 
     # 常量除以零
     if op == "/" and node.args[1].const == 0:
@@ -838,6 +799,56 @@ def _rolling_cumsum(a: np.ndarray, w: int) -> np.ndarray:
     out = np.full((t, n), np.nan, dtype=float)
     if t >= w:
         out[w - 1:] = c[w:] - c[:-w]
+    return out
+
+
+def _stable_std_window(values: np.ndarray) -> float:
+    """单窗口两遍法样本标准差，避免大偏移与极端值离窗时的相减误差。"""
+    vals = np.asarray(values, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    if vals.size < 2:
+        return float("nan")
+    mean = float(vals.mean())
+    diff = vals - mean
+    return float(np.sqrt(np.sum(diff * diff) / (vals.size - 1)))
+
+
+def _rolling_std_stable(x: pd.DataFrame, w: int) -> pd.DataFrame:
+    """与 pandas 同口径的滚动样本标准差，对高风险列使用两遍法稳定计算。
+
+    入参:
+        x: 宽表 (index=datetime, columns=instrument)。
+        w: 滚动窗口长度。
+    出参:
+        同形状 DataFrame，min_periods=1，ddof=1。
+    边界:
+        常数列/有效样本 <2 返回 NaN；普通价格列走 pandas 快路径，
+        大偏移或出现极端离群值的列逐窗中心化计算，避免累计和相消。
+    异常:
+        输入非 DataFrame 时由调用方保证，不在此吞错。
+    注意:
+        仅对检测到数值风险列启用逐窗算法，保持常规生产面板吞吐。
+    """
+    fast = x.rolling(w, min_periods=1).std(ddof=1)
+    risky_cols = []
+    for col in x.columns:
+        vals = x[col].to_numpy(dtype=float)
+        finite = vals[np.isfinite(vals)]
+        if finite.size < 2:
+            continue
+        center = float(np.median(finite))
+        mad = float(np.median(np.abs(finite - center)))
+        max_abs = float(np.max(np.abs(finite)))
+        scale = max(mad, 1e-12)
+        if abs(center) > 1e4 * scale or max_abs > 1e4 * max(abs(center), scale):
+            risky_cols.append(col)
+    if not risky_cols:
+        return fast
+    out = fast.copy()
+    for col in risky_cols:
+        out[col] = x[col].rolling(w, min_periods=1).apply(
+            _stable_std_window, raw=True
+        )
     return out
 
 
@@ -1221,6 +1232,12 @@ def _eval_impl(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) ->
 
     op = node.op
     args = node.args
+    spec = OS.get_operator_spec(op)
+    if spec is None or not spec.supported:
+        raise NotImplementedError(f"求值器未登记算子: {op}")
+    custom = OS.get_custom_evaluator(op)
+    if custom is not None:
+        return custom(node, panel, memo)
 
     if op in ARITH_OPS:
         lc, rc = _is_pure_const(args[0]), _is_pure_const(args[1])
@@ -1253,8 +1270,8 @@ def _eval_impl(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) ->
         if op == "Mean":
             return roll.mean()
         if op == "Std":
-            # qlib Std 使用样本标准差（ddof=1），实测对齐验证
-            return roll.std(ddof=1)
+            # qlib Std 使用样本标准差（ddof=1）；高风险数值列使用中心化稳定算法。
+            return _rolling_std_stable(x, w)
         if op == "Sum":
             return roll.sum()
         if op == "Max":

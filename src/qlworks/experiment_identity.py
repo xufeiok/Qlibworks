@@ -88,6 +88,10 @@ class ExperimentIdentity:
     window_start: str = ""
     window_end: str = ""
     horizon: Optional[int] = None
+    universe_version: str = ""
+    searcher: str = ""
+    trial_kind: str = ""
+    weekly_ic_version: str = ""
     schema_version: str = IDENTITY_SCHEMA_VERSION
 
     def to_dict(self) -> dict:
@@ -95,8 +99,19 @@ class ExperimentIdentity:
         return asdict(self)
 
     def version(self) -> str:
-        """返回 16 位十六进制稳定摘要。"""
-        payload = _json_text(self.to_dict())
+        """返回 16 位十六进制稳定摘要。
+
+        说明:
+            新增的 universe_version/searcher/trial_kind/weekly_ic_version 为空时从摘要中省略，
+            使历史身份字典重算结果保持不变；显式填写后参与摘要并隔离新实验。
+        """
+        payload_dict = self.to_dict()
+        for key in (
+            "universe_version", "searcher", "trial_kind", "weekly_ic_version"
+        ):
+            if not payload_dict.get(key):
+                payload_dict.pop(key, None)
+        payload = _json_text(payload_dict)
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
     @property
@@ -123,6 +138,10 @@ class ExperimentIdentity:
             window_start=_date_text(payload.get("window_start")),
             window_end=_date_text(payload.get("window_end")),
             horizon=_timeframe(payload.get("horizon")),
+            universe_version=_text(payload.get("universe_version")),
+            searcher=_text(payload.get("searcher")),
+            trial_kind=_text(payload.get("trial_kind")),
+            weekly_ic_version=_text(payload.get("weekly_ic_version")),
             schema_version=_text(payload.get("schema_version")) or IDENTITY_SCHEMA_VERSION,
         )
 
@@ -142,6 +161,10 @@ def build_experiment_identity(
     window_start: str = "",
     window_end: str = "",
     horizon: Optional[int] = None,
+    universe_version: str = "",
+    searcher: str = "",
+    trial_kind: str = "",
+    weekly_ic_version: str = "",
 ) -> ExperimentIdentity:
     """构造统一实验身份。
 
@@ -150,6 +173,10 @@ def build_experiment_identity(
         grammar_version 等: 评估环境版本；默认取全流程单一事实源常量。
         window_start/window_end: 评估时间边界。
         horizon: 标签持有交易日数。
+        universe_version: 股票池 PIT 定义版本。
+        searcher: 搜索器或人工调参来源（template/random/gp/manual_grid 等）。
+        trial_kind: 试验类型（auto/manual_retune/manual_revaluation 等）。
+        weekly_ic_version: 周频 IC 聚合口径版本；旧结果需显式重评。
     出参:
         不可变 ExperimentIdentity。
     异常:
@@ -174,6 +201,10 @@ def build_experiment_identity(
         window_start=_date_text(window_start),
         window_end=_date_text(window_end),
         horizon=_timeframe(horizon),
+        universe_version=_text(universe_version),
+        searcher=_text(searcher),
+        trial_kind=_text(trial_kind),
+        weekly_ic_version=_text(weekly_ic_version),
     )
 
 

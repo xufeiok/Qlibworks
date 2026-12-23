@@ -37,9 +37,12 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
+from qlworks.evaluation.weekly_ic import WEEKLY_IC_VERSION
+
 # 历史试次未记录面板版本时统一归档到该标签，避免新版本过滤后把历史试次全部漏计。
 LEGACY_PANEL_VERSION = "legacy_pre_pit_v1"
 LEGACY_5D_LABEL_VERSION = "LABEL_5D_LEGACY"
+LEGACY_WEEKLY_IC_VERSION = "legacy_unversioned_weekly_ic_require_reevaluation"
 
 # 试次状态机
 VERDICTS = (
@@ -73,6 +76,7 @@ CREATE TABLE IF NOT EXISTS trials (
     horizon       INTEGER,
     label_version TEXT    DEFAULT '',
     panel_version TEXT    DEFAULT '',
+    weekly_ic_version TEXT DEFAULT '',
     experiment_id TEXT    DEFAULT '',
     identity_json TEXT    DEFAULT '',
     coverage      REAL,
@@ -103,6 +107,10 @@ CREATE TABLE IF NOT EXISTS trial_evaluations (
     cost_model_version TEXT    DEFAULT '',
     panel_version      TEXT    DEFAULT '',
     label_version      TEXT    DEFAULT '',
+    family             TEXT    DEFAULT '',
+    horizon            INTEGER,
+    ic_weekly          BLOB,
+    weekly_ic_version  TEXT    DEFAULT '',
     identity_json      TEXT    NOT NULL DEFAULT '{}',
     verdict            TEXT    DEFAULT 'invalid',
     metrics_json       TEXT    NOT NULL DEFAULT '{}',
@@ -147,6 +155,7 @@ class TrialRecord:
     win_rate: Optional[float] = None
     n_weeks: Optional[int] = None
     ic_weekly: Optional[np.ndarray] = None
+    weekly_ic_version: str = ""
     max_corr_inlib: Optional[float] = None
     max_corr_name: str = ""
     verdict: str = "invalid"
@@ -190,6 +199,7 @@ class Ledger:
             "panel_version": "TEXT DEFAULT ''",
             "experiment_id": "TEXT DEFAULT ''",
             "identity_json": "TEXT DEFAULT ''",
+            "weekly_ic_version": "TEXT DEFAULT ''",
         }
         for name, ddl in additions.items():
             if name not in cols:
@@ -235,6 +245,40 @@ class Ledger:
             "UPDATE trials SET panel_version = ? "
             "WHERE panel_version = '' OR panel_version IS NULL",
             (LEGACY_PANEL_VERSION,),
+        )
+        # 旧库非空周频序列无版本信息，统一标记为旧口径并要求重评，避免 DSR 混用。
+        self.conn.execute(
+            "UPDATE trials SET weekly_ic_version = ? "
+            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
+            "AND (weekly_ic_version IS NULL OR weekly_ic_version = '')",
+            (LEGACY_WEEKLY_IC_VERSION,),
+        )
+        eval_cols = {
+            r["name"]
+            for r in self.conn.execute(
+                "PRAGMA table_info(trial_evaluations)"
+            ).fetchall()
+        }
+        eval_additions = {
+            "family": "TEXT DEFAULT ''",
+            "horizon": "INTEGER",
+            "ic_weekly": "BLOB",
+            "weekly_ic_version": "TEXT DEFAULT ''",
+        }
+        for name, ddl in eval_additions.items():
+            if name not in eval_cols:
+                self.conn.execute(
+                    f"ALTER TABLE trial_evaluations ADD COLUMN {name} {ddl}"
+                )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_evaluations_family_horizon "
+            "ON trial_evaluations(family, horizon, panel_version)"
+        )
+        self.conn.execute(
+            "UPDATE trial_evaluations SET weekly_ic_version = ? "
+            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
+            "AND (weekly_ic_version IS NULL OR weekly_ic_version = '')",
+            (LEGACY_WEEKLY_IC_VERSION,),
         )
 
     # ── 基础查询 ──
@@ -316,8 +360,13 @@ class Ledger:
         """
         if not any((panel_version, grammar_version, cost_model_version)):
             return self.fingerprints()
-        sql = "SELECT DISTINCT fingerprint FROM trial_evaluations WHERE 1=1"
-        args: List = []
+        # 旧周频口径结果必须重评：仅跳过无周频序列或当前口径版本的评估。
+        sql = (
+            "SELECT DISTINCT fingerprint FROM trial_evaluations "
+            "WHERE (ic_weekly IS NULL OR length(ic_weekly) = 0 "
+            "OR weekly_ic_version = ?)"
+        )
+        args: List = [WEEKLY_IC_VERSION]
         if panel_version:
             sql += " AND panel_version = ?"
             args.append(str(panel_version))
@@ -348,6 +397,20 @@ class Ledger:
             return experiment_id_from_identity(identity)
         except Exception:
             return ""
+
+    @staticmethod
+    def _resolve_weekly_ic_version(
+        identity: Dict[str, object],
+        has_weekly: bool,
+        explicit: str = "",
+    ) -> str:
+        """解析周频 IC 口径版本；新写入的非空序列默认当前版本，旧行由迁移标记。"""
+        version = str(explicit or "").strip()
+        if not version:
+            version = str(identity.get("weekly_ic_version") or "").strip()
+        if has_weekly and not version:
+            version = WEEKLY_IC_VERSION
+        return version
 
     @staticmethod
     def _metrics_payload(rec: TrialRecord) -> Dict[str, object]:
@@ -385,22 +448,50 @@ class Ledger:
         metrics: Dict[str, object],
         now: str,
         commit: bool,
+        family: str = "",
+        horizon: Optional[int] = None,
+        ic_weekly: Optional[np.ndarray] = None,
+        weekly_ic_version: Optional[str] = None,
     ) -> None:
-        """写入或刷新一条实验身份历史；同一 experiment_id 幂等更新。"""
+        """写入或刷新一条实验身份历史；同一 experiment_id 幂等更新。
+
+        入参:
+            family/horizon/ic_weekly: 用于把人工重评、调参和深评统一纳入多重检验。
+            其余参数同调用方说明。
+        边界:
+            ic_weekly 按 float32 存储，空序列存 NULL，避免把缺失伪装为零信号。
+        """
         if not experiment_id:
             return
+        blob = None
+        if ic_weekly is not None and len(ic_weekly) > 0:
+            blob = np.asarray(ic_weekly, dtype=np.float32).tobytes()
+        resolved_weekly_version = self._resolve_weekly_ic_version(
+            identity, blob is not None, weekly_ic_version or ""
+        )
+        resolved_horizon = horizon
+        if resolved_horizon is None and identity.get("horizon") is not None:
+            try:
+                resolved_horizon = int(identity["horizon"])
+            except (TypeError, ValueError):
+                resolved_horizon = None
         self.conn.execute(
             """INSERT INTO trial_evaluations(
                 experiment_id, fingerprint, grammar_version, cost_model_version,
-                panel_version, label_version, identity_json, verdict,
+                panel_version, label_version, family, horizon, ic_weekly, weekly_ic_version,
+                identity_json, verdict,
                 metrics_json, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(experiment_id) DO UPDATE SET
                 fingerprint=excluded.fingerprint,
                 grammar_version=excluded.grammar_version,
                 cost_model_version=excluded.cost_model_version,
                 panel_version=excluded.panel_version,
                 label_version=excluded.label_version,
+                family=excluded.family,
+                horizon=excluded.horizon,
+                ic_weekly=excluded.ic_weekly,
+                weekly_ic_version=excluded.weekly_ic_version,
                 identity_json=excluded.identity_json,
                 verdict=excluded.verdict,
                 metrics_json=excluded.metrics_json,
@@ -412,6 +503,10 @@ class Ledger:
                 str(identity.get("cost_model_version") or ""),
                 str(identity.get("panel_version") or ""),
                 str(identity.get("label_version") or ""),
+                str(family or ""),
+                int(resolved_horizon) if resolved_horizon is not None else None,
+                blob,
+                resolved_weekly_version,
                 json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str),
                 str(verdict or "invalid"),
                 json.dumps(metrics or {}, ensure_ascii=False, sort_keys=True, default=str),
@@ -452,6 +547,9 @@ class Ledger:
             json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str)
             if identity else ""
         )
+        weekly_version = self._resolve_weekly_ic_version(
+            identity, bool(blob), rec.weekly_ic_version
+        )
         experiment_id = self._resolve_experiment_id(rec, identity)
         try:
             self.conn.execute(
@@ -459,16 +557,16 @@ class Ledger:
                     fingerprint, expr_qlib, engine, family, seed, gen_params, split,
                     sample_cfg, horizon, label_version, panel_version,
                     coverage, ic_mean, ic_std, icir, icir_nw, win_rate,
-                    n_weeks, ic_weekly, max_corr_inlib, max_corr_name, verdict,
+                    n_weeks, ic_weekly, weekly_ic_version, max_corr_inlib, max_corr_name, verdict,
                     parent_ids, cost_seconds, gate_json, experiment_id,
                     identity_json, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec.fingerprint, rec.expr_qlib, rec.engine, rec.family, rec.seed,
                     rec.gen_params, rec.split, rec.sample_cfg, horizon,
                     rec.label_version, rec.panel_version,
                     rec.coverage, rec.ic_mean, rec.ic_std, rec.icir, rec.icir_nw,
-                    rec.win_rate, rec.n_weeks, blob,
+                    rec.win_rate, rec.n_weeks, blob, weekly_version,
                     rec.max_corr_inlib, rec.max_corr_name, rec.verdict, rec.parent_ids,
                     rec.cost_seconds,
                     json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
@@ -485,6 +583,10 @@ class Ledger:
                     metrics=self._metrics_payload(rec),
                     now=now,
                     commit=False,
+                    family=rec.family,
+                    horizon=horizon,
+                    ic_weekly=rec.ic_weekly,
+                    weekly_ic_version=weekly_version,
                 )
             if commit:
                 self.conn.commit()
@@ -499,6 +601,10 @@ class Ledger:
                     metrics=self._metrics_payload(rec),
                     now=now,
                     commit=commit,
+                    family=rec.family,
+                    horizon=horizon,
+                    ic_weekly=rec.ic_weekly,
+                    weekly_ic_version=weekly_version,
                 )
             return False
 
@@ -538,20 +644,23 @@ class Ledger:
             json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str)
             if identity else ""
         )
+        weekly_version = self._resolve_weekly_ic_version(
+            identity, bool(blob), rec.weekly_ic_version
+        )
         experiment_id = self._resolve_experiment_id(rec, identity)
         self.conn.execute(
             """UPDATE trials SET expr_qlib = ?, engine = ?, family = ?, seed = ?,
                    gen_params = ?, split = ?, sample_cfg = ?, horizon = ?,
                    label_version = ?, panel_version = ?, coverage = ?, ic_mean = ?,
                    ic_std = ?, icir = ?, icir_nw = ?, win_rate = ?, n_weeks = ?,
-                   ic_weekly = ?, max_corr_inlib = ?, max_corr_name = ?, verdict = ?,
+                   ic_weekly = ?, weekly_ic_version = ?, max_corr_inlib = ?, max_corr_name = ?, verdict = ?,
                    cost_seconds = ?, gate_json = ?, experiment_id = ?,
                    identity_json = ?, updated_at = ?
                WHERE fingerprint = ?""",
             (rec.expr_qlib, rec.engine, rec.family, rec.seed, gp, rec.split,
              rec.sample_cfg, horizon, rec.label_version, rec.panel_version,
              rec.coverage, rec.ic_mean, rec.ic_std, rec.icir, rec.icir_nw,
-             rec.win_rate, rec.n_weeks, blob, rec.max_corr_inlib, rec.max_corr_name,
+             rec.win_rate, rec.n_weeks, blob, weekly_version, rec.max_corr_inlib, rec.max_corr_name,
              rec.verdict, rec.cost_seconds,
              json.dumps(rec.extra, ensure_ascii=False) if rec.extra else "",
              experiment_id, identity_json,
@@ -566,6 +675,10 @@ class Ledger:
                 metrics=self._metrics_payload(rec),
                 now=now,
                 commit=False,
+                family=rec.family,
+                horizon=horizon,
+                ic_weekly=rec.ic_weekly,
+                weekly_ic_version=weekly_version,
             )
         if commit:
             self.conn.commit()
@@ -579,6 +692,10 @@ class Ledger:
         verdict: str = "computed",
         metrics: Optional[Dict[str, object]] = None,
         commit: bool = True,
+        family: str = "",
+        horizon: Optional[int] = None,
+        ic_weekly: Optional[np.ndarray] = None,
+        weekly_ic_version: Optional[str] = None,
     ) -> None:
         """写入独立实验身份评估，不覆盖 trials 的最新快筛状态。
 
@@ -589,6 +706,9 @@ class Ledger:
             verdict: 本次实验结论；必须属于状态机枚举。
             metrics: 可审计指标字典。
             commit: 是否立即提交。
+            family/horizon/ic_weekly: 人工调参、重评与下游实验的统计上下文；
+                非空 ic_weekly 会进入 N_eff 相关性折算，防止同公式重评被重复计数。
+            weekly_ic_version: 周频口径版本；缺省时取 identity 或当前共享版本。
         出参: 无。
         边界: 同一 experiment_id 重复写入保持幂等，仅刷新结论与指标。
         异常: 未知 verdict 抛出 ValueError。
@@ -612,6 +732,10 @@ class Ledger:
             metrics=dict(metrics or {}),
             now=time.strftime("%Y-%m-%d %H:%M:%S"),
             commit=commit,
+            family=family,
+            horizon=horizon,
+            ic_weekly=ic_weekly,
+            weekly_ic_version=weekly_ic_version,
         )
 
     def list_evaluations(self, fingerprint: str) -> List[Dict]:
@@ -750,8 +874,22 @@ class Ledger:
     def _load_ic_matrix(self, family: Optional[str] = None,
                         horizon: Optional[int] = None,
                         panel_version: Optional[str] = None,
-                        include_legacy_panel: bool = False) -> List[np.ndarray]:
-        sql = "SELECT ic_weekly FROM trials WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0"
+                        include_legacy_panel: bool = False,
+                        weekly_ic_version: Optional[str] = None) -> List[np.ndarray]:
+        """读取 trials 与人工评估的周频序列并集。
+
+        入参:
+            family/horizon/panel_version/include_legacy_panel: 上下文过滤条件。
+        出参:
+            至少 20 周的序列列表，按 experiment_id 去重 trials 内的重复镜像。
+        边界:
+            trial_evaluations 中与 trials 相同 experiment_id 的行不重复计数；
+            同表达式但不同 experiment_id 的人工调参/重评必须保留并参与相关性折算。
+        """
+        sql = (
+            "SELECT experiment_id, ic_weekly FROM trials "
+            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0"
+        )
         args: List = []
         if family:
             sql += " AND family = ?"
@@ -766,12 +904,50 @@ class Ledger:
             else:
                 sql += " AND panel_version = ?"
                 args.append(str(panel_version))
+        if weekly_ic_version:
+            sql += " AND weekly_ic_version = ?"
+            args.append(str(weekly_ic_version))
         rows = self.conn.execute(sql, args).fetchall()
         out = []
+        seen_experiments: set[str] = set()
         for r in rows:
             arr = np.frombuffer(r["ic_weekly"], dtype=np.float32).astype(float)
             if arr.size >= 20:
                 out.append(arr)
+                eid = str(r["experiment_id"] or "").strip()
+                if eid:
+                    seen_experiments.add(eid)
+
+        eval_sql = (
+            "SELECT experiment_id, ic_weekly FROM trial_evaluations "
+            "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0"
+        )
+        eval_args: List = []
+        if family:
+            eval_sql += " AND family = ?"
+            eval_args.append(family)
+        if horizon is not None:
+            eval_sql += " AND horizon = ?"
+            eval_args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                eval_sql += " AND panel_version IN (?, ?, '')"
+                eval_args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                eval_sql += " AND panel_version = ?"
+                eval_args.append(str(panel_version))
+        if weekly_ic_version:
+            eval_sql += " AND weekly_ic_version = ?"
+            eval_args.append(str(weekly_ic_version))
+        for r in self.conn.execute(eval_sql, eval_args).fetchall():
+            eid = str(r["experiment_id"] or "").strip()
+            if eid and eid in seen_experiments:
+                continue
+            arr = np.frombuffer(r["ic_weekly"], dtype=np.float32).astype(float)
+            if arr.size >= 20:
+                out.append(arr)
+                if eid:
+                    seen_experiments.add(eid)
         return out
 
     def effective_n(self, family: Optional[str] = None,
@@ -794,10 +970,16 @@ class Ledger:
         过滤:
             horizon / panel_version 非空时只读取同周期、同面板版本的 IC 序列。
         """
-        series = self._load_ic_matrix(
-            family=family, horizon=horizon, panel_version=panel_version,
+        return float(self.multiplicity_summary(
+            family=family,
+            horizon=horizon,
+            panel_version=panel_version,
             include_legacy_panel=include_legacy_panel,
-        )
+        )["n_eff"])
+
+    @staticmethod
+    def _effective_n_from_series(series: Sequence[np.ndarray]) -> float:
+        """由周频 IC 序列列表计算有效独立试次数。"""
         n = len(series)
         if n == 0:
             return 0.0
@@ -819,6 +1001,169 @@ class Ledger:
         eig = np.clip(eig, 1e-12, None)
         return float((eig.sum() ** 2) / (eig ** 2).sum())
 
+    def multiplicity_summary(
+        self,
+        family: Optional[str] = None,
+        horizon: Optional[int] = None,
+        panel_version: Optional[str] = None,
+        include_legacy_panel: bool = True,
+    ) -> Dict:
+        """汇总自动试次与人工评估的统一多重检验基数。
+
+        入参:
+            family/horizon/panel_version/include_legacy_panel: 与校正口径一致的过滤器。
+        出参:
+            n_trials: trials 表试次数；
+            n_evaluation_only: 仅在 trial_evaluations 中的独立实验数；
+            n_raw: 去重后的总实验数；
+            n_eff: 基于周频 IC 相关性的有效独立次数；
+            method: correlation_effective_n 或缺少序列时的显式 raw_count_fallback。
+        边界:
+            同 experiment_id 的 trials/trial_evaluations 镜像只计一次；
+            旧口径周频序列只保留在 n_raw/legacy 标记，不进入相关性折算；
+            当前口径缺失序列按独立试次保守叠加，无序列时退回原始计数并明确标注。
+        """
+        n_trials = self.count(
+            family=family,
+            horizon=horizon,
+            panel_version=panel_version,
+            include_legacy_panel=include_legacy_panel,
+        )
+        t_sql = "SELECT experiment_id FROM trials WHERE experiment_id IS NOT NULL AND experiment_id != ''"
+        t_args: List = []
+        if family:
+            t_sql += " AND family = ?"
+            t_args.append(family)
+        if horizon is not None:
+            t_sql += " AND horizon = ?"
+            t_args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                t_sql += " AND panel_version IN (?, ?, '')"
+                t_args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                t_sql += " AND panel_version = ?"
+                t_args.append(str(panel_version))
+        trial_eids = {
+            str(r["experiment_id"])
+            for r in self.conn.execute(t_sql, t_args).fetchall()
+            if r["experiment_id"]
+        }
+        e_sql = "SELECT experiment_id FROM trial_evaluations WHERE 1=1"
+        e_args: List = []
+        if family:
+            e_sql += " AND family = ?"
+            e_args.append(family)
+        if horizon is not None:
+            e_sql += " AND horizon = ?"
+            e_args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                e_sql += " AND panel_version IN (?, ?, '')"
+                e_args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                e_sql += " AND panel_version = ?"
+                e_args.append(str(panel_version))
+        eval_only = {
+            str(r["experiment_id"])
+            for r in self.conn.execute(e_sql, e_args).fetchall()
+            if r["experiment_id"] and str(r["experiment_id"]) not in trial_eids
+        }
+        n_raw = int(n_trials + len(eval_only))
+        legacy_where = (
+            "ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
+            "AND (weekly_ic_version IS NULL OR weekly_ic_version = '' "
+            "OR weekly_ic_version != ?)"
+        )
+        tl_sql = f"SELECT COUNT(*) AS c FROM trials WHERE {legacy_where}"
+        tl_args: List = [WEEKLY_IC_VERSION]
+        el_sql = (
+            "SELECT experiment_id, ic_weekly, weekly_ic_version "
+            f"FROM trial_evaluations WHERE {legacy_where}"
+        )
+        el_args: List = [WEEKLY_IC_VERSION]
+        if family:
+            tl_sql += " AND family = ?"
+            tl_args.append(family)
+            el_sql += " AND family = ?"
+            el_args.append(family)
+        if horizon is not None:
+            tl_sql += " AND horizon = ?"
+            tl_args.append(int(horizon))
+            el_sql += " AND horizon = ?"
+            el_args.append(int(horizon))
+        if panel_version:
+            if include_legacy_panel:
+                tl_sql += " AND panel_version IN (?, ?, '')"
+                tl_args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+                el_sql += " AND panel_version IN (?, ?, '')"
+                el_args.extend([str(panel_version), LEGACY_PANEL_VERSION])
+            else:
+                tl_sql += " AND panel_version = ?"
+                tl_args.append(str(panel_version))
+                el_sql += " AND panel_version = ?"
+                el_args.append(str(panel_version))
+        legacy_trials = int(
+            self.conn.execute(tl_sql, tl_args).fetchone()["c"]
+        )
+        legacy_eval_only = 0
+        for row in self.conn.execute(el_sql, el_args).fetchall():
+            eid = str(row["experiment_id"] or "").strip()
+            if eid and eid in trial_eids:
+                continue
+            legacy_eval_only += 1
+        legacy_weekly_ic_count = int(legacy_trials + legacy_eval_only)
+        series = self._load_ic_matrix(
+            family=family,
+            horizon=horizon,
+            panel_version=panel_version,
+            include_legacy_panel=include_legacy_panel,
+            weekly_ic_version=WEEKLY_IC_VERSION,
+        )
+        n_series = len(series)
+        n_missing_series = max(n_raw - n_series, 0)
+        series_coverage = float(n_series / n_raw) if n_raw > 0 else 0.0
+        correlation_n = (
+            self._effective_n_from_series(series) if n_series >= 2
+            else (1.0 if n_series == 1 else 0.0)
+        )
+        if n_raw == 0:
+            n_eff = 0.0
+            method = "empty"
+            reason = ""
+        elif n_series == 0:
+            # 无任何周频序列时无法估计相关性，退回原始计数而非静默归零。
+            n_eff = float(n_raw)
+            method = "raw_count_fallback_no_series"
+            reason = "缺少全部周频 IC 序列，按原始试次数保守校正"
+        elif n_missing_series > 0:
+            # 缺失序列无法证明与已观测序列相关，保守当作独立试次叠加。
+            n_eff = min(float(n_raw), max(correlation_n, 1.0) + n_missing_series)
+            method = "partial_series_conservative"
+            reason = (
+                f"缺失 {n_missing_series}/{n_raw} 条周频 IC 序列，"
+                "缺失项按独立试次保守计入"
+            )
+        else:
+            n_eff = max(correlation_n, 1.0)
+            method = "correlation_effective_n"
+            reason = ""
+        return {
+            "n_trials": int(n_trials),
+            "n_evaluation_only": int(len(eval_only)),
+            "n_raw": n_raw,
+            "n_eff": float(n_eff),
+            "method": method,
+            "reason": reason,
+            "degradation_reason": reason,
+            "n_series": int(n_series),
+            "n_missing_series": int(n_missing_series),
+            "series_coverage": float(series_coverage),
+            "degraded": bool(n_missing_series > 0 or n_series == 0),
+            "legacy_weekly_ic_count": legacy_weekly_ic_count,
+            "requires_reevaluation": bool(legacy_weekly_ic_count > 0),
+        }
+
     def correction_level(self, family: Optional[str] = None, alpha: float = 0.05,
                          horizon: Optional[int] = None,
                          panel_version: Optional[str] = None,
@@ -833,28 +1178,34 @@ class Ledger:
             t_crit = Φ⁻¹(1 - α/(2·N_eff))。试次越多门槛越高，这是设计使然；
             若 N_eff 已大到让门槛不可达，应换字段/换家族，而不是放宽门槛。
         """
-        n_raw = self.count(
-            family=family, horizon=horizon, panel_version=panel_version,
+        summary = self.multiplicity_summary(
+            family=family,
+            horizon=horizon,
+            panel_version=panel_version,
             include_legacy_panel=include_legacy_panel,
         )
+        n_raw = summary["n_raw"]
         panel_scope = "all" if not panel_version else (
             "current+legacy" if include_legacy_panel else "current"
         )
         if n_raw == 0 and panel_version and include_legacy_panel:
-            n_raw = self.count(family=family, horizon=horizon, panel_version=None)
-            panel_scope = "all_history_fallback"
-        n_eff = max(
-            self.effective_n(
-                family=family, horizon=horizon, panel_version=panel_version,
-                include_legacy_panel=include_legacy_panel,
-            ),
-            1.0,
-        )
-        if n_eff <= 1.0 and panel_version and include_legacy_panel:
-            n_eff = max(
-                self.effective_n(family=family, horizon=horizon, panel_version=None),
-                1.0,
+            summary = self.multiplicity_summary(
+                family=family,
+                horizon=horizon,
+                panel_version=None,
+                include_legacy_panel=True,
             )
+            n_raw = summary["n_raw"]
+            panel_scope = "all_history_fallback"
+        n_eff = max(float(summary["n_eff"]), 1.0)
+        if n_eff <= 1.0 and panel_version and include_legacy_panel and n_raw > 0:
+            all_hist = self.multiplicity_summary(
+                family=family,
+                horizon=horizon,
+                panel_version=None,
+                include_legacy_panel=True,
+            )
+            n_eff = max(float(all_hist["n_eff"]), 1.0)
             if panel_scope == "current+legacy":
                 panel_scope = "all_history_fallback"
         try:
@@ -870,23 +1221,68 @@ class Ledger:
             "t_crit": t_crit,
             "alpha": alpha,
             "panel_scope": panel_scope,
+            "multiplicity_method": summary["method"],
+            "multiplicity_reason": summary.get("reason", ""),
+            "multiplicity_degraded": bool(summary.get("degraded", False)),
+            "n_series": int(summary.get("n_series", 0)),
+            "n_missing_series": int(summary.get("n_missing_series", 0)),
+            "series_coverage": float(summary.get("series_coverage", 0.0)),
+            "legacy_weekly_ic_count": int(
+                summary.get("legacy_weekly_ic_count", 0)
+            ),
+            "requires_reevaluation": bool(
+                summary.get("requires_reevaluation", False)
+            ),
         }
 
     def icir_history(self, limit: int = 2000, family: Optional[str] = None,
                      horizon: Optional[int] = None,
                      panel_version: Optional[str] = None,
-                     include_legacy_panel: bool = True) -> List[float]:
-        """读取带符号的历史 ICIR，用于 DSR 先验离散度估计。
+                     include_legacy_panel: bool = True,
+                     transform: str = "reported",
+                     include_legacy_weekly: bool = False) -> List[float]:
+        """读取带符号的历史 ICIR/Sharpe，用于 DSR 先验离散度估计。
 
         入参:
             limit: 最多读取的近期试次数。
             family/horizon/panel_version: 可选过滤条件。
             include_legacy_panel: 是否把历史面板版本纳入统计。
+            transform: reported=沿用 trials.icir；weekly_raw_sharpe=直接从
+                ic_weekly 计算周频 mean/std(ddof=1)；
+                两者数值口径不同，DSR 必须显式指定同一变换。
+            include_legacy_weekly: 仅排查旧账本时显式纳入旧口径周频序列；
+                默认 False，旧 5 日块/末值序列不得混入同口径 DSR 历史。
         出参:
             有限、非零的带符号 ICIR 列表。
         说明:
             不取绝对值，避免半正态折叠低估试验间 SR 离散度。
         """
+        if transform not in {"reported", "weekly_raw_sharpe"}:
+            raise ValueError(f"不支持的历史 ICIR 变换: {transform}")
+        if transform == "weekly_raw_sharpe":
+            series = self._load_ic_matrix(
+                family=family,
+                horizon=horizon,
+                panel_version=panel_version,
+                include_legacy_panel=include_legacy_panel,
+                weekly_ic_version=(
+                    None if include_legacy_weekly else WEEKLY_IC_VERSION
+                ),
+            )
+            out: List[float] = []
+            for arr in series:
+                values = np.asarray(arr, dtype=float)
+                values = values[np.isfinite(values)]
+                if values.size < 2:
+                    continue
+                std = float(np.std(values, ddof=1))
+                if std <= 1e-12:
+                    continue
+                value = float(np.mean(values) / std)
+                if math.isfinite(value) and value != 0.0:
+                    out.append(value)
+            return out[: max(int(limit), 1)]
+
         sql = "SELECT icir FROM trials WHERE icir IS NOT NULL AND icir != 0"
         args: List = []
         if family:
@@ -912,7 +1308,52 @@ class Ledger:
                 continue
             if math.isfinite(value) and value != 0.0:
                 out.append(value)
-        return out
+        if not family and horizon is None and not panel_version:
+            return out[: max(int(limit), 1)]
+
+        # 人工重评/调参只落在 trial_evaluations 时，也应进入 DSR 先验离散度。
+        t_sql = (
+            "SELECT experiment_id FROM trials "
+            "WHERE experiment_id IS NOT NULL AND experiment_id != ''"
+        )
+        t_args: List = []
+        e_sql = "SELECT experiment_id, metrics_json FROM trial_evaluations WHERE 1=1"
+        e_args: List = []
+        for clause, value in (("family", family), ("horizon", horizon)):
+            if value is None or value == "":
+                continue
+            t_sql += f" AND {clause} = ?"
+            t_args.append(int(value) if clause == "horizon" else value)
+            e_sql += f" AND {clause} = ?"
+            e_args.append(int(value) if clause == "horizon" else value)
+        if panel_version:
+            if include_legacy_panel:
+                clause = " AND panel_version IN (?, ?, '')"
+                vals = [str(panel_version), LEGACY_PANEL_VERSION]
+            else:
+                clause = " AND panel_version = ?"
+                vals = [str(panel_version)]
+            t_sql += clause
+            t_args.extend(vals)
+            e_sql += clause
+            e_args.extend(vals)
+        trial_eids = {
+            str(r["experiment_id"])
+            for r in self.conn.execute(t_sql, t_args).fetchall()
+            if r["experiment_id"]
+        }
+        for row in self.conn.execute(e_sql, e_args).fetchall():
+            eid = str(row["experiment_id"] or "")
+            if eid and eid in trial_eids:
+                continue
+            try:
+                metrics = json.loads(row["metrics_json"] or "{}")
+                value = float(metrics.get("icir"))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if math.isfinite(value) and value != 0.0:
+                out.append(value)
+        return out[: max(int(limit), 1)]
 
     # ── 清单导出 ──
 

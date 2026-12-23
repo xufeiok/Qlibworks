@@ -26,16 +26,27 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set
 import numpy as np
 
 from qlworks.mining import grammar as G
+from qlworks.mining import operator_spec as OS
 
-# 生成时优先使用的时序算子（Ref 偏移与窗口共用同一允许集合）
-# 注意：这里必须与 grammar 的算子白名单同步。2026-12-14 发现 Rank 已进 grammar
-# 的 TS_WINDOW_OPS，但生成器漏了它，导致 600 条批次里 Rank 出现 0 次。
-_TS_OPS = ("Ref", "Mean", "Std", "Sum", "Max", "Min", "Rank", "Skew", "Kurt",
-           "Corr", "Cov", "Slope", "EMA", "IdxMax", "IdxMin",
-           "Delta", "WMA", "Med", "Resi", "Rsquare")
-_PAIR_OPS = ("Corr", "Cov")
-_ARITH = ("+", "-", "*", "/")
+# 兼容既有测试/调用方的公开集合；实际采样在运行时从 OperatorSpec 动态读取。
+_PAIR_OPS = OS.generator_operators("pair")
+_TS_OPS = tuple(
+    op for group in ("ts1", "pair", "slope")
+    for op in OS.generator_operators(group)
+)
+_ARITH = OS.generator_operators("arith")
 _POWER_EXPONENTS = (2, 3)
+
+
+def generator_operators(group: Optional[str] = None) -> tuple[str, ...]:
+    """动态返回 OperatorSpec 中可供生成器采样的算子。
+
+    入参:
+        group: 生成分组（ts1/pair/slope/unary/power/compare/maxmin/arith）。
+    出参:
+        当前注册表内的算子名称元组；自定义算子注册后立即可见。
+    """
+    return OS.generator_operators(group)
 
 
 class Generator:
@@ -62,13 +73,10 @@ class Generator:
         if not self.fields:
             raise ValueError("没有可用字段：请检查 field_registry.yaml 的 available 标记")
 
-        # 防漂移自检：生成器使用的算子必须都已在 grammar 白名单里注册，
-        # 否则会出现"语法层支持但生成器永不采样"的静默失效（Rank 就曾如此）。
-        known = (set(G.TS_WINDOW_OPS) | set(G.TS_PAIR_OPS) | set(G.TS_SLOPE_OPS)
-                 | set(G.IDX_OPS))
-        missing = [o for o in _TS_OPS if o not in known]
+        # 所有生成算子均从同一 OperatorSpec 注册表读取，不再维护第二份名单。
+        missing = [o for o in generator_operators() if OS.get_operator_spec(o) is None]
         if missing:
-            raise ValueError(f"生成器算子未在 grammar 白名单注册: {missing}")
+            raise ValueError(f"生成器算子缺少 OperatorSpec: {missing}")
 
     # ── 单次随机构造 ──
 
@@ -86,18 +94,21 @@ class Generator:
         )[0]
 
         if kind == "ts1":
-            op = rng.choice([o for o in _TS_OPS if o not in set(_PAIR_OPS) | {"Slope"}])
+            op = rng.choice(generator_operators("ts1"))
             return G.op_node(op, self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
         if kind == "ts2":
             if rng.random() < 0.7:
-                return G.op_node(rng.choice(_PAIR_OPS), self._make(rng, depth + 1),
+                return G.op_node(rng.choice(generator_operators("pair")),
+                                 self._make(rng, depth + 1),
                                  self._make(rng, depth + 1),
                                  G.const_node(rng.choice(self.windows)))
-            return G.op_node("Slope", self._make(rng, depth + 1), G.const_node(rng.choice(self.windows)))
+            return G.op_node(rng.choice(generator_operators("slope")),
+                             self._make(rng, depth + 1),
+                             G.const_node(rng.choice(self.windows)))
         if kind == "arith":
             left = self._make(rng, depth + 1)
             right = self._make(rng, depth + 1)
-            op = rng.choice(_ARITH)
+            op = rng.choice(generator_operators("arith"))
             if op in ("-", "/") and G.to_qlib(left) == G.to_qlib(right):
                 right = self._leaf(rng)
             return G.op_node(op, left, right)
@@ -107,10 +118,11 @@ class Generator:
             right = self._make(rng, depth + 1)
             if G.to_qlib(left) == G.to_qlib(right):
                 right = self._leaf(rng)
-            return G.op_node(rng.choice(["Gt", "Lt", "Ge", "Le"]), left, right)
+            return G.op_node(rng.choice(generator_operators("compare")), left, right)
         if kind == "pow":
             # 幂指数固定为小常量集合，避免引入额外配置和无界参数搜索。
-            return G.op_node("Power", self._make(rng, depth + 1),
+            return G.op_node(rng.choice(generator_operators("power")),
+                             self._make(rng, depth + 1),
                              G.const_node(rng.choice(_POWER_EXPONENTS)))
         if kind == "maxmin":
             # Greater/Less 为逐元素取大/取小，不是布尔比较。
@@ -119,14 +131,20 @@ class Generator:
             if G.to_qlib(left) == G.to_qlib(right):
                 # 保证两侧是不同子表达式：用同序列短窗均值作为另一侧
                 right = G.op_node("Mean", left, G.const_node(5))
-            return G.op_node(rng.choice(["Greater", "Less"]), left, right)
-        return G.op_node(rng.choice(["Abs", "Log", "Sign"]), self._make(rng, depth + 1))
+            return G.op_node(rng.choice(generator_operators("maxmin")), left, right)
+        if kind == "unary":
+            return G.op_node(rng.choice(generator_operators("unary")),
+                             self._make(rng, depth + 1))
+        return self._leaf(rng)
 
     def one(self, rng: random.Random) -> Optional[G.Node]:
         """构造一条通过校验的表达式；连续失败返回 None。"""
         for _ in range(8):
             node = self._make(rng, 1)
             if G.validate(node):
+                continue
+            depth, nodes = G.complexity(node)
+            if depth > self.max_depth or nodes > self.max_nodes:
                 continue
             if self.require_ops and not self._has_any_op(node, self.require_ops):
                 continue
@@ -178,12 +196,10 @@ class Generator:
         out: List[G.Node] = [G.field_node(f) for f in self.fields]
         for f in self.fields:
             base = G.field_node(f)
-            for op in _TS_OPS:
-                if op in set(_PAIR_OPS) | {"Slope"}:
-                    continue
+            for op in generator_operators("ts1"):
                 for w in self.windows:
                     out.append(G.op_node(op, base, G.const_node(w)))
-            for op in ("Abs", "Log", "Sign"):
+            for op in generator_operators("unary"):
                 out.append(G.op_node(op, base))
         return out
 
@@ -224,7 +240,7 @@ class Generator:
         arith = pairs * 2 + neq * 2
         n_long_w = sum(1 for w in self.windows if w >= G._COMPARE_ACCUM_MIN_WINDOW)
         cmp_n = neq * 2 * n_long_w
-        corr = neq * len(self.windows) * len(_PAIR_OPS)
+        corr = neq * len(self.windows) * len(generator_operators("pair"))
         slope = lv1 * len(self.windows)
         total = lv1 + arith + cmp_n + corr + slope
         return {"level1": lv1, "arith": arith, "cmp": cmp_n, "corr": corr,

@@ -32,10 +32,12 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
+from scipy.stats import kurtosis as _scipy_kurtosis
 from scipy.stats import norm
+from scipy.stats import skew as _scipy_skew
 
 # Euler–Mascheroni 常数，DSR 的期望最大 Sharpe 公式里用到
 EULER_GAMMA = 0.5772156649015329
@@ -73,12 +75,176 @@ def deflated_sharpe(sr: float, n_trials: int, sr_std: float, n_obs: int,
     说明:
         0.5 是"与随机最优无异"的分界线；>0.95 才算在 1 万次尝试里仍显著。
     """
-    if n_obs < 2 or not np.isfinite(sr):
+    params = (sr, sr_std, skew, kurt)
+    if n_trials < 1 or n_obs < 2 or not all(np.isfinite(float(v)) for v in params):
+        return float("nan")
+    if float(sr_std) < 0.0 or float(kurt) <= 1.0:
         return float("nan")
     sr0 = expected_max_sharpe(n_trials, sr_std)
     denom = math.sqrt(max(1e-12, 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr))
     z = (sr - sr0) * math.sqrt(n_obs - 1) / denom
     return float(norm.cdf(z))
+
+
+def _invalid_dsr_result(
+    *,
+    reason: str,
+    statistics_mode: str,
+    n_obs: int = 0,
+    approximation_reason: str = "",
+) -> dict:
+    """构造 fail-closed DSR 结果，保留失败原因供报告审计。"""
+    out: dict[str, Any] = {
+        "valid": False,
+        "dsr": float("nan"),
+        "sr_weekly": float("nan"),
+        "skew": float("nan"),
+        "kurt": float("nan"),
+        "n_obs": int(n_obs),
+        "statistics_mode": statistics_mode,
+        "sharpe_transform": "weekly_raw",
+        "annualized": False,
+        "reason": reason,
+    }
+    if approximation_reason:
+        out["approximation_reason"] = approximation_reason
+    return out
+
+
+def deflated_sharpe_from_series(
+    values: Sequence[float] | Any,
+    n_trials: int,
+    sr_std: float,
+    *,
+    min_obs: int = 20,
+    direction: int = 1,
+    allow_approximation: bool = False,
+    approximation_reason: str = "",
+) -> dict:
+    """从周频 IC/收益序列计算 DSR，并使用实际偏度与峰度。
+
+    入参:
+        values: 周频 IC 或收益序列；允许 pandas Series / ndarray / list。
+        n_trials: 有效独立试次数。
+        sr_std: 试次间 Sharpe 横截面标准差。
+        min_obs: 经验矩所需最少有效周数，默认 20。
+        direction: 因子使用方向（+1 正向 / -1 反向），反向时同步翻转序列和偏度。
+        allow_approximation: 仅显式开启时，短样本才回退高斯近似。
+        approximation_reason: 近似口径说明；未传时自动写明触发原因。
+    出参:
+        含 valid/dsr/skew/kurt/n_obs/statistics_mode/reason 的字典。
+    边界:
+        默认 fail-closed：样本不足、非有限值、零方差或非法矩均返回 valid=False，
+        不静默套用 skew=0/kurt=3。只有明确 allow_approximation=True 才返回近似值。
+    异常:
+        不抛出；非法输入统一转为 valid=False，供调用方硬门拦截。
+    注意:
+        statistics_mode 必须随报告落盘，禁止把近似结果伪装成经验统计。
+    """
+    try:
+        arr = np.asarray(values, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return _invalid_dsr_result(
+            reason="invalid_series",
+            statistics_mode="approximate_gaussian" if allow_approximation else "empirical",
+            approximation_reason=approximation_reason,
+        )
+
+    if min_obs < 2:
+        min_obs = 2
+    finite = arr[np.isfinite(arr)]
+    if arr.size < min_obs:
+        reason = "insufficient_obs"
+    elif finite.size < min_obs:
+        reason = "insufficient_valid_obs"
+    else:
+        reason = ""
+
+    if reason:
+        if not allow_approximation:
+            return _invalid_dsr_result(
+                reason=reason,
+                statistics_mode="empirical",
+                n_obs=int(finite.size),
+            )
+        if finite.size < 2 or not np.isfinite(sr_std) or float(sr_std) < 0.0:
+            return _invalid_dsr_result(
+                reason=reason,
+                statistics_mode="approximate_gaussian",
+                n_obs=int(finite.size),
+                approximation_reason=approximation_reason or reason,
+            )
+        directional = finite * (-1.0 if int(direction) < 0 else 1.0)
+        std = float(np.std(directional, ddof=1))
+        sr = float(np.mean(directional) / std) if std > 1e-12 else 0.0
+        dsr = deflated_sharpe(
+            sr, int(n_trials), float(sr_std), max(int(directional.size), 2),
+            skew=0.0, kurt=3.0,
+        )
+        return {
+            "valid": bool(np.isfinite(dsr)),
+            "dsr": float(dsr),
+            "sr_weekly": sr,
+            "skew": 0.0,
+            "kurt": 3.0,
+            "n_obs": int(directional.size),
+            "statistics_mode": "approximate_gaussian",
+            "sharpe_transform": "weekly_raw",
+            "annualized": False,
+            "reason": "approximation_enabled",
+            "approximation_reason": approximation_reason or reason,
+        }
+
+    directional = finite * (-1.0 if int(direction) < 0 else 1.0)
+    std = float(np.std(directional, ddof=1))
+    if std <= 1e-12:
+        return _invalid_dsr_result(
+            reason="zero_variance",
+            statistics_mode="empirical",
+            n_obs=int(directional.size),
+        )
+    sr = float(np.mean(directional) / std)
+    try:
+        sample_skew = float(_scipy_skew(directional, bias=False))
+        sample_kurt = float(_scipy_kurtosis(directional, fisher=False, bias=False))
+    except Exception:
+        return _invalid_dsr_result(
+            reason="invalid_moments",
+            statistics_mode="empirical",
+            n_obs=int(directional.size),
+        )
+    if (
+        not np.isfinite(sample_skew)
+        or not np.isfinite(sample_kurt)
+        or sample_kurt <= 1.0
+    ):
+        return _invalid_dsr_result(
+            reason="invalid_moments",
+            statistics_mode="empirical",
+            n_obs=int(directional.size),
+        )
+
+    dsr = deflated_sharpe(
+        sr, int(n_trials), float(sr_std), int(directional.size),
+        skew=sample_skew, kurt=sample_kurt,
+    )
+    valid = bool(np.isfinite(dsr))
+    return {
+        "valid": valid,
+        "dsr": float(dsr),
+        "sr_weekly": sr,
+        "skew": sample_skew,
+        "kurt": sample_kurt,
+        "n_obs": int(directional.size),
+        "statistics_mode": "empirical",
+        "sharpe_transform": "weekly_raw",
+        "annualized": False,
+        "reason": "" if valid else "dsr_not_estimable",
+    }
+
+
+# 兼容语义化别名：周频 IC 与周频收益使用同一经验矩口径。
+deflated_sharpe_from_weekly_ic = deflated_sharpe_from_series
 
 
 def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:

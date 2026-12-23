@@ -6,6 +6,8 @@
     lite_eval  抽样快筛：常驻面板 + 周频 IC/ICIR，复用既有统计函数
     generator  候选生成：模板枚举（G1）与随机采样（G3 的简化版）
     bridge     落地桥：写因子库 YAML 与 factor-list JSON，接既有 A/B/C 管线
+    operator_spec / expression_adapters / stability  阶段 2 算子与后端契约
+    gp_search / experiment_ab  阶段 3 可选 GP 与公平离线 A/B
 
 [纪律]
     本包只负责"生成候选 + 粗排"，不写准入结论。因子能否入库，
@@ -20,4 +22,8 @@
     - 账本批量写入（record(commit=False) + flush），避免逐行 fsync。
 """
 
-__all__ = ["grammar", "ledger", "lite_eval", "generator", "bridge"]
+__all__ = [
+    "grammar", "ledger", "lite_eval", "generator", "bridge",
+    "operator_spec", "expression_adapters", "stability",
+    "gp_search", "experiment_ab",
+]

@@ -123,6 +123,10 @@ from qlworks.evaluation.factor_stats import (
     build_factor_horizon_profile as _build_factor_horizon_profile,
     prime_series_cache_from_frame as _fs_prime_series_cache,
 )
+from qlworks.evaluation.weekly_ic import (
+    WEEKLY_IC_VERSION,
+    aggregate_weekly_ic,
+)
 from qlworks.evaluation import deep_eval as _deep_eval
 from qlworks.evaluation import FactorStore as _FactorStore
 from qlworks.evaluation import DEFAULT_CONFIG as _DEFAULT_CONFIG
@@ -459,7 +463,7 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
     card["nunique"] = nunique
     card["quality_ok"] = (cov >= spec.get("min_coverage", cfg["min_coverage"])) & (nunique >= cfg["min_nunique"])
 
-    # ② IC / ICIR / win_rate —— 统一"周频口径"（每 5 个交易日一期）
+    # ② IC / ICIR / win_rate —— 统一日历 W-FRI 周频口径（有效日均值）
     # 规范阈值（IC≥0.015 / ICIR≥0.35 等）定义在周频多因子语境下：
     #   ic    = 周频 IC 均值（直接与 0.015 / 0.02 等门槛可比）
     #   icir  = 周频 IC 均值 / 周频 IC 标准差（不年化，与规范 0.35/0.4 同量级）
@@ -467,13 +471,7 @@ def _run_family_gates(factor_frame, labels, all_factor_names, cfg, family, daily
     if daily_ic is None:
         daily_ic = compute_daily_ic_frame(factor_frame, labels)
     if daily_ic is not None and not daily_ic.empty:
-        n_rows = len(daily_ic)
-        week_idx = np.arange(n_rows) // 5
-        weekly = daily_ic.groupby(week_idx).mean()
-        # 索引用每期最后一个交易日日期（保持真实日期语义，避免整数被误解析）
-        date_idx = pd.to_datetime(daily_ic.index)
-        last_dates = date_idx.to_series().groupby(week_idx).last()
-        weekly.index = pd.DatetimeIndex(last_dates.values)
+        weekly = aggregate_weekly_ic(daily_ic, min_valid_days=1).mean
         ic_mean = weekly.mean(axis=0)
         ic_std = weekly.std(axis=0, ddof=1).replace(0, np.nan)
         card["ic"] = ic_mean
@@ -1326,6 +1324,132 @@ def _extract_eval_tags(deep_result: dict) -> dict:
     return tags
 
 
+def _weekly_ic_bundle_from_result(record: dict):
+    """从深评结果按共享 W-FRI 口径生成周频 IC 与有效日计数。
+
+    入参:
+        record: 深评结果字典，日频 IC 位于 result.ic_stats.ic_series。
+    出参:
+        WeeklyICBundle；无序列、索引非法或空结果时返回 None。
+    边界:
+        只接受带 DatetimeIndex 的 pandas Series，避免把无序列表误当时间序列。
+    异常:
+        数值转换失败时返回 None，由账本按缺序列保守处理，不伪造零信号。
+    注意:
+        与 LiteEval、deep_eval/factor_stats、experiment_ab 共用同一周频工具。
+    """
+    result = record.get("result") or {}
+    stats = result.get("ic_stats") or {}
+    series = stats.get("ic_series")
+    if not isinstance(series, pd.Series) or series.empty:
+        return None
+    try:
+        bundle = aggregate_weekly_ic(series, min_valid_days=1)
+    except Exception:
+        return None
+    return bundle if len(bundle.mean) else None
+
+
+def _weekly_ic_from_result(record: dict):
+    """返回共享口径周频 IC 的 numpy 数组，供账本与 DSR 复用。"""
+    bundle = _weekly_ic_bundle_from_result(record)
+    return bundle.to_numpy() if bundle is not None else None
+
+
+def _build_admission_experiment_identity(
+    factor_info: dict,
+    horizon: int,
+    window: dict,
+    *,
+    pool: str,
+    identity_manifest: dict,
+    source_sig: str,
+) -> tuple[str, dict]:
+    """为深评/准入重评构造带完整来源的统一实验身份。
+
+    入参:
+        factor_info: 因子定义元数据（可含 mining_meta 与原实验身份）。
+        horizon: 标签持有期。
+        window: 准入评估窗口（corr_start/corr_end）。
+        pool: 当前股票池名称。
+        identity_manifest: 运行时清单。
+        source_sig: Qlib 数据源签名。
+    出参:
+        (experiment_id, experiment_identity)；表达式缺失时返回空值。
+    边界:
+        保留原搜索来源 universe_version/searcher，engine 固定 factor_screen，
+        trial_kind 标为 admission_revaluation，与快速挖掘和深评身份隔离。
+    异常:
+        身份参数非法时向上抛出，由调用方 fail-closed 记录。
+    注意:
+        panel_version/label_version 一并进入身份，重评不会复用旧结论。
+    """
+    from qlworks.experiment_identity import (
+        build_experiment_identity,
+        expression_fingerprint,
+    )
+    from qlworks.mining import bridge as _bridge_identity
+
+    mining_meta = factor_info.get("mining_meta") or {}
+    prev = dict(
+        mining_meta.get("experiment_identity")
+        or factor_info.get("experiment_identity")
+        or {}
+    )
+    try:
+        expr = _bridge_identity.extract_factor_expression(factor_info)
+    except Exception:
+        raw_expr = factor_info.get("expr") or factor_info.get("expression") or ""
+        expr = raw_expr.get("qlib", "") if isinstance(raw_expr, dict) else raw_expr
+    fp = expression_fingerprint(
+        str(expr or ""),
+        str(mining_meta.get("fingerprint") or factor_info.get("fingerprint") or ""),
+    )
+    if not fp:
+        return "", {}
+    universe_version = str(
+        factor_info.get("universe_version")
+        or mining_meta.get("universe_version")
+        or prev.get("universe_version")
+        or f"{pool}:pit"
+    )
+    searcher = str(
+        prev.get("searcher")
+        or mining_meta.get("searcher")
+        or mining_meta.get("engine")
+        or factor_info.get("searcher")
+        or "manual"
+    )
+    identity = build_experiment_identity(
+        fp,
+        data_snapshot_id=str(identity_manifest.get("data_snapshot_id") or ""),
+        qlib_source_sig=str(source_sig or ""),
+        panel_version=str(
+            factor_info.get("panel_version")
+            or mining_meta.get("panel_version")
+            or prev.get("panel_version")
+            or ""
+        ),
+        label_version=str(
+            factor_info.get("label_version")
+            or mining_meta.get("label_version")
+            or prev.get("label_version")
+            or f"LABEL_{max(int(horizon), 1)}D"
+        ),
+        cost_model_version=DEFAULT_COST_MODEL.version(),
+        eligibility_version=ELIGIBILITY_VERSION,
+        engine="factor_screen",
+        window_start=window["corr_start"],
+        window_end=window["corr_end"],
+        horizon=int(horizon),
+        universe_version=universe_version,
+        searcher=searcher,
+        trial_kind="admission_revaluation",
+        weekly_ic_version=WEEKLY_IC_VERSION,
+    )
+    return identity.experiment_id, identity.to_dict()
+
+
 def _run_deep_eval_mode(args, cfg):
     """模块 B（深评）+ 模块 C（三关准入）——唯一评测脚本模式。
 
@@ -1459,24 +1583,9 @@ def _run_deep_eval_mode(args, cfg):
             成本版本固定取全流程默认模型；准入窗口与深评窗口分开记录。
         """
         nonlocal _identity_manifest, _identity_source_sig
-        from qlworks.experiment_identity import (
-            build_experiment_identity,
-            expression_fingerprint,
-        )
         from qlworks.evaluation.factor_stats import qlib_source_signature
-        from qlworks.mining import bridge as _bridge_identity
         from qlworks.runtime_manifest import collect_runtime_manifest
 
-        mining_meta = factor_info.get("mining_meta") or {}
-        try:
-            expr = _bridge_identity.extract_factor_expression(factor_info)
-        except Exception:
-            expr = factor_info.get("expr") or ""
-        fp = expression_fingerprint(
-            str(expr or ""), str(mining_meta.get("fingerprint") or "")
-        )
-        if not fp:
-            return "", {}
         if _identity_manifest is None:
             _identity_manifest = collect_runtime_manifest(
                 data_cutoff=window["corr_end"]
@@ -1484,26 +1593,14 @@ def _run_deep_eval_mode(args, cfg):
             _identity_source_sig = qlib_source_signature(
                 QLIB_DATA_DIR, str(args.pool or cfg["instruments"])
             )
-        identity = build_experiment_identity(
-            fp,
-            data_snapshot_id=str(_identity_manifest.get("data_snapshot_id") or ""),
-            qlib_source_sig=str(_identity_source_sig or ""),
-            panel_version=str(
-                factor_info.get("panel_version")
-                or mining_meta.get("panel_version")
-                or ""
-            ),
-            label_version=str(
-                mining_meta.get("label_version") or f"LABEL_{max(int(horizon), 1)}D"
-            ),
-            cost_model_version=DEFAULT_COST_MODEL.version(),
-            eligibility_version=ELIGIBILITY_VERSION,
-            engine=str(mining_meta.get("engine") or "factor_screen"),
-            window_start=window["corr_start"],
-            window_end=window["corr_end"],
-            horizon=int(horizon),
+        return _build_admission_experiment_identity(
+            factor_info,
+            horizon,
+            window,
+            pool=str(args.pool or cfg["instruments"]),
+            identity_manifest=_identity_manifest,
+            source_sig=_identity_source_sig,
         )
-        return identity.experiment_id, identity.to_dict()
 
     if (eval_start, eval_end) != (cfg["start_time"], cfg["end_time"]):
         print(f"  [时间隔离] 深评/准入窗口截断为 {eval_start} ~ {eval_end}"
@@ -2395,17 +2492,83 @@ def _sync_mining_ledger(results, stage: str) -> None:
                 r.get("experiment_id") or _result.get("experiment_id") or ""
             )
             if _eval_verdict and _exp_id and isinstance(_exp_identity, dict):
+                _factor_info = r.get("factor_info") or {}
+                _mining_meta = _factor_info.get("mining_meta") or {}
+                _family = _normalize_factor_family(
+                    _mining_meta.get("family_inferred")
+                    or _factor_info.get("category")
+                    or _factor_info.get("_item_category")
+                    or ""
+                )
+                try:
+                    _horizon = int(
+                        r.get("label_horizon")
+                        or _deep_eval.factor_label_horizon(_factor_info)
+                        or 5
+                    )
+                except (TypeError, ValueError):
+                    _horizon = 5
+                _ic_stats = _result.get("ic_stats") or {}
+                _weekly_bundle = _weekly_ic_bundle_from_result(r)
+                _weekly = (
+                    _weekly_bundle.to_numpy() if _weekly_bundle is not None else None
+                )
+                _metrics = {
+                    "ic_mean": (
+                        r.get("ic_mean")
+                        if r.get("ic_mean") is not None
+                        else _ic_stats.get("ic_mean")
+                    ),
+                    "icir": (
+                        r.get("icir")
+                        if r.get("icir") is not None
+                        else _ic_stats.get("icir")
+                    ),
+                    "icir_nw": (
+                        r.get("icir_nw")
+                        if r.get("icir_nw") is not None
+                        else _ic_stats.get("icir_nw")
+                    ),
+                    "win_rate": _ic_stats.get("win_rate"),
+                    "tier": r.get("tier"),
+                    "label_horizon": _horizon,
+                    "panel_version": (
+                        _exp_identity.get("panel_version")
+                        or _mining_meta.get("panel_version")
+                        or ""
+                    ),
+                    "label_version": (
+                        _exp_identity.get("label_version")
+                        or _mining_meta.get("label_version")
+                        or f"LABEL_{_horizon}D"
+                    ),
+                    "weekly_ic_version": (
+                        _weekly_bundle.version
+                        if _weekly_bundle is not None else WEEKLY_IC_VERSION
+                    ),
+                    "weekly_ic_counts": (
+                        _weekly_bundle.counts.astype(int).tolist()
+                        if _weekly_bundle is not None else None
+                    ),
+                    "weekly_ic_boundary_week_rule": (
+                        _weekly_bundle.boundary_week_rule
+                        if _weekly_bundle is not None else ""
+                    ),
+                    "weekly_ic_min_valid_days": (
+                        _weekly_bundle.min_valid_days
+                        if _weekly_bundle is not None else None
+                    ),
+                }
                 led.record_evaluation(
                     fp,
                     _exp_id,
                     _exp_identity,
                     verdict=_eval_verdict,
-                    metrics={
-                        "ic_mean": r.get("ic_mean"),
-                        "icir_nw": r.get("icir_nw"),
-                        "tier": r.get("tier"),
-                        "label_horizon": r.get("label_horizon"),
-                    },
+                    metrics=_metrics,
+                    family=_family,
+                    horizon=_horizon,
+                    ic_weekly=_weekly,
+                    weekly_ic_version=WEEKLY_IC_VERSION,
                     commit=False,
                 )
         led.flush()
