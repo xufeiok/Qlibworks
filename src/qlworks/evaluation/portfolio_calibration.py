@@ -373,6 +373,7 @@ def build_market_panel(
     window_start: str,
     cutoff_date: str = ADMISSION_CUTOFF_DATE,
     instruments: str = INSTRUMENTS,
+    include_prices: bool = False,
 ) -> dict:
     """构造截止日前共享行情面板与原始远期收益。
 
@@ -382,6 +383,8 @@ def build_market_panel(
         window_start: 准入研究窗口起点。
         cutoff_date: 严格不含的准入截止日。
         instruments: 股票池名称。
+        include_prices: 为 True 时额外返回信号日收盘价、T+1 开盘价与执行日，
+            供离线执行滑点审计；默认关闭以控制生产校准内存占用。
     出参:
         含 forward_returns、market_panel 与数据审计的字典。
     边界:
@@ -450,6 +453,10 @@ def build_market_panel(
         },
         index=index,
     )
+    if include_prices:
+        market["close_price"] = close[inst_pos, date_pos]
+        market["next_open_price"] = open_[inst_pos, date_pos + 1]
+        market["execution_date"] = dates[date_pos + 1]
     forward = pd.Series(
         forward_matrix[inst_pos, date_pos],
         index=index,
@@ -471,6 +478,7 @@ def build_market_panel(
         "last_signal_exit_date": dates[-1].date().isoformat(),
         "labels_settle_before_cutoff": bool(dates[-1] < cutoff_ts),
         "industry_raw_coverage": industry_raw_coverage,
+        "includes_execution_prices": bool(include_prices),
     }
     return {
         "forward": forward,

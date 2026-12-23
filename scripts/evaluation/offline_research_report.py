@@ -30,6 +30,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from qlworks.evaluation.ashare_portfolio import run_capacity_curve  # noqa: E402
+from qlworks.evaluation.offline_acceptance import validate_offline_report  # noqa: E402
 from qlworks.evaluation.forward_monitor import (  # noqa: E402
     ForwardMonitorData,
     ForwardMonitorSpec,
@@ -399,17 +400,39 @@ def _load_input_bundle(directory: Path) -> tuple[dict, dict, dict, dict]:
     return shadow, capacity, forward, card.to_dict()
 
 
-def build_report(demo: bool = False, input_dir: Optional[str] = None) -> dict:
-    """构造统一离线报告载荷，强制两种输入来源二选一。"""
-    if bool(demo) == bool(input_dir):
-        raise ValueError("必须且只能指定 --demo 或 --input-dir 之一")
+def build_report(
+    demo: bool = False,
+    input_dir: Optional[str] = None,
+    *,
+    local: bool = False,
+    local_spec=None,
+) -> dict:
+    """构造统一离线报告载荷，强制 --demo / --input-dir / --local 三选一。"""
+    if sum((bool(demo), bool(input_dir), bool(local))) != 1:
+        raise ValueError("必须且只能指定 --demo、--input-dir 或 --local 之一")
+    extra: dict[str, Any] = {}
     if demo:
         shadow, capacity, forward, card = _build_demo_bundle()
         mode = "demo"
-    else:
+    elif input_dir:
         shadow, capacity, forward, card = _load_input_bundle(Path(input_dir))
         mode = "input_dir"
-    return {
+    else:
+        if local_spec is None:
+            raise ValueError("--local 模式需要 LocalOfflineSpec")
+        from qlworks.evaluation.offline_acceptance import run_local_offline_sections
+
+        sections = run_local_offline_sections(local_spec)
+        shadow = sections["shadow"]
+        capacity = sections["capacity"]
+        forward = sections["forward_monitor"]
+        card = sections["research_card"]
+        extra = {
+            key: value for key, value in sections.items()
+            if key not in {"shadow", "capacity", "forward_monitor", "research_card"}
+        }
+        mode = "local_real_history"
+    payload = {
         "schema_version": "offline_research_report_v1",
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "mode": mode,
@@ -424,12 +447,30 @@ def build_report(demo: bool = False, input_dir: Optional[str] = None) -> dict:
             "未完成真实成交、线上前向与完整生产回测验收",
         ],
     }
+    payload.update(extra)
+    payload["validation_checks"] = validate_offline_report(payload)
+    return payload
 
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Qlibworks 离线研究运营报告")
     parser.add_argument("--demo", action="store_true", help="使用确定性合成 demo 数据")
     parser.add_argument("--input-dir", help="离线 bundle 目录（含 config.json 与 csv/parquet）")
+    parser.add_argument("--local", action="store_true",
+                        help="使用本地真实 qlib_data 与因子仓库做只读离线验收")
+    parser.add_argument("--qlib-data-dir", default=str(ROOT / "qlib_data"),
+                        help="本地 Qlib 数据目录（--local）")
+    parser.add_argument("--warehouse-root", default=str(ROOT / "factor_data" / "warehouse"),
+                        help="本地因子仓库目录（--local）")
+    parser.add_argument("--factor-set",
+                        default=str(ROOT / "factor_data" / "factor_sets" / "mining_admitted_h5.json"),
+                        help="本地因子集 JSON（--local）")
+    parser.add_argument("--start", default="2020-01-02", help="--local 起始日")
+    parser.add_argument("--end", default="2024-12-31", help="--local 结束日")
+    parser.add_argument("--horizon", type=int, default=5, help="--local 标签周期")
+    parser.add_argument("--n-instruments", type=int, default=40, help="--local 抽样股票数")
+    parser.add_argument("--max-factors", type=int, default=4, help="--local 最多使用因子数")
+    parser.add_argument("--top-k", type=int, default=10, help="--local 组合持仓数")
     parser.add_argument("--output", required=True, help="JSON 报告输出路径")
     return parser.parse_args(argv)
 
@@ -437,20 +478,40 @@ def _parse_args(argv=None):
 def main(argv=None) -> int:
     """CLI 入口；输入/输出不合法时 fail-closed 返回非零。"""
     args = _parse_args(argv)
-    if bool(args.demo) == bool(args.input_dir):
-        print("[offline-report] 必须且只能指定 --demo 或 --input-dir 之一", file=sys.stderr)
+    if sum((bool(args.demo), bool(args.input_dir), bool(args.local))) != 1:
+        print(
+            "[offline-report] 必须且只能指定 --demo、--input-dir 或 --local 之一",
+            file=sys.stderr,
+        )
         return 2
     output = Path(args.output)
     if not _output_allowed(output):
         print(f"[offline-report] 拒绝写入生产数据目录: {output}", file=sys.stderr)
         return 2
     try:
-        payload = build_report(demo=bool(args.demo), input_dir=args.input_dir)
+        if args.local:
+            from qlworks.evaluation.offline_acceptance import LocalOfflineSpec
+
+            spec = LocalOfflineSpec(
+                qlib_data_dir=Path(args.qlib_data_dir),
+                warehouse_root=Path(args.warehouse_root),
+                factor_set_path=Path(args.factor_set),
+                start_time=args.start,
+                end_time=args.end,
+                horizon=int(args.horizon),
+                n_instruments=int(args.n_instruments),
+                max_factors=int(args.max_factors),
+                top_k=int(args.top_k),
+            )
+            payload = build_report(local=True, local_spec=spec)
+        else:
+            payload = build_report(demo=bool(args.demo), input_dir=args.input_dir)
         _atomic_write_json(output, payload)
     except Exception as exc:  # noqa: BLE001 - CLI 以非零码明确失败
         print(f"[offline-report] 生成失败: {exc}", file=sys.stderr)
         return 2
-    print(f"[offline-report] 已生成: {output}")
+    status = payload.get("validation_checks", {}).get("offline_ready")
+    print(f"[offline-report] 已生成: {output} | offline_ready={status}")
     return 0
 
 

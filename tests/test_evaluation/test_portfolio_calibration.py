@@ -242,6 +242,31 @@ def test_market_panel_truncates_labels_before_cutoff(tmp_path):
     assert market.loc[row, "industry"] == "银行"
 
 
+def test_market_panel_include_prices_aligns_t_plus_one_execution(tmp_path):
+    """显式价格模式必须保留真实 T 收盘与 T+1 开盘，并写入执行日。"""
+    calendar = pd.DatetimeIndex(pd.bdate_range("2022-12-01", "2023-01-20"))
+    _write_test_qlib(tmp_path, calendar)
+    panel = pc.build_market_panel(
+        tmp_path,
+        horizon=2,
+        window_start="2022-12-01",
+        cutoff_date="2023-01-01",
+        instruments="main_board",
+        include_prices=True,
+    )
+    last_safe = pd.Timestamp(panel["audit"]["safe_signal_last_date"])
+    pos = int(calendar.get_loc(last_safe))
+    seq = np.arange(len(calendar), dtype=np.float32)
+    open_values = (10.0 * np.exp(seq / 2000.0)).astype(np.float32).astype(float)
+    close_values = (open_values.astype(np.float32) * 1.01).astype(np.float32).astype(float)
+    row = ("000001.sz", last_safe)
+    market = panel["market"]
+    assert panel["audit"]["includes_execution_prices"] is True
+    assert market.loc[row, "close_price"] == pytest.approx(close_values[pos])
+    assert market.loc[row, "next_open_price"] == pytest.approx(open_values[pos + 1])
+    assert pd.Timestamp(market.loc[row, "execution_date"]) == calendar[pos + 1]
+
+
 def test_policy_grid_never_relaxes_current_defaults():
     """校准网格只允许收紧或保持，不得降低成本档、覆盖率或负边际门槛。"""
     current = pc.current_gate_defaults()

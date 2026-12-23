@@ -124,8 +124,10 @@ def test_capacity_curve_reuses_stage1_model_and_reports_violations():
         max_position_weight=0.5,
         max_industry_weight=0.5,
         rebalance_days=1,
+        annualization_factor=50.4,
     )
     assert curve["evidence_status"] == "offline_scenario_only"
+    assert curve["assumptions"]["annualization_factor"] == pytest.approx(50.4)
     rows = {round(float(row["aum"])): row for row in curve["rows"]}
     assert rows[100_000_000]["participation_violations"] == 0
     assert rows[5_000_000_000]["participation_violations"] >= 1
@@ -139,8 +141,10 @@ def test_capacity_curve_reuses_stage1_model_and_reports_violations():
         max_position_weight=0.5,
         max_industry_weight=0.5,
         rebalance_days=1,
+        annualization_factor=50.4,
     )
     assert study["capacity_curve"] == curve["rows"]
+    assert study["constraints"]["annualization_factor"] == pytest.approx(50.4)
 
 
 def _forward_data():
@@ -341,7 +345,66 @@ def test_offline_research_report_cli_demo_and_fail_closed(tmp_path):
     assert payload["forward_monitor"]["auto_retire_allowed"] is False
     assert payload["research_card"]["experiment_id"]
     assert payload["external_acceptance"]
+    assert payload["validation_checks"]["offline_ready"] is True
+    assert payload["validation_checks"]["live_ready"] is False
+    assert payload["validation_checks"]["blocking_issues"] == []
 
     missing_output = tmp_path / "no_run.json"
     assert module.main(["--output", str(missing_output)]) == 2
     assert not missing_output.exists()
+
+
+def test_offline_validation_checks_fail_closed_on_live_claims():
+    """离线报告若声明自动晋升/退役或前向证据不完整，不得标记 offline_ready。"""
+    from qlworks.evaluation.offline_acceptance import validate_offline_report
+
+    payload = {
+        "shadow": {
+            "reproducible": True,
+            "same_data": True,
+            "same_model": True,
+            "same_trading_rules": True,
+            "auto_promote_allowed": True,
+            "evidence_status": "offline_shadow_only",
+        },
+        "capacity": {
+            "evidence_status": "offline_scenario_only",
+            "rows": [{
+                "aum": 1e8,
+                "net_return": 0.01,
+                "turnover": 0.1,
+                "participation_violations": 0,
+            }],
+        },
+        "forward_monitor": {
+            "status": "insufficient_data",
+            "factor_name": "F_DEMO",
+            "auto_retire_allowed": False,
+        },
+        "research_card": {},
+    }
+    checks = validate_offline_report(payload)
+    assert checks["offline_ready"] is False
+    assert checks["live_ready"] is False
+    assert checks["checks"]["shadow_no_auto_promote"]["passed"] is False
+    assert checks["checks"]["forward_evidence_complete"]["passed"] is False
+    assert any("shadow_no_auto_promote" in item for item in checks["blocking_issues"])
+
+
+def test_offline_report_local_mode_fails_closed_on_missing_source(tmp_path):
+    """--local 缺少真实数据源时必须返回非零且不写报告。"""
+    path = ROOT / "scripts" / "evaluation" / "offline_research_report.py"
+    spec = importlib.util.spec_from_file_location("offline_report_local_mod", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    output = tmp_path / "local_missing.json"
+    rc = module.main([
+        "--local",
+        "--qlib-data-dir", str(tmp_path / "missing_qlib"),
+        "--warehouse-root", str(tmp_path / "missing_warehouse"),
+        "--factor-set", str(tmp_path / "missing_factor_set.json"),
+        "--output", str(output),
+    ])
+    assert rc == 2
+    assert not output.exists()

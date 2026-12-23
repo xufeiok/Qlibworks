@@ -839,7 +839,7 @@ def _execution_aligned_market(
         if col not in _SIGNAL_ALIGNED_EXECUTION_FIELDS
     ]
     aligned = market[execution_fields].reindex(target_index)
-    exists = present.reindex(target_index).fillna(False).to_numpy(dtype=bool)
+    exists = present.reindex(target_index, fill_value=False).to_numpy(dtype=bool)
     aligned.index = market.index
     aligned["execution_date"] = pd.Series(
         pd.to_datetime(target_dates), index=market.index
@@ -2212,6 +2212,7 @@ def run_capacity_curve(
     rebalance_days: int = 5,
     impact_coeff_bps: float = 10.0,
     qlib_data_dir: Optional[Path | str] = None,
+    annualization_factor: float = 252.0,
 ) -> dict:
     """复用可实施多头模拟器生成资金规模与参与率情景曲线。
 
@@ -2221,6 +2222,7 @@ def run_capacity_curve(
         max_participation/cost_bps/impact_coeff_bps: 参与率上限、成本与冲击假设。
         top_k/max_position_weight/max_industry_weight/rebalance_days: 固定交易规则。
         qlib_data_dir: 可选 qlib_data 根目录，透传给共享 A 股资格掩码。
+        annualization_factor: 期数年化因子；5 日调仓面板应传 252/5。
     出参:
         evidence_status、assumptions 与 rows；每行报告净收益、换手和约束违约。
     边界:
@@ -2245,6 +2247,7 @@ def run_capacity_curve(
             max_participation=max_participation,
             impact_coeff_bps=impact_coeff_bps,
             qlib_data_dir=qlib_data_dir,
+            annualization_factor=annualization_factor,
         )
         rows.append({
             "aum": aum,
@@ -2271,6 +2274,7 @@ def run_capacity_curve(
             "max_position_weight": float(max_position_weight),
             "max_industry_weight": float(max_industry_weight),
             "rebalance_days": int(rebalance_days),
+            "annualization_factor": float(annualization_factor),
         },
         "rows": rows,
         "note": "仅为基于给定流动性与参与率假设的离线情景，不构成真实容量结论",
@@ -2290,6 +2294,7 @@ def run_implementable_study(
     max_participation: float = 0.10,
     impact_coeff_bps: float = 10.0,
     qlib_data_dir: Optional[Path | str] = None,
+    annualization_factor: float = 252.0,
 ) -> dict:
     """运行阶段 1 的可实施多头、独立研究多空与容量情景报告。
 
@@ -2298,6 +2303,7 @@ def run_implementable_study(
         cost_bps_scenarios: 完整往返成本情景，至少包含 25/50bp 等档位。
         aum_levels: 资金规模情景；结果仅为离线情景，不输出无依据容量结论。
         qlib_data_dir: 可选 qlib_data 根目录，透传给共享 A 股资格掩码。
+        annualization_factor: 期数年化因子；5 日调仓面板应传 252/5。
     出参:
         long_only: {成本档位: 指标}；
         long_short_research: 与可实施多头分开的现有分层多空指标；
@@ -2321,6 +2327,7 @@ def run_implementable_study(
             rebalance_days=rebalance_days,
             cost_bps=c_bps,
             qlib_data_dir=qlib_data_dir,
+            annualization_factor=annualization_factor,
         )
 
     flat = panel.reset_index()
@@ -2329,7 +2336,11 @@ def run_implementable_study(
     ls_df = long_short_returns(q_df, 1, 0, cost_model=ls_cost) if not q_df.empty else pd.DataFrame()
     if ls_df.empty:
         raise ValueError("研究多空分层样本不足")
-    ls_stats = calc_ls_stats(ls_df, annual_factor=252.0, label_horizon=1)
+    ls_stats = calc_ls_stats(
+        ls_df,
+        annual_factor=float(annualization_factor),
+        label_horizon=1,
+    )
     ls_stats.pop("cumulative", None)
 
     capacity = run_capacity_curve(
@@ -2344,6 +2355,7 @@ def run_implementable_study(
         rebalance_days=rebalance_days,
         impact_coeff_bps=impact_coeff_bps,
         qlib_data_dir=qlib_data_dir,
+        annualization_factor=annualization_factor,
     )
     return {
         "long_only": long_only,
@@ -2360,5 +2372,6 @@ def run_implementable_study(
             "max_industry_weight": float(max_industry_weight),
             "max_participation": float(max_participation),
             "impact_coeff_bps": float(impact_coeff_bps),
+            "annualization_factor": float(annualization_factor),
         },
     }
