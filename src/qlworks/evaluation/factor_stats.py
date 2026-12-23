@@ -27,6 +27,26 @@ from typing import Callable, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from qlworks.pipeline_config import (
+    PORTFOLIO_GATE_COST_BPS,
+    PORTFOLIO_GATE_INCLUDE_CANDIDATE_STANDALONE,
+    PORTFOLIO_GATE_INCLUDE_PERIODS,
+    PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
+    PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    PORTFOLIO_GATE_MAX_SUBPERIOD_RETURN_DEGRADATION,
+    PORTFOLIO_GATE_MAX_SUBPERIOD_SHARPE_DEGRADATION,
+    PORTFOLIO_GATE_MIN_ABSOLUTE_NET_RETURN,
+    PORTFOLIO_GATE_MIN_FACTOR_COVERAGE,
+    PORTFOLIO_GATE_MIN_MARKET_COVERAGE,
+    PORTFOLIO_GATE_MIN_NET_RETURN_MARGINAL,
+    PORTFOLIO_GATE_MIN_NET_SHARPE_MARGINAL,
+    PORTFOLIO_GATE_MIN_REBALANCE_PERIODS,
+    PORTFOLIO_GATE_MIN_RETURN_COVERAGE,
+    PORTFOLIO_GATE_MIN_SUBPERIOD_PERIODS,
+    PORTFOLIO_GATE_REQUIRE_DIRECTION_CONSISTENCY,
+    PORTFOLIO_GATE_TOP_K,
+)
+
 from .weekly_ic import (
     WEEKLY_IC_VERSION,
     WeeklyICBundle,
@@ -34,6 +54,109 @@ from .weekly_ic import (
 )
 
 logger = logging.getLogger("factor_stats")
+
+
+def resolve_portfolio_gate_config(
+    portfolio_config: Optional[Mapping] = None,
+    *,
+    fallback_cost_bps: Optional[Sequence[float]] = None,
+) -> dict:
+    """解析可实施组合净边际门配置，统一默认值与显式覆盖。
+
+    入参:
+        portfolio_config: 可选的准入配置字典；未提供键使用全局默认值。
+        fallback_cost_bps: 调用方旧成本参数；仅在配置未给出有效 cost_bps 时使用。
+    出参:
+        规范化配置字典，包含组合仓位、覆盖率、边际/稳定性阈值及控制开关。
+    边界:
+        成本档位转换为浮点元组；未配置时用 fallback 或全局默认，显式空元组保持为空。
+    异常:
+        空成本档位由评估门 fail-closed，不在解析阶段静默补齐。
+    注意:
+        所有默认值来自 pipeline_config，避免准入配置与纯评估入口漂移。
+    """
+    cfg = dict(portfolio_config or {})
+    configured_cost = cfg.get("cost_bps", fallback_cost_bps)
+    if configured_cost is None:
+        cost_values: tuple[float, ...] = tuple(PORTFOLIO_GATE_COST_BPS)
+    elif isinstance(configured_cost, (int, float, np.number)):
+        cost_values = (float(configured_cost),)
+    elif configured_cost:
+        cost_values = tuple(float(value) for value in configured_cost)
+    else:
+        cost_values = ()
+    return {
+        "cost_bps": cost_values,
+        "portfolio_rebalance_days": cfg.get("portfolio_rebalance_days"),
+        "top_k": int(cfg.get("portfolio_top_k", PORTFOLIO_GATE_TOP_K)),
+        "max_position_weight": float(
+            cfg.get("portfolio_max_position_weight", PORTFOLIO_GATE_MAX_POSITION_WEIGHT)
+        ),
+        "max_industry_weight": float(
+            cfg.get("portfolio_max_industry_weight", PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT)
+        ),
+        "min_factor_coverage": float(
+            cfg.get("min_portfolio_factor_coverage", PORTFOLIO_GATE_MIN_FACTOR_COVERAGE)
+        ),
+        "min_return_coverage": float(
+            cfg.get("min_portfolio_return_coverage", PORTFOLIO_GATE_MIN_RETURN_COVERAGE)
+        ),
+        "min_market_coverage": float(
+            cfg.get("min_portfolio_market_coverage", PORTFOLIO_GATE_MIN_MARKET_COVERAGE)
+        ),
+        "min_rebalance_periods": int(
+            cfg.get("min_portfolio_rebalance_periods", PORTFOLIO_GATE_MIN_REBALANCE_PERIODS)
+        ),
+        "min_subperiod_periods": int(
+            cfg.get("min_portfolio_subperiod_periods", PORTFOLIO_GATE_MIN_SUBPERIOD_PERIODS)
+        ),
+        "min_absolute_net_return": float(
+            cfg.get(
+                "min_portfolio_absolute_net_return",
+                PORTFOLIO_GATE_MIN_ABSOLUTE_NET_RETURN,
+            )
+        ),
+        "min_absolute_net_sharpe": cfg.get("min_portfolio_absolute_net_sharpe"),
+        "min_net_return_marginal": float(
+            cfg.get(
+                "min_portfolio_net_return_marginal",
+                PORTFOLIO_GATE_MIN_NET_RETURN_MARGINAL,
+            )
+        ),
+        "min_net_sharpe_marginal": float(
+            cfg.get(
+                "min_portfolio_net_sharpe_marginal",
+                PORTFOLIO_GATE_MIN_NET_SHARPE_MARGINAL,
+            )
+        ),
+        "max_subperiod_return_degradation": float(
+            cfg.get(
+                "max_subperiod_return_degradation",
+                PORTFOLIO_GATE_MAX_SUBPERIOD_RETURN_DEGRADATION,
+            )
+        ),
+        "max_subperiod_sharpe_degradation": float(
+            cfg.get(
+                "max_subperiod_sharpe_degradation",
+                PORTFOLIO_GATE_MAX_SUBPERIOD_SHARPE_DEGRADATION,
+            )
+        ),
+        "require_direction_consistency": bool(
+            cfg.get(
+                "require_direction_consistency",
+                PORTFOLIO_GATE_REQUIRE_DIRECTION_CONSISTENCY,
+            )
+        ),
+        "include_candidate_standalone": bool(
+            cfg.get(
+                "include_portfolio_candidate_standalone",
+                PORTFOLIO_GATE_INCLUDE_CANDIDATE_STANDALONE,
+            )
+        ),
+        "include_periods": bool(
+            cfg.get("include_portfolio_periods", PORTFOLIO_GATE_INCLUDE_PERIODS)
+        ),
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1034,14 +1157,12 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
             evaluate_portfolio_net_marginal,
         )
 
-        cfg = dict(portfolio_config or {})
-        configured_cost = cfg.get("cost_bps", cost_bps)
-        if isinstance(configured_cost, (int, float, np.number)):
-            cost_values = (float(configured_cost),)
-        elif configured_cost:
-            cost_values = tuple(float(value) for value in configured_cost)
-        else:
-            cost_values = tuple(float(value) for value in cost_bps)
+        cfg = resolve_portfolio_gate_config(
+            portfolio_config,
+            fallback_cost_bps=cost_bps,
+        )
+        cost_values = cfg["cost_bps"]
+        rebalance_days = int(cfg["portfolio_rebalance_days"] or new_horizon)
         directions: dict[str, str] = {}
         for item in same_horizon:
             name = str(item.get("name") or "")
@@ -1058,40 +1179,34 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                 candidate_direction=candidate_direction,
                 qlib_data_dir=qlib_data_dir,
                 horizon=new_horizon,
-                rebalance_days=int(cfg.get("portfolio_rebalance_days", new_horizon)),
-                top_k=int(cfg.get("portfolio_top_k", 10)),
-                max_position_weight=float(cfg.get("portfolio_max_position_weight", 0.10)),
-                max_industry_weight=float(cfg.get("portfolio_max_industry_weight", 0.30)),
+                rebalance_days=rebalance_days,
+                top_k=cfg["top_k"],
+                max_position_weight=cfg["max_position_weight"],
+                max_industry_weight=cfg["max_industry_weight"],
                 cost_bps_scenarios=cost_values,
                 sub_periods=sub_periods,
-                min_factor_coverage=float(cfg.get("min_portfolio_factor_coverage", 0.80)),
-                min_return_coverage=float(cfg.get("min_portfolio_return_coverage", 0.80)),
-                min_market_coverage=float(cfg.get("min_portfolio_market_coverage", 0.80)),
-                min_rebalance_periods=int(cfg.get("min_portfolio_rebalance_periods", 6)),
-                min_subperiod_periods=int(cfg.get("min_portfolio_subperiod_periods", 2)),
-                min_absolute_net_return=float(
-                    cfg.get("min_portfolio_absolute_net_return", min_net_long_short)
+                min_factor_coverage=cfg["min_factor_coverage"],
+                min_return_coverage=cfg["min_return_coverage"],
+                min_market_coverage=cfg["min_market_coverage"],
+                min_rebalance_periods=cfg["min_rebalance_periods"],
+                min_subperiod_periods=cfg["min_subperiod_periods"],
+                min_absolute_net_return=(
+                    float(cfg["min_absolute_net_return"])
+                    if "min_portfolio_absolute_net_return" in (portfolio_config or {})
+                    else float(min_net_long_short)
                 ),
-                min_absolute_net_sharpe=cfg.get("min_portfolio_absolute_net_sharpe"),
-                min_net_return_marginal=float(
-                    cfg.get("min_portfolio_net_return_marginal", 0.0)
-                ),
-                min_net_sharpe_marginal=float(
-                    cfg.get("min_portfolio_net_sharpe_marginal", 0.0)
-                ),
-                max_subperiod_return_degradation=float(
-                    cfg.get("max_subperiod_return_degradation", 0.0)
-                ),
-                max_subperiod_sharpe_degradation=float(
-                    cfg.get("max_subperiod_sharpe_degradation", 0.0)
-                ),
-                require_direction_consistency=bool(
-                    cfg.get("require_direction_consistency", True)
-                ),
-                include_candidate_standalone=bool(
-                    cfg.get("include_portfolio_candidate_standalone", True)
-                ),
-                include_periods=bool(cfg.get("include_portfolio_periods", False)),
+                min_absolute_net_sharpe=cfg["min_absolute_net_sharpe"],
+                min_net_return_marginal=cfg["min_net_return_marginal"],
+                min_net_sharpe_marginal=cfg["min_net_sharpe_marginal"],
+                max_subperiod_return_degradation=cfg[
+                    "max_subperiod_return_degradation"
+                ],
+                max_subperiod_sharpe_degradation=cfg[
+                    "max_subperiod_sharpe_degradation"
+                ],
+                require_direction_consistency=cfg["require_direction_consistency"],
+                include_candidate_standalone=cfg["include_candidate_standalone"],
+                include_periods=cfg["include_periods"],
             )
         except Exception as exc:
             detail = f"可实施组合净边际评估异常: {type(exc).__name__}: {exc}"

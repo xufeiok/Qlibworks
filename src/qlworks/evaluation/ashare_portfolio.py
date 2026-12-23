@@ -22,7 +22,26 @@ from qlworks.evaluation.group_analysis import (
 from qlworks.factors.filter_utils import (
     build_ashare_mask,
 )
-from qlworks.pipeline_config import TransactionCostModel
+from qlworks.pipeline_config import (
+    PORTFOLIO_GATE_COST_BPS,
+    PORTFOLIO_GATE_INCLUDE_CANDIDATE_STANDALONE,
+    PORTFOLIO_GATE_INCLUDE_PERIODS,
+    PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
+    PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    PORTFOLIO_GATE_MAX_SUBPERIOD_RETURN_DEGRADATION,
+    PORTFOLIO_GATE_MAX_SUBPERIOD_SHARPE_DEGRADATION,
+    PORTFOLIO_GATE_MIN_ABSOLUTE_NET_RETURN,
+    PORTFOLIO_GATE_MIN_FACTOR_COVERAGE,
+    PORTFOLIO_GATE_MIN_MARKET_COVERAGE,
+    PORTFOLIO_GATE_MIN_NET_RETURN_MARGINAL,
+    PORTFOLIO_GATE_MIN_NET_SHARPE_MARGINAL,
+    PORTFOLIO_GATE_MIN_REBALANCE_PERIODS,
+    PORTFOLIO_GATE_MIN_RETURN_COVERAGE,
+    PORTFOLIO_GATE_MIN_SUBPERIOD_PERIODS,
+    PORTFOLIO_GATE_REQUIRE_DIRECTION_CONSISTENCY,
+    PORTFOLIO_GATE_TOP_K,
+    TransactionCostModel,
+)
 
 
 _REQUIRED_COLUMNS = (
@@ -192,9 +211,9 @@ def simulate_long_only(
     panel: pd.DataFrame,
     benchmark_returns: pd.Series,
     *,
-    top_k: int = 10,
-    max_position_weight: float = 0.10,
-    max_industry_weight: float = 0.30,
+    top_k: int = PORTFOLIO_GATE_TOP_K,
+    max_position_weight: float = PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    max_industry_weight: float = PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
     rebalance_days: int = 5,
     cost_model: Optional[TransactionCostModel] = None,
     cost_bps: float = 25.0,
@@ -1520,10 +1539,15 @@ def _resolve_portfolio_directions(
 
     sub_ic_means: dict[str, Optional[float]] = {}
     if require_direction_consistency:
+        ic_dates = (
+            pd.to_datetime(candidate_ic.index, errors="coerce")
+            if len(candidate_ic)
+            else pd.DatetimeIndex([])
+        )
         for label, start, end in resolved_sub_periods:
             sub_ic = candidate_ic[
-                (candidate_ic.index >= pd.Timestamp(start))
-                & (candidate_ic.index <= pd.Timestamp(end))
+                (ic_dates >= pd.Timestamp(start))
+                & (ic_dates <= pd.Timestamp(end))
             ]
             mean_ic = float(sub_ic.mean()) if len(sub_ic) else None
             sub_ic_means[label] = mean_ic
@@ -1823,31 +1847,35 @@ def evaluate_portfolio_net_marginal(
     qlib_data_dir: Optional[Path | str] = None,
     horizon: int = 5,
     rebalance_days: Optional[int] = None,
-    top_k: int = 10,
-    max_position_weight: float = 0.10,
-    max_industry_weight: float = 0.30,
+    top_k: int = PORTFOLIO_GATE_TOP_K,
+    max_position_weight: float = PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    max_industry_weight: float = PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
     cost_bps_scenarios: Optional[Sequence[float]] = None,
     cost_model: Optional[TransactionCostModel] = None,
     aum: Optional[float] = None,
     max_participation: Optional[float] = None,
     impact_coeff_bps: float = 0.0,
     sub_periods: Optional[Sequence[tuple[str, str, str]]] = None,
-    min_factor_coverage: float = 0.80,
-    min_return_coverage: float = 0.80,
-    min_market_coverage: float = 0.80,
+    min_factor_coverage: float = PORTFOLIO_GATE_MIN_FACTOR_COVERAGE,
+    min_return_coverage: float = PORTFOLIO_GATE_MIN_RETURN_COVERAGE,
+    min_market_coverage: float = PORTFOLIO_GATE_MIN_MARKET_COVERAGE,
     min_cross_section: int = 5,
     min_direction_observations: int = 3,
-    min_rebalance_periods: int = 6,
-    min_subperiod_periods: int = 2,
-    min_absolute_net_return: float = 0.0,
+    min_rebalance_periods: int = PORTFOLIO_GATE_MIN_REBALANCE_PERIODS,
+    min_subperiod_periods: int = PORTFOLIO_GATE_MIN_SUBPERIOD_PERIODS,
+    min_absolute_net_return: float = PORTFOLIO_GATE_MIN_ABSOLUTE_NET_RETURN,
     min_absolute_net_sharpe: Optional[float] = None,
-    min_net_return_marginal: float = 0.0,
-    min_net_sharpe_marginal: float = 0.0,
-    max_subperiod_return_degradation: float = 0.0,
-    max_subperiod_sharpe_degradation: float = 0.0,
-    require_direction_consistency: bool = True,
-    include_candidate_standalone: bool = True,
-    include_periods: bool = False,
+    min_net_return_marginal: float = PORTFOLIO_GATE_MIN_NET_RETURN_MARGINAL,
+    min_net_sharpe_marginal: float = PORTFOLIO_GATE_MIN_NET_SHARPE_MARGINAL,
+    max_subperiod_return_degradation: float = (
+        PORTFOLIO_GATE_MAX_SUBPERIOD_RETURN_DEGRADATION
+    ),
+    max_subperiod_sharpe_degradation: float = (
+        PORTFOLIO_GATE_MAX_SUBPERIOD_SHARPE_DEGRADATION
+    ),
+    require_direction_consistency: bool = PORTFOLIO_GATE_REQUIRE_DIRECTION_CONSISTENCY,
+    include_candidate_standalone: bool = PORTFOLIO_GATE_INCLUDE_CANDIDATE_STANDALONE,
+    include_periods: bool = PORTFOLIO_GATE_INCLUDE_PERIODS,
 ) -> dict:
     """评估候选加入因子池后的可实施组合净边际。
 
@@ -1906,7 +1934,11 @@ def evaluate_portfolio_net_marginal(
             )
         ]
     else:
-        bps_values = tuple(cost_bps_scenarios) if cost_bps_scenarios is not None else (25.0,)
+        bps_values = (
+            tuple(cost_bps_scenarios)
+            if cost_bps_scenarios is not None
+            else tuple(PORTFOLIO_GATE_COST_BPS)
+        )
         if not bps_values:
             raise ValueError("cost_bps_scenarios 不能为空")
         scenario_specs = []
@@ -2173,10 +2205,10 @@ def run_capacity_curve(
     *,
     aum_levels: Sequence[float] = (1e8, 5e8, 1e9, 5e9),
     max_participation: float = 0.10,
-    cost_bps: float = 25.0,
-    top_k: int = 10,
-    max_position_weight: float = 0.10,
-    max_industry_weight: float = 0.30,
+    cost_bps: float = PORTFOLIO_GATE_COST_BPS[0],
+    top_k: int = PORTFOLIO_GATE_TOP_K,
+    max_position_weight: float = PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    max_industry_weight: float = PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
     rebalance_days: int = 5,
     impact_coeff_bps: float = 10.0,
     qlib_data_dir: Optional[Path | str] = None,
@@ -2249,11 +2281,11 @@ def run_implementable_study(
     panel: pd.DataFrame,
     benchmark_returns: pd.Series,
     *,
-    top_k: int = 10,
-    max_position_weight: float = 0.10,
-    max_industry_weight: float = 0.30,
+    top_k: int = PORTFOLIO_GATE_TOP_K,
+    max_position_weight: float = PORTFOLIO_GATE_MAX_POSITION_WEIGHT,
+    max_industry_weight: float = PORTFOLIO_GATE_MAX_INDUSTRY_WEIGHT,
     rebalance_days: int = 5,
-    cost_bps_scenarios: Sequence[float] = (25.0, 50.0),
+    cost_bps_scenarios: Sequence[float] = PORTFOLIO_GATE_COST_BPS,
     aum_levels: Sequence[float] = (1e8, 5e8, 1e9, 5e9),
     max_participation: float = 0.10,
     impact_coeff_bps: float = 10.0,

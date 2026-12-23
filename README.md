@@ -113,6 +113,11 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
   `qlib_source_signature`（日历/股票池/字段 bin/标签管线源码），换池或数据源重物化后旧缓存自动失效；
   同质门 **fail-closed**——相关矩阵缺失、为空或计算异常时阻断并给出原因（组内仅 1 个候选时无配对，
   显式标记 `not_applicable` 放行）；暴露面板结束日由 `ADMISSION_CUTOFF_DATE` 派生（截止日前一天），不硬编码。
+- **组合净边际默认值校准**：`scripts/research/calibrate_portfolio_net_marginal.py` 在
+  `ADMISSION_CUTOFF_DATE` 前按 horizon purge 标签并对真实候选池执行时间分块审计，复用生产
+  `evaluate_portfolio_net_marginal` 与资格/成本实现。最新摘要见
+  `docs/reports/portfolio_net_marginal_calibration.json` / `.md`；当前仅 8 个 5 日、5 个 20 日准入因子，
+  低于每 horizon 20 个的可信门槛，结论为 `insufficient_sample` 并保持现有保守默认值。
 
 ## 测试
 
