@@ -390,6 +390,20 @@ def _build_base_specs() -> tuple[OperatorSpec, ...]:
         qlib_supported=False, duckdb_support="reject",
         extra_fields=("$circ_mv",),
     ))
+    # CSSizeNeutral：独立"规模中性化"算子（2026-12-25 拆分自 CSNeutral）。
+    # 与 CSNeutral 的分工：CSNeutral 是"行业 + 规模"两步联合正交化（一次到位，
+    # 自动挖掘继续用它，空间与指纹不变）；CSSizeNeutral 只扣规模暴露，行业中性
+    # 由 CSGroupDemean 独立承担，便于逐层归因与口径 A/B。
+    # 刻意让第二个参数显式写市值字段：$circ_mv 与 $total_mv 走同一算子，
+    # 口径写在表达式里可审计，也避免再注册兄弟算子、不膨胀搜索空间。
+    # generator_group=None：研究态算子，不进采样池、不改指纹与空间上界。
+    specs.append(_s(
+        "CSSizeNeutral", 2, ("series", "size"),
+        category="cross_section", generator_group=None,
+        nan_policy="skip_missing", warmup="none",
+        complexity_cost=3.0,
+        qlib_supported=False, duckdb_support="reject",
+    ))
 
     # ── 第三批：P0/P1 缺口补齐（2026-12-24）──
     # P0 六件套：Product / Mad / ZScore / TsScale / CSScale / CSGroupZScore / CSWinsorize
@@ -605,7 +619,8 @@ _OPERATOR_DOCS: dict[str, tuple[str, str]] = {
     "CSMedian": ("CSMedian(x) = x − 当日截面中位数", "抗极值版 CSDemean，极值拖尾时排序更稳。"),
     "CSScale": ("CSScale(x) = x / Σ|x|（当日截面）", "WQ scale 口径；分母为 0 → NaN；输出无量纲。"),
     "CSWinsorize": ("CSWinsorize(x,n) = clip(x, median ± n·1.4826·MAD)", "n∈[1,10]，1.4826 是 MAD→σ 一致因子；预处理类算子，不进随机池。"),
-    "CSNeutral": ("CSNeutral(x,g) = 行业 + 规模两步 FWL 残差化（x 对行业哑变量与 ln($circ_mv) 回归取残差）", "隐式加载 $circ_mv（extra_fields，表达式文本里看不到）；规模口径固定流通市值，未提供 $total_mv 兄弟算子。"),
+    "CSNeutral": ("CSNeutral(x,g) = 行业 + 规模两步 FWL 残差化（x 对行业哑变量与 ln($circ_mv) 回归取残差）", "联合算子：先按行业组内去均值、再对去均值后的 ln(市值) 回归取残差；隐式加载 $circ_mv（extra_fields，表达式文本里看不到），口径固定流通市值。要做逐层归因或换口径，请用两个独立算子：行业中性 CSGroupDemean(x,$sw_l1)、规模中性 CSSizeNeutral(x,$circ_mv 或 $total_mv)。"),
+    "CSSizeNeutral": ("CSSizeNeutral(x,mv) = x − mean(x) − β·(ln mv − mean(ln mv))，β = Σ(x̃·s̃)/Σ(s̃²)（当日横截面单变量回归残差）", "第二个参数必须显式写市值字段（$circ_mv 或 $total_mv），口径随参数走、不再隐式；市值 ≤0 或缺失 → 该样本 NaN，当日有效样本对 <3 或 ln(mv) 无截面变异 → 整行 NaN。研究态算子（不进采样池、不改指纹与空间上界），只供人工/研究卡/口径 A/B 使用；行业中性请配 CSGroupDemean。"),
     "CSGroupRank": ("CSGroupRank(x,g) = 组内百分位名次（pct=True，并列取平均）", "并列按段处理（lexsort 后按并列段取平均名次），与逐组 rank 逐点一致；组内单成员 → NaN。"),
     "CSGroupDemean": ("CSGroupDemean(x,g) = x − 组内均值", "保留量纲；「只行业中性」就直接用它（CSGroupDemean(x,$sw_l1)），不必新增算子。"),
     "CSGroupZScore": ("CSGroupZScore(x,g) = (x − 组内均值) / 组内样本标准差(ddof=1)", "组内 std≤0（含单成员组）→ NaN；与逐组数学定义一致，bincount 向量化实现。"),

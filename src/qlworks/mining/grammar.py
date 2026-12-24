@@ -135,6 +135,8 @@ _LOG_DOMAIN_BAD_OPS = frozenset({
     # Product/Mad 作用在恒正量纲上时取对数才有意义，但算子本身不保证符号。
     "Product", "Mad", "ZScore", "TsScale", "AvgDiff", "SumIf", "Sequence",
     "CSScale", "CSGroupZScore", "CSMedian", "CSWinsorize",
+    # 2026-12-25：规模中性残差可正可负，且可取 0。
+    "CSSizeNeutral",
 })
 
 
@@ -438,10 +440,17 @@ FUNC_ALIASES = {
     "Variance": "Var", "PctChg": "PctChange", "Return": "PctChange",
     "Count": "CountIf", "DecayLinear": "DecayLinear",
     "SIGNEDPOWER": "SignedPower",
-    # 行业的"中性化"在各家 DSL 里叫法不一（WorldQuant 的 indneutralize、GTJA 的
-    # IndNeutralize），统一折叠到 CSNeutral，避免同义因子被当成两个资产。
-    "IndNeutral": "CSNeutral", "IndNeutralize": "CSNeutral",
-    "Neutralize": "CSNeutral",
+    # [2026-12-25] 行业中性 vs 行业+规模联合：WQ 的 indneutralize、GTJA 的
+    # IndNeutralize 语义都是"纯行业中性"（组内去均值），此前折叠到 CSNeutral
+    # （含规模回归）属静默异义，现统一折叠到 CSGroupDemean，数值逐点等价。
+    "IndNeutral": "CSGroupDemean", "IndNeutralize": "CSGroupDemean",
+    "CSIndNeutral": "CSGroupDemean", "CSGroupNeutral": "CSGroupDemean",
+    "GroupNeutralize": "CSGroupDemean",
+    # 规模中性折叠到显式口径算子 CSSizeNeutral（第二个参数自己写市值字段）。
+    "SizeNeutral": "CSSizeNeutral", "SizeNeutralize": "CSSizeNeutral",
+    "CSNeutralSize": "CSSizeNeutral",
+    # 刻意不再收录 "Neutralize"：行业/规模/联合三种语义都可能，静默选一个就是
+    # 猜口径；留给校验层报"未登记算子"，让调用方写清 CSGroupDemean 或 CSSizeNeutral。
 }
 
 
@@ -918,6 +927,16 @@ def _validate(node: Node, errs: List[str], registry: Dict[str, FieldMeta],
         if m_win is None or m_win < 1 or (n_win is not None and m_win > n_win):
             errs.append(f"Sma 平滑参数 M 须满足 1 <= M <= N，实际 M={m_win}, N={n_win}")
 
+    # ── CSSizeNeutral 的市值参数：必须是市值字段，不能传任意序列 ──
+    if op == "CSSizeNeutral" and len(node.args) == 2:
+        size_arg = node.args[1]
+        if not size_arg.field or size_arg.field not in SIZE_FIELDS:
+            errs.append(
+                "CSSizeNeutral 第二个参数必须是市值字段"
+                f"（{'/'.join(SIZE_FIELDS)}），实际 "
+                f"{size_arg.field or '非字段表达式'}"
+            )
+
     # 常量除以零
     if op == "/" and node.args[1].const == 0:
         errs.append("除数为常量 0")
@@ -981,6 +1000,12 @@ def _validate(node: Node, errs: List[str], registry: Dict[str, FieldMeta],
             errs.append(
                 "CSNeutral 的输入是市值的纯变换，规模中性化后残差恒为 0（退化信号）；"
                 "改中性化基本面或量价信号，如 CSNeutral($roe, $sw_l1)"
+            )
+        # 规模中性同理：输入若是市值自身的纯变换，对 ln(市值) 回归后残差恒为 0。
+        if op == "CSSizeNeutral" and is_size_only(node.args[0]):
+            errs.append(
+                "CSSizeNeutral 的输入是市值的纯变换，规模中性化后残差恒为 0（退化信号）；"
+                "改中性化基本面或量价信号，如 CSSizeNeutral($roe, $circ_mv)"
             )
 
     # ── 量纲与退化检查：拦截"价格−成交额"这类量纲混杂、以及 a+a / a−a / a×a 退化结构 ──
@@ -2040,6 +2065,49 @@ def _cs_neutral(x: pd.DataFrame, group: pd.DataFrame, size: pd.DataFrame,
     return pd.DataFrame(out, index=x.index, columns=x.columns)
 
 
+def _cs_size_neutral(x: pd.DataFrame, size: pd.DataFrame,
+                     size_field: str) -> pd.DataFrame:
+    """规模中性：x 对 ln(市值) 做当日横截面单变量回归取残差。
+
+    入参:
+        x: 待中性化的宽表 (index=datetime, columns=instrument)。
+        size: 市值宽表（$circ_mv 或 $total_mv），内部取 log。
+        size_field: 市值字段名，仅用于报错信息。
+    出参:
+        与 x 同形的残差宽表；无法中性化的样本为 NaN。
+    边界:
+        - 市值 ≤0 或缺失 → 该样本 NaN（不插值、不用 0 代替）；
+        - 当日有效样本对 < 3、去均值后市值无变异（Σs̃² ≤ 0）→ 整行 NaN；
+        - 与 _cs_neutral 不同：这里不做行业分组，是全截面单变量回归。
+    注意:
+        等价于 x − mean(x) − β·(ln(size) − mean(ln size))，β = Σ(x̃·s̃)/Σ(s̃²)。
+        截面均值与 β 均为当日口径，不做时序平滑；与 CSNeutral 的差别是
+        CSNeutral 先按行业组内去均值再回归，本算子只扣规模暴露。
+    """
+    mv = size.reindex(index=x.index, columns=x.columns)
+    xv = x.to_numpy(dtype=float)
+    mvv = mv.to_numpy(dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sv = np.log(np.where(mvv > 0, mvv, np.nan))
+
+    ok = np.isfinite(xv) & np.isfinite(sv)
+    cnt = ok.sum(axis=1).astype(float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean_x = np.where(cnt > 0, np.nansum(np.where(ok, xv, np.nan), axis=1) / cnt, np.nan)
+        mean_s = np.where(cnt > 0, np.nansum(np.where(ok, sv, np.nan), axis=1) / cnt, np.nan)
+    x_dm = np.where(ok, xv - mean_x[:, None], np.nan)
+    s_dm = np.where(ok, sv - mean_s[:, None], np.nan)
+
+    num = np.nansum(x_dm * s_dm, axis=1)
+    den = np.nansum(s_dm ** 2, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        beta = num / den
+    bad = (cnt < 3) | (den <= 0) | ~np.isfinite(beta)
+    out = x_dm - beta[:, None] * s_dm
+    out[bad, :] = np.nan
+    return pd.DataFrame(out, index=x.index, columns=x.columns)
+
+
 def _eval_cross_section(op: str, args: Tuple[Node, ...], panel: Panel,
                         memo: Optional[SubtreeCache] = None) -> pd.DataFrame:
     """截面算子求值：按"同一交易日不同标的"聚合。
@@ -2079,6 +2147,11 @@ def _eval_cross_section(op: str, args: Tuple[Node, ...], panel: Panel,
             )
         group = _eval(args[1], panel, memo)
         return _cs_neutral(x, group, size, size_field)
+    if op == "CSSizeNeutral":
+        # 规模中性：第二个参数是显式市值字段（$circ_mv 或 $total_mv），不再隐式。
+        size_field = args[1].field or "$circ_mv"
+        size = _eval(args[1], panel, memo)
+        return _cs_size_neutral(x, size, size_field)
     if op == "CSZScore":
         cnt = x.notna().sum(axis=1)
         mean = x.mean(axis=1)

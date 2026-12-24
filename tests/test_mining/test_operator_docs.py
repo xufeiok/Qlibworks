@@ -35,9 +35,13 @@ def _load_dump_script():
 
 
 def test_every_operator_has_formula_and_note():
-    """每个算子都要有非空的 formula 与 note。"""
+    """每个算子都要有非空的 formula 与 note。
+
+    2026-12-25 拆分中性化后算子数 70 → 71（新增研究态 CSSizeNeutral），
+    该数字是"全部算子必须有说明"的覆盖面锚点，新增算子必须同步递增。
+    """
     specs = OS.list_operator_specs()
-    assert len(specs) == 70
+    assert len(specs) == 71
     missing = [s.name for s in specs if not s.formula.strip() or not s.note.strip()]
     assert missing == [], f"缺说明的算子: {missing}"
 

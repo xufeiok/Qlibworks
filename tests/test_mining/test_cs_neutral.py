@@ -228,7 +228,10 @@ def test_cs_neutral_text_roundtrip_and_case_folding():
     # 大小写与常见写法变体折叠到权威名
     assert G.parse("csneutral($close, $sw_l1)").op == "CSNeutral"
     assert G.parse("CSNEUTRAL($close, $sw_l1)").op == "CSNeutral"
-    assert G.canonical_op_name("IndNeutral") == "CSNeutral"
+    # [2026-12-25] 行业中性别名折叠到 CSGroupDemean（WQ indneutralize 语义），
+    # 不再折叠到含规模回归的 CSNeutral
+    assert G.canonical_op_name("IndNeutral") == "CSGroupDemean"
+    assert G.canonical_op_name("Neutralize") == "Neutralize"
 
 
 def test_cs_neutral_dim_passthrough():

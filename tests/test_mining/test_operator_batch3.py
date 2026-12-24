@@ -75,7 +75,8 @@ def test_batch3_all_ops_supported_and_registered():
         assert spec is not None, f"{op} 未登记"
         assert spec.supported, f"{op} 仍标记为未实现"
     assert G.UNSUPPORTED_OPS == ()
-    assert len(list(OS.list_operator_specs())) == 70
+    # 2026-12-25：新增研究态 CSSizeNeutral（独立规模中性），算子总数 70 → 71
+    assert len(list(OS.list_operator_specs())) == 71
 
 
 def test_batch3_generator_pool_membership_is_intentional():
