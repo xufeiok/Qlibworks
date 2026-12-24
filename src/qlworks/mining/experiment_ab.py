@@ -588,6 +588,7 @@ def run_fair_ab(
     top_k: int = 3,
     max_generations: int = 2,
     population_size: int = 8,
+    data_scope: str = "offline_synthetic_ab",
     clock: Callable[[], float] = time.perf_counter,
 ) -> dict:
     """在相同面板/预算/种子上比较 GP、随机与模板生成器。
@@ -598,6 +599,8 @@ def run_fair_ab(
         n_candidates/deep_eval_budget: 每种子候选数与深评预算。
         seeds/cost_bps/top_k: 公共种子、成本和组合参数。
         max_generations/population_size: GP 搜索预算（不影响另两策略的候选数）。
+        data_scope: 报告声明的证据口径；默认合成面板口径，读真实缓存面板时须显式改为
+            "offline_real_panel_ab"，避免把真实数据对照标注成合成对照。
         clock: 可注入单调计时器，便于确定性测试。
     出参:
         含公平性校验、三策略指标与 claims 的字典。
@@ -716,10 +719,12 @@ def run_fair_ab(
         claims = {
             "gp_superior": False,
             "superiority_claim_allowed": False,
-            "scope": "offline_synthetic_ab",
+            "scope": str(data_scope),
             "note": "仅为离线公平比较；未完成真实重复实验，不作 GP 优越性宣称",
         }
-        evidence_status = "offline_synthetic_only"
+        evidence_status = (
+            "offline_synthetic_only" if data_scope == "offline_synthetic_ab" else str(data_scope)
+        )
     return {
         "schema_version": "fair_ab_v1",
         "valid": fairness_valid,
