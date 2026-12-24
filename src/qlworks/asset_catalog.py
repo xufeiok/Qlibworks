@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -30,7 +31,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import yaml
 
 
-CATALOG_SCHEMA_VERSION = "1"
+CATALOG_SCHEMA_VERSION = "2"
 CATALOG_STATUSES = (
     "computed",      # 已完成深评，尚未进入任何池
     "selected",      # 训练因子集合成员，尚未通过 Alpha 候选池准入
@@ -68,6 +69,57 @@ _ADMITTED_NOTE = (
     "需要仅含 admitted 的投影时用 scripts/mining/export_admitted_factor_set.py --active-archive。"
 )
 
+_ASSET_COLUMN_ADDITIONS = {
+    "ast_json": "TEXT DEFAULT ''",
+    "ast_schema": "TEXT DEFAULT ''",
+    "grammar_version": "TEXT DEFAULT ''",
+    "backend": "TEXT DEFAULT ''",
+    "search_space_version": "TEXT DEFAULT ''",
+}
+
+
+def _ast_columns(definition: dict, expr_qlib: str) -> tuple[str, str, str, str]:
+    """派生资产表的 AST / 版本 / 执行引擎四列。
+
+    入参:
+        definition: 合并后的定义字典（可能已含 ast/ast_schema/grammar_version）。
+        expr_qlib: 定义里的 qlib 表达式文本（ast 缺失时用于反解析）。
+    出参:
+        (ast_json, ast_schema, grammar_version, backend)；无法解析时返回四个空串。
+    边界:
+        只读解析，不改动 definition；解析失败不抛异常，避免策略层因单条脏数据中断，
+        未填值由审计脚本按空值统计，不允许写入占位符冒充已知。
+    注意:
+        backend 由 AdapterRegistry 依据 OperatorSpec 判定，与 ledger 写入路径同源。
+    """
+    ast = (definition or {}).get("ast")
+    schema = str((definition or {}).get("ast_schema") or "")
+    grammar_version = str((definition or {}).get("grammar_version") or "")
+    backend = ""
+    logger = logging.getLogger(__name__)
+    try:
+        from qlworks.mining import expression_adapters as EA
+        from qlworks.mining import grammar as G
+
+        if ast:
+            node = G.node_from_dict(ast)
+        else:
+            node = G.parse(expr_qlib)
+        # 与 trials.ast_json 统一使用 ast_payload 包装格式（含 fingerprint/canonical 校验信息）
+        payload = G.ast_payload(node)
+        ast_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        schema = schema or str(payload["schema"])
+        grammar_version = grammar_version or str(payload["grammar_version"])
+        try:
+            backend = EA.AdapterRegistry().resolve(node)
+        except Exception as exc:  # noqa: BLE001 后端判定失败不影响资产落库，但必须留痕
+            logger.warning("资产后端判定异常，backend 暂留空: %s (%s)", node and G.to_qlib(node), exc)
+            backend = ""
+        return ast_json, schema, grammar_version, backend
+    except Exception:  # noqa: BLE001 旧表达式不在当前 grammar 内（如 metadata_only 哈希资产）
+        return "", "", "", ""
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS catalog_meta (
     key        TEXT PRIMARY KEY,
@@ -81,6 +133,12 @@ CREATE TABLE IF NOT EXISTS factor_assets (
     fingerprint             TEXT,
     expr_qlib               TEXT DEFAULT '',
     expr_duckdb             TEXT DEFAULT '',
+    -- AST 是权威定义；表达式列只是可读派生/兼容投影，查询与审计以 ast_json 为准
+    ast_json                TEXT DEFAULT '',
+    ast_schema              TEXT DEFAULT '',
+    grammar_version         TEXT DEFAULT '',
+    backend                 TEXT DEFAULT '',
+    search_space_version    TEXT DEFAULT '',
     family                  TEXT DEFAULT 'other',
     sub_category            TEXT DEFAULT '',
     meaning                 TEXT DEFAULT '',
@@ -228,7 +286,64 @@ CREATE TABLE IF NOT EXISTS projection_state (
     source_version TEXT DEFAULT '',
     synced_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version        TEXT PRIMARY KEY,
+    applied_at     TEXT NOT NULL,
+    note           TEXT NOT NULL DEFAULT ''
+);
 """
+
+
+# 人工核准的伪公式改写：原库中存的是自然语言/伪代码文本，用现有 DSL 语义等价重写。
+_CURATED_EXPR_REWRITES = {
+    # 原定义 "CH: (1/pe_ttm) - group_mean(1/pe_ttm, sw_l1)"（<=0 的 PE 在字段层已置 NaN）
+    "ep_ind_neutral": "CSGroupDemean(SafeDiv(1, $pe_ttm), $sw_l1)",
+}
+
+
+def _library_qlib_fallbacks(root: Path) -> dict[str, str]:
+    """从本地因子库 YAML 字典建立 name → qlib 表达式索引（用于找回历史资产定义）。
+
+    入参:
+        root: 项目根目录（读取其下 factor_data/factor_library/**/*.yaml）。
+    出参:
+        {因子名: qlib 表达式字符串}；同名取第一份非空定义。
+    边界:
+        只索引含 ``$`` 或 ``(`` 的表达式文本，自然语言说明（如 "CH: ..."）不索引；
+        单个 YAML 损坏只跳过该文件，不抛异常。
+    """
+    result: dict[str, str] = {}
+    base = Path(root) / "factor_data" / "factor_library"
+    for path in sorted(base.rglob("*.yaml")):
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 单个坏文件不影响其余字典
+            continue
+
+        def walk(obj):
+            if isinstance(obj, dict):
+                name = str(obj.get("name") or obj.get("factor_name") or "").strip()
+                if name and name not in result:
+                    for key in ("qlib", "expression", "expr", "qlib_expr"):
+                        val = obj.get(key)
+                        if isinstance(val, dict) and isinstance(val.get("qlib"), str):
+                            val = val["qlib"]
+                        if isinstance(val, str):
+                            text = val.strip()
+                            if "$" in text or "(" in text:
+                                result[name] = text
+                                break
+                for val in obj.values():
+                    walk(val)
+            elif isinstance(obj, list):
+                for val in obj:
+                    walk(val)
+
+        walk(doc)
+    # 人工核准的等价改写优先级高于库内伪公式文本（如 "CH: ... group_mean(...)"）
+    result.update(_CURATED_EXPR_REWRITES)
+    return result
 
 
 def _now() -> str:
@@ -418,6 +533,9 @@ def _merge_definition(existing: dict, raw: dict, section: str) -> dict:
         "expression", "logic", "parameters", "data_source", "meaning", "ref",
         "mining_meta", "category", "sub_category", "version", "horizon_profile",
         "suggested_rebalance_days", "label_horizon",
+        # AST 是权威定义，必须随定义一起落到 definition_json；
+        # 版本字段用于判断快照能否直接反序列化。
+        "ast", "ast_schema", "grammar_version",
     ):
         if key in raw and raw[key] is not None:
             definition[key] = raw[key]
@@ -453,14 +571,27 @@ class FactorAssetCatalog:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_SCHEMA)
+        # ── 列级迁移：只加列不改语义，可重复执行 ──
+        # 资产表此前把 AST/后端只塞在 definition_json 里，无法索引也无法核对
+        # "这条资产到底由哪个引擎执行"。这里把 4 个可审计字段提升为一等列，
+        # 旧库按需 ALTER，存量值由 backfill_ast.py 回填。
+        asset_cols = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(factor_assets)").fetchall()
+        }
+        for column, ddl in _ASSET_COLUMN_ADDITIONS.items():
+            if column not in asset_cols:
+                self.conn.execute(f"ALTER TABLE factor_assets ADD COLUMN {column} {ddl}")
+        # 索引必须在补列之后建：旧库缺 backend 列时，_SCHEMA 里的索引会直接报错
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_backend ON factor_assets(backend)"
+        )
         run_cols = {
             r["name"] for r in self.conn.execute("PRAGMA table_info(catalog_runs)").fetchall()
         }
         if "data_snapshot_id" not in run_cols:
             self.conn.execute(
                 "ALTER TABLE catalog_runs ADD COLUMN data_snapshot_id TEXT DEFAULT ''"
-            )
-        # 旧 SQLite 唯一约束对 NULL 不去重；仅在发现旧哨兵值时迁移一次。
+            )        # 旧 SQLite 唯一约束对 NULL 不去重；仅在发现旧哨兵值时迁移一次。
         needs_lineage_migration = self.conn.execute(
             """SELECT 1 FROM factor_lineage
                WHERE parent_factor_id IS NULL OR trial_id IS NULL LIMIT 1"""
@@ -483,7 +614,27 @@ class FactorAssetCatalog:
                 "UPDATE factor_lineage SET trial_id = 0 WHERE trial_id IS NULL"
             )
         self._meta_set("schema_version", CATALOG_SCHEMA_VERSION, commit=False)
+        # 迁移审计：每个目标版本只记录一次首迁时间，重复打开幂等不刷写时间戳
+        self.conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at, note) "
+            "VALUES (?, ?, ?)",
+            (
+                CATALOG_SCHEMA_VERSION,
+                _now(),
+                "factor_assets 列级迁移（ast_json/ast_schema/grammar_version/"
+                "backend/search_space_version）及 catalog_runs.data_snapshot_id",
+            ),
+        )
         self.conn.commit()
+
+    def schema_migrations(self) -> list[dict]:
+        """返回已执行的 schema 迁移记录（按版本升序），供审计脚本核对实际迁移版本。"""
+        return [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT version, applied_at, note FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
 
     def close(self) -> None:
         """关闭数据库连接。"""
@@ -839,6 +990,25 @@ class FactorAssetCatalog:
             "label_version": label_version,
             "experiment_id": experiment_id,
         }
+        # 四列 AST 元数据提前派生：即便 content_hash 未变（语义未变），也要借本次 upsert 补齐
+        # 新加的 AST/backend 列，避免旧资产永远补不上 AST 快照。
+        asset_ast_json, asset_ast_schema, asset_grammar_version, asset_backend = (
+            _ast_columns(definition, qlib_expr)
+        )
+        asset_space = str(
+            (trial or {}).get("search_space_version")
+            or (definition or {}).get("search_space_version")
+            or (existing or {}).get("search_space_version")
+            or ""
+        )
+        if not asset_space:
+            try:
+                from qlworks.mining import grammar as G
+
+                asset_space = G.search_space_version()
+            except Exception:  # noqa: BLE001 计算失败留空由账本回填
+                asset_space = ""
+
         content_hash = _sha1_text(_json_text(semantic))
         if existing and existing.get("current_version", 0) > 0:
             row = self.conn.execute(
@@ -846,7 +1016,23 @@ class FactorAssetCatalog:
                 (existing["factor_id"],),
             ).fetchone()
             if row and row["content_hash"] == content_hash:
-                return existing
+                self.conn.execute(
+                    """UPDATE factor_assets SET
+                        ast_json=CASE WHEN COALESCE(ast_json,'')='' THEN ? ELSE ast_json END,
+                        ast_schema=CASE WHEN COALESCE(ast_schema,'')='' THEN ? ELSE ast_schema END,
+                        grammar_version=CASE WHEN COALESCE(grammar_version,'')=''
+                            THEN ? ELSE grammar_version END,
+                        backend=CASE WHEN COALESCE(backend,'')='' THEN ? ELSE backend END,
+                        search_space_version=COALESCE(NULLIF(search_space_version,''), ?)
+                       WHERE factor_id=?""",
+                    (
+                        asset_ast_json, asset_ast_schema, asset_grammar_version,
+                        asset_backend, asset_space, int(existing["factor_id"]),
+                    ),
+                )
+                if commit:
+                    self.conn.commit()
+                return self.get_asset(name=name) or existing
 
         now = _now()
         version = int((existing or {}).get("current_version", 0)) + 1 if existing else 1
@@ -869,7 +1055,8 @@ class FactorAssetCatalog:
                     source_trial_id=?, panel_version=?, label_version=?, source_run_id=?,
                     git_rev=?, data_cutoff=?, metrics_json=?, evidence_json=?,
                     definition_json=?, metadata_json=?, admitted_at=?, retired_at=?,
-                    updated_at=?
+                    ast_json=?, ast_schema=?, grammar_version=?, backend=?,
+                    search_space_version=?, updated_at=?
                    WHERE factor_id=?""",
                 (
                     fp or None, qlib_expr, duckdb_expr, family, sub_category,
@@ -877,7 +1064,9 @@ class FactorAssetCatalog:
                     suggested, version, content_hash, trial_id, panel_version,
                     label_version, effective_run_id, git_rev, data_cutoff,
                     _json_text(metrics), _json_text(evidence), _json_text(definition),
-                    _json_text(metadata), admitted_at, retired_at, now, factor_id,
+                    _json_text(metadata), admitted_at, retired_at,
+                    asset_ast_json, asset_ast_schema, asset_grammar_version,
+                    asset_backend, asset_space, now, factor_id,
                 ),
             )
         else:
@@ -889,15 +1078,18 @@ class FactorAssetCatalog:
                     source_trial_id, panel_version, label_version, source_run_id,
                     git_rev, data_cutoff, metrics_json, evidence_json,
                     definition_json, metadata_json, admitted_at, retired_at,
-                    created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ast_json, ast_schema, grammar_version, backend,
+                    search_space_version, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     name, fp or None, qlib_expr, duckdb_expr, family, sub_category,
                     meaning, source, status_norm, tier, direction, horizon,
                     suggested, version, content_hash, trial_id, panel_version,
                     label_version, effective_run_id, git_rev, data_cutoff,
                     _json_text(metrics), _json_text(evidence), _json_text(definition),
-                    _json_text(metadata), admitted_at, retired_at, now, now,
+                    _json_text(metadata), admitted_at, retired_at,
+                    asset_ast_json, asset_ast_schema, asset_grammar_version,
+                    asset_backend, asset_space, now, now,
                 ),
             )
             factor_id = int(cur.lastrowid)

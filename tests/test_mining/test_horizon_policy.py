@@ -152,6 +152,7 @@ def test_bridge_build_entries_persists_horizon_profile():
 
 
 def test_runtime_manifest_contains_reproducibility_fields():
+    from qlworks.asset_catalog import CATALOG_SCHEMA_VERSION
     from qlworks.runtime_manifest import collect_runtime_manifest
 
     manifest = collect_runtime_manifest("2025-12-31")
@@ -160,5 +161,6 @@ def test_runtime_manifest_contains_reproducibility_fields():
     assert "field_registry_sha1" in manifest
     assert "sample_algo_version" in manifest
     assert "qlib_calendar_last_date" in manifest
-    assert manifest["catalog_schema_version"] == "1"
+    # 必须是目录的真实 schema 版本，不能再硬编码：加列后清单要能反映迁移
+    assert manifest["catalog_schema_version"] == CATALOG_SCHEMA_VERSION
     assert len(manifest["data_snapshot_id"]) == 16

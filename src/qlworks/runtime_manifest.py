@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+from qlworks.asset_catalog import CATALOG_SCHEMA_VERSION
+
 
 def _sha1_file(path: Path) -> Optional[str]:
     try:
@@ -43,9 +45,11 @@ def collect_runtime_manifest(data_cutoff: Optional[str] = None) -> dict:
     except Exception:
         SAMPLE_ALGO_VERSION = None
     try:
-        from qlworks.mining.grammar import GRAMMAR_VERSION
+        from qlworks.mining.grammar import GRAMMAR_VERSION, search_space_version
+        SEARCH_SPACE_VERSION = search_space_version()
     except Exception:
         GRAMMAR_VERSION = None
+        SEARCH_SPACE_VERSION = None
     try:
         from qlworks.pipeline_config import COST_MODEL_VERSION, ELIGIBILITY_VERSION
     except Exception:
@@ -70,7 +74,8 @@ def collect_runtime_manifest(data_cutoff: Optional[str] = None) -> dict:
         "field_registry_sha1": _sha1_file(root / "factor_data" / "field_registry.yaml"),
         "qlib_calendar_last_date": _last_calendar_date(root),
         "data_cutoff": str(data_cutoff)[:10] if data_cutoff else None,
-        "catalog_schema_version": "1",
+        "catalog_schema_version": CATALOG_SCHEMA_VERSION,
+        "search_space_version": SEARCH_SPACE_VERSION,
     }
     snapshot_seed = "|".join([
         str(manifest.get("git_rev") or ""),
