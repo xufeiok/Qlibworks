@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """GP / 随机 / 模板生成器公平离线 A/B 入口。
 
-当前只运行确定性合成面板，用于验证公平预算与报告契约；真实数据重复实验需在
-受控生产环境另行执行，不能用本脚本结果宣称 GP 优越。
+默认跑确定性合成面板验证公平预算与报告契约；--lite-panel 读本地 LiteEval 缓存面板
+做只读真实对照，--panel-file/--label-file 可在缓存键漂移时显式复用旧面板。
+两种模式都不得据此宣称 GP 优越。
 """
 
 from __future__ import annotations
@@ -24,6 +25,27 @@ if str(ROOT / "src") not in sys.path:
 
 from qlworks.mining.experiment_ab import run_fair_ab  # noqa: E402
 from qlworks.output_safety import is_safe_output_path  # noqa: E402
+
+
+def _quiet_pandas_all_nan_warning() -> None:
+    """屏蔽滚动窗口整段 NaN 的 RuntimeWarning，降低日志噪音。
+
+    入参: 无。
+    出参: 无。
+    边界:
+        仅过滤 pandas rolling 的 "All-NaN slice encountered"；该告警源于候选在截取
+        窗口内整窗缺值（正常现象，由覆盖率门在指标层拦截），不影响数值结论。
+    注意:
+        不要放宽到全部 RuntimeWarning，避免掩盖真正的问题。
+    """
+    import warnings
+
+    warnings.filterwarnings(
+        "ignore",
+        message="All-NaN slice encountered",
+        category=RuntimeWarning,
+        module=r"pandas\.core\.window\.rolling",
+    )
 
 
 def _json_default(value: Any):
@@ -274,6 +296,7 @@ def main(argv=None) -> int:
     """CLI 入口；必须显式指定 --demo 或 --lite-panel，避免静默误跑。"""
     from qlworks.pipeline_config import MINING_END_DATE, MINING_START_DATE
 
+    _quiet_pandas_all_nan_warning()
     parser = argparse.ArgumentParser(description="GP/随机/模板公平离线 A/B")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="运行确定性合成面板离线对照")

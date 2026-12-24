@@ -364,8 +364,17 @@ def _generate_candidates(
     gp_population: int,
     gp_elite: int,
     n_trials: int,
+    blocked: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[dict[int, list[G.Node]], _Evaluator, float]:
-    """为单一策略在固定真实评价预算内搜索并选出固定候选数。"""
+    """为单一策略在固定真实评价预算内搜索并选出固定候选数。
+
+    入参:
+        blocked: 前序策略已评价过的指纹集合。random/template 会跳过这些指纹，
+            避免三臂共享同一批表达式而污染比较；gp 受固定评价预算限制不做排除，
+            仅在报告里给出三臂准入指纹重叠率供判读。
+    出参:
+        (每种子候选节点, 评价器, 耗时)。
+    """
     start = clock()
     evaluator = _Evaluator(panel, label, spec, min_cross, n_trials=n_trials)
     nodes_by_seed: dict[int, list[G.Node]] = {}
@@ -375,9 +384,11 @@ def _generate_candidates(
         universe = generator.enumerate_universe(
             max_exprs=max(total * 3, 24)
         )
+        if blocked:
+            universe = [n for n in universe if G.fingerprint(n) not in blocked]
         if len(universe) < total:
             raise ValueError(
-                f"模板搜索空间不足: {len(universe)}/{total}"
+                f"模板搜索空间不足（已排除前序臂指纹）: {len(universe)}/{total}"
             )
         for idx, seed in enumerate(spec.seeds):
             search_nodes = universe[idx * search_budget:(idx + 1) * search_budget]
@@ -395,7 +406,7 @@ def _generate_candidates(
             search_nodes = generator.sample(
                 search_budget,
                 seed=int(seed) + 17,
-                existing=seen,
+                existing=seen | set(blocked),
                 max_attempts=max(search_budget * 40, 300),
             )
             if len(search_nodes) != search_budget:
@@ -643,6 +654,7 @@ def run_fair_ab(
         for node in reference_nodes
     ]
     strategies: dict[str, dict] = {}
+    blocked: set[str] = set()
     for strategy in ("gp", "random", "template"):
         nodes_by_seed, evaluator, elapsed = _generate_candidates(
             strategy,
@@ -657,10 +669,12 @@ def run_fair_ab(
             gp_population=gp_population,
             gp_elite=gp_elite,
             n_trials=n_trials,
+            blocked=frozenset(blocked),
         )
         strategies[strategy] = _strategy_metrics(
             strategy, nodes_by_seed, evaluator, spec, elapsed
         )
+        blocked |= set(evaluator.search_fps)
 
     names = ("gp", "random", "template")
     raw_counts = [strategies[name]["compute_cost"]["evaluations"] for name in names]
@@ -725,6 +739,8 @@ def run_fair_ab(
         evidence_status = (
             "offline_synthetic_only" if data_scope == "offline_synthetic_ab" else str(data_scope)
         )
+    overlap = _arm_overlap(strategies)
+    fairness["arm_overlap"] = overlap
     return {
         "schema_version": "fair_ab_v1",
         "valid": fairness_valid,
@@ -735,4 +751,40 @@ def run_fair_ab(
         "strategies": strategies,
         "claims": claims,
         "evidence_status": evidence_status,
+    }
+
+
+def _arm_overlap(strategies: Mapping[str, Mapping[str, object]]) -> dict:
+    """统计三臂准入指纹的两两重叠，用于判读候选池是否独立。
+
+    入参:
+        strategies: 各策略指标字典（含 per_seed[i]["admitted_fingerprints"]）。
+    出参:
+        {"admitted_unique": 各臂去重数, "pairwise": {对: 交集数},
+         "all_three": 三臂共有数, "max_overlap_ratio": 最大单选重叠比}。
+    边界:
+        某臂无准入记录时比值按 0 处理，不抛出。
+    注意:
+        重叠率 > 0.20 表示三臂仍在共享同一批表达式，结论需打折。
+    """
+    sets: dict[str, set[str]] = {}
+    for name, payload in strategies.items():
+        fps: set[str] = set()
+        for seed_row in payload.get("per_seed", []) or []:  # type: ignore[union-attr]
+            fps |= {str(fp) for fp in (seed_row.get("admitted_fingerprints") or [])}
+        sets[str(name)] = fps
+    names = list(sets)
+    pairwise: dict[str, int] = {}
+    ratio = 0.0
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            inter = len(sets[a] & sets[b])
+            pairwise[f"{a}&{b}"] = inter
+            denom = max(1, min(len(sets[a]), len(sets[b])))
+            ratio = max(ratio, inter / denom)
+    return {
+        "admitted_unique": {k: len(v) for k, v in sets.items()},
+        "pairwise": pairwise,
+        "all_three": len(set.intersection(*sets.values())) if sets else 0,
+        "max_overlap_ratio": round(float(ratio), 4),
     }
