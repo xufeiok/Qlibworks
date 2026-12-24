@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -307,34 +308,50 @@ def _dedup_passing(
     return kept, dups
 
 
-def _load_pbo_series(led, family: str, horizon: int, panel_version: str,
-                     limit: int = 60) -> List[np.ndarray]:
-    """按家族、标签周期与面板版本读取 PBO 所需的 IC 序列。
+def align_weekly_by_dates(pairs: list, min_overlap: int = 52) -> list:
+    """多序列周频 IC 按公共日期对齐；日期缺失或交集不足时回退原数组顺序。
 
     入参:
-        led: Ledger 实例。
-        family: 家族名。
-        horizon: 标签周期。
-        panel_version: 快筛面板版本。
-        limit: 最多读取条数。
+        pairs: [(日期字符串列表或 None, np.ndarray), ...]。
+        min_overlap: 允许日期交集对齐的最小公共周数（PBO 至少需 52 周）。
     出参:
-        每条至少 52 周的 IC 数组列表。
+        np.ndarray 列表；日期对齐时所有序列等长且索引对应同一周截止日期。
     """
-    sql = (
-        "SELECT ic_weekly FROM trials WHERE family = ? AND horizon = ? "
+    if not pairs:
+        return []
+    if not all(ds and len(ds) == len(arr) for ds, arr in pairs):
+        return [np.asarray(arr, dtype=float) for _, arr in pairs]
+    maps = [{str(d)[:10]: float(v) for d, v in zip(ds, arr)} for ds, arr in pairs]
+    common = sorted(set.intersection(*(set(m.keys()) for m in maps)))
+    if len(common) < int(min_overlap):
+        return [np.asarray(arr, dtype=float) for _, arr in pairs]
+    return [np.asarray([m[k] for k in common], dtype=float) for m in maps]
+
+
+def _load_pbo_series(led, family: str, horizon: int, panel_version: str = "",
+                     limit: int = 60) -> List[np.ndarray]:
+    """按家族、标签周期与面板版本读取 PBO 所需的 IC 序列（优先按公共日期交集对齐）。
+
+    入参/出参语义与原版一致；当序列均带 ic_weekly_dates 且公共周 >=52 时按日期重排对齐，
+    避免不同批次首尾截断后 s[-m:] 把不同自然周当成同一周。
+    """
+    cols = {r[1] for r in led.conn.execute("PRAGMA table_info(trials)").fetchall()}
+    has_dates = "ic_weekly_dates" in cols
+    sel = "SELECT ic_weekly, horizon" + (", ic_weekly_dates" if has_dates else "") + (
+        " FROM trials WHERE family = ? AND horizon = ? "
     )
     args: List = [family, int(horizon)]
     if panel_version:
-        sql += " AND panel_version IN (?, ?, '')"
+        sel += " AND panel_version IN (?, ?, '')"
         args.extend([str(panel_version), LEGACY_PANEL_VERSION])
-    sql += (
+    sel += (
         " AND weekly_ic_version = ? "
         " AND ic_weekly IS NOT NULL AND length(ic_weekly) > 0 "
         "ORDER BY rowid DESC LIMIT ?"
     )
     args.extend([WEEKLY_IC_VERSION, int(limit)])
-    rows = led.conn.execute(sql, args).fetchall()
-    out: List[np.ndarray] = []
+    rows = led.conn.execute(sel, args).fetchall()
+    pairs: list = []
     for row in rows:
         raw = row["ic_weekly"]
         try:
@@ -347,8 +364,133 @@ def _load_pbo_series(led, family: str, horizon: int, panel_version: str,
         except Exception:
             continue
         if arr.size >= 52:
-            out.append(arr)
-    return out
+            ds = None
+            if has_dates and row["ic_weekly_dates"]:
+                try:
+                    parsed = json.loads(row["ic_weekly_dates"])
+                    if isinstance(parsed, list) and len(parsed) == arr.size:
+                        ds = [str(d)[:10] for d in parsed]
+                except (TypeError, ValueError):
+                    ds = None
+            pairs.append((ds, arr))
+    return align_weekly_by_dates(pairs, min_overlap=52)
+
+
+def _candidate_pvalue(icir, n_weeks) -> float:
+    """由周频 ICIR 与有效周数近似双尾正态 p 值；样本不足或非有限值返回 1.0（保守拦截）。"""
+    try:
+        v = float(icir)
+        nw = int(n_weeks or 0)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(v) or nw < 4:
+        return 1.0
+    t_stat = abs(v) * math.sqrt(float(nw))
+    return float(math.erfc(t_stat / math.sqrt(2.0)))
+
+
+def _apply_multiplicity_gate(
+    passing: list, ledger: Ledger, fam_of_fp: dict, h_of_fp: dict,
+    icir_of_fp: dict, n_weeks_of_fp: dict,
+    panel_version: str = "", gate: str = "none", alpha: float = 0.05,
+    search_space_version: Optional[str] = None,
+) -> tuple:
+    """显式多重检验硬门（Bonferroni / BHY）；gate='none' 时原样返回。
+
+    分组口径: 按 (family, horizon) 分组，与族内分位配额及 correction_level 一致。
+    BHY 语义: bhy_step_up 的 rejected=True 表示拒绝“零预测力”原假设，故保留；
+              未被拒绝者标记 fast_reject，不占用后续 DSR/配额名额。
+    """
+    if gate == "none" or not passing:
+        return list(passing), {"method": gate, "dropped": 0}
+    groups: dict = {}
+    for item in passing:
+        fp = item[0]
+        groups.setdefault((fam_of_fp.get(fp, "other"), int(h_of_fp.get(fp, 5))), []).append(item)
+    kept: list = []
+    group_stats = []
+    for (fam, h), items in sorted(groups.items()):
+        pvals = [_candidate_pvalue(icir_of_fp.get(x[0]), n_weeks_of_fp.get(x[0])) for x in items]
+        if gate == "bonferroni":
+            corr = ledger.correction_level(
+                family=fam, horizon=h, alpha=float(alpha), panel_version=panel_version,
+                search_space_version=search_space_version,
+            )
+            t_crit = float(corr["t_crit"])
+            mask = [bool(p <= math.erfc(t_crit / math.sqrt(2.0))) for p in pvals]
+            extra_info = {"t_crit": round(t_crit, 4), "n_eff": corr.get("n_eff")}
+        else:
+            res = ledger.bhy_step_up(pvals, alpha=float(alpha))
+            mask = list(res["rejected"])
+            extra_info = {"m_eff": res["m_eff"], "p_cutoff": res["p_cutoff"]}
+        n_kept = 0
+        for item, ok, p in zip(items, mask, pvals):
+            if ok:
+                kept.append(item)
+                n_kept += 1
+            else:
+                try:
+                    ledger.mark_verdict(
+                        item[0], "fast_reject", commit=False,
+                        multiplicity_gate=gate, multiplicity_p=round(float(p), 6),
+                    )
+                except Exception:  # noqa: BLE001 mock 账本不支持 mark_verdict 时不阻断
+                    pass
+        group_stats.append({"family": fam, "horizon": h, "n": len(items),
+                            "kept": n_kept, **extra_info})
+    dropped_n = len(passing) - len(kept)
+    report = {
+        "method": gate, "alpha": float(alpha), "tested": len(passing),
+        "kept": len(kept), "dropped": dropped_n, "groups": group_stats,
+    }
+    return kept, report
+
+
+def precheck_overfit_gates(ledger: Ledger, panel_version: Optional[str] = None) -> dict:
+    """准入门预检：统计当前周频口径下各 (family,horizon) 可用于 DSR/PBO 的历史序列数。
+
+    DSR 历史 <2 或 PBO 序列 <3 的组，新候选（除 risk 豁免）会被 fail-closed 拦截。
+    panel_version 参数仅作记录：历史重算后旧行 panel_version 各异，预检按组整体可用性统计。
+    """
+    sql = ("SELECT family, COALESCE(horizon, 5) AS h, COUNT(*) AS n FROM trials "
+           "WHERE weekly_ic_version = ? GROUP BY family, COALESCE(horizon, 5) ORDER BY family, h")
+    groups = {}
+    for r in ledger.conn.execute(sql, (WEEKLY_IC_VERSION,)).fetchall():
+        fam, h = str(r["family"]), int(r["h"])
+        try:
+            dsr_hist = ledger.icir_history(
+                family=fam, horizon=h, panel_version=None, transform="weekly_raw_sharpe")
+        except TypeError:
+            dsr_hist = ledger.icir_history(family=fam, horizon=h, panel_version=None)
+        except Exception:
+            dsr_hist = []
+        try:
+            pbo_series = _load_pbo_series(ledger, fam, h, panel_version="", limit=200)
+        except Exception:
+            pbo_series = []
+        groups[f"{fam}/{h}"] = {
+            "current_rows": int(r["n"]),
+            "dsr_history_n": len(dsr_hist),
+            "pbo_series_n": len(pbo_series),
+            "dsr_ready": len(dsr_hist) >= 2,
+            "pbo_ready": len(pbo_series) >= 3,
+        }
+    blocked = [k for k, v in groups.items() if not (v["dsr_ready"] and v["pbo_ready"])]
+    report = {
+        "weekly_ic_version": WEEKLY_IC_VERSION,
+        "panel_version": panel_version or "",
+        "n_groups": len(groups),
+        "n_blocked": len(blocked),
+        "blocked_keys": blocked,
+        "groups": groups,
+    }
+    if blocked:
+        print(f"  [准入门预检][告警] 共 {len(blocked)}/{len(groups)} 个族-周期组的 DSR/PBO 历史不足，"
+              f"非 risk 候选将被 fail-closed 拦截: {blocked[:8]}；"
+              "请先运行 scripts/mining/recompute_weekly_ic.py 重算历史周频 IC")
+    elif not groups:
+        print("  [准入门预检][告警] 账本中尚无当前版本周频 IC 记录，非 risk 候选的 DSR/PBO 将不可用")
+    return report
 
 
 def _overlap_resample_step(horizon: int) -> int:
@@ -880,6 +1022,7 @@ def _eval_payload(payload):
         ev.use_horizon(int(horizon))
     records = []
     widx = None
+    wdates: List[str] = []
     for i in range(0, len(items), max(batch_size, 1)):
         chunk = items[i:i + max(batch_size, 1)]
         nodes: List[Tuple[str, G.Node]] = []
@@ -899,6 +1042,7 @@ def _eval_payload(payload):
         dt = time.time() - t0
         if widx is None and not weekly.empty:
             widx = weekly.index
+            wdates = [pd.Timestamp(ts).date().isoformat() for ts in weekly.index]
         for fp, _node in nodes:
             if fp not in metrics.index:
                 records.append({"fp": fp, "error": True})
@@ -949,6 +1093,7 @@ def _eval_payload(payload):
                 "trade_ok": _b("trade_ok"),
                 "exposure_ok": _b("exposure_ok"),
                 "weekly": weekly[fp].to_numpy() if fp in weekly.columns else None,
+                "weekly_dates": list(wdates) if (fp in weekly.columns and len(wdates) == len(weekly[fp])) else [],
                 "seconds": dt / max(len(nodes), 1),
             })
     return records, widx
@@ -1176,6 +1321,10 @@ def main() -> None:
     ap.add_argument("--risk-quota", type=int, default=2,
                     help="risk 家族单独的放行名额，不占用 --quota。"
                          "risk 在准入阶段转投风控备选池，与 alpha 名额无关；0 表示不放行 risk")
+    ap.add_argument("--enable-cross-section", action="store_true",
+                    help="把截面算子（CSRank/CSZScore/CSGroupRank/CSGroupDemean）纳入采样。"
+                         "开启后本批试次记录到独立 search_space_version，"
+                         "多重检验基数仍按累计口径计算（不会因为换空间而放宽门槛）")
     ap.add_argument("--n-instruments", type=int, default=800,
                     help="快筛抽样股票数：实测与深评档位的秩相关随样本量单调上升"
                          "（120→0.45 / 400→0.56 / 800→0.67），故默认取 800")
@@ -1192,6 +1341,11 @@ def main() -> None:
                          "用的是更严的家族门槛，本参数只兜无家族门的族（risk/other）")
     ap.add_argument("--keep-pct", type=float, default=0.05,
                     help="分位配额：|IC| 与 |ICIR| 需同时进入本批前 keep_pct 才算通过（0 关闭分位门槛）")
+    ap.add_argument("--multiplicity-gate", choices=["none", "bonferroni", "bhy"], default="none",
+                    help="显式多重检验准入门（在 DSR/PBO 前执行）：none=仅报告阈值（默认，向后兼容）/"
+                         "bonferroni=按 correction_level t_crit 硬拦截/bhy=按 BH-BY FDR 硬拦截")
+    ap.add_argument("--multiplicity-alpha", type=float, default=0.05,
+                    help="--multiplicity-gate 非 none 时使用的显著性水平（默认 0.05）")
     ap.add_argument("--min-coverage", type=float, default=0.85)
     ap.add_argument("--max-size-r2", type=float, default=0.45,
                     help="L0 结构门：因子与 log(市值) 横截面 R² 的中位数上限。"
@@ -1273,7 +1427,17 @@ def main() -> None:
     # 定向 risk：要求表达式含 Std/Corr 之一，否则纯价格形态会被 infer_family
     # 判回 momentum_price 并在定向过滤里丢弃（实测 200 条丢 102 条，约一半预算）
     _req_ops = ("Std", "Corr") if args.family == "risk" else None
-    gen = Generator(fields=_dir_fields, require_ops=_req_ops)
+    gen = Generator(fields=_dir_fields, require_ops=_req_ops,
+                    enable_cross_section=bool(args.enable_cross_section))
+    # 假设空间身份：本批试次一律按实际采样空间记账，避免"新增算子后仍挂旧空间"
+    space_version = G.search_space_version(
+        windows=gen.windows, max_depth=gen.max_depth, max_nodes=gen.max_nodes,
+        enable_cross_section=gen.enable_cross_section,
+        fields=list(gen.fields or []), require_ops=tuple(gen.require_ops or ()),
+    )
+    if args.enable_cross_section:
+        print(f"  [截面] 已开启截面算子采样；本批搜索空间 = {space_version}"
+              f"（多重检验基数仍按累计口径，准入门槛不因换空间而降低）")
     lite = LiteEval(n_instruments=args.n_instruments, start=args.start, end=args.end,
                     seed=args.panel_seed)
     sample_cfg = (f"n={args.n_instruments},start={args.start},end={args.end},"
@@ -1663,6 +1827,7 @@ def main() -> None:
                                       horizon=_h_err,
                                       label_version=f"LABEL_{_h_err}D",
                                       panel_version=panel_version,
+                                      search_space_version=space_version,
                                       cost_seconds=0.0,
                                       extra={
                                           "expected_direction": expected_dir_of_fp[fp],
@@ -1779,10 +1944,12 @@ def main() -> None:
             fingerprint=fp, expr_qlib=expr, engine=args.engine, family=fam_i,
             seed=args.seed, sample_cfg=sample_cfg, horizon=int(r["h"]),
             label_version=f"LABEL_{int(r['h'])}D", panel_version=panel_version,
+            search_space_version=space_version,
             coverage=cov,
             ic_mean=ic, ic_std=r["ic_std"],
             icir=icir, icir_nw=icir, win_rate=r["win_rate"],
             n_weeks=r["n_weeks"], ic_weekly=r["weekly"],
+            ic_weekly_dates=r.get("weekly_dates") or None,
             weekly_ic_version=WEEKLY_IC_VERSION,
             max_corr_inlib=max_corr if np.isfinite(max_corr) else None,
             max_corr_name=max_corr_name,
@@ -1892,6 +2059,18 @@ def main() -> None:
     # 混排会让慢变量家族吃光配额。族内分位已经是同族同周期的相对强弱，可直接比较。
     ledger.flush()   # 批量写入统一提交（逐行 commit 的 fsync 是主要耗时）
     # ── 4.5 过拟合硬门（DSR/PBO）必须在配额截断前生效，被拦下的名额回补给后续候选 ──
+    precheck_report = precheck_overfit_gates(ledger, panel_version)
+    _mult = {"method": args.multiplicity_gate, "dropped": 0}
+    if args.multiplicity_gate != "none":
+        _icir_map = {r["fp"]: r.get("icir") for r in rows if not r["error"]}
+        _nw_map = {r["fp"]: r.get("n_weeks") for r in rows if not r["error"]}
+        passing, _mult = _apply_multiplicity_gate(
+            passing, ledger, fam_of_fp, h_of_fp, _icir_map, _nw_map,
+            panel_version=panel_version, gate=args.multiplicity_gate,
+            alpha=float(args.multiplicity_alpha), search_space_version=space_version,
+        )
+        rejected["gate"] = rejected.get("gate", 0) + int(_mult.get("dropped", 0))
+        print(f"  [多重检验硬门] {_mult['method']} 拦截 {_mult['dropped']} 条，剩余 {len(passing)} 条")
     passing, _overfit = _apply_overfit_gate(
         passing, ledger, fam_of_fp, h_of_fp, panel_version,
         args.min_dsr, args.max_pbo, rejected,
@@ -2134,6 +2313,7 @@ def main() -> None:
         "catalog_run_id": _catalog_run_id,
         "budget": args.budget, "engine": args.engine, "family": args.family,
         "seed": args.seed, "sample_cfg": sample_cfg, "panel_version": panel_version,
+        "search_space_version": space_version,
         "experiment_context": dict(_identity_context),
         "pre_dedup": {
             "ledger_fingerprints": len(ledger_fps),
@@ -2142,6 +2322,7 @@ def main() -> None:
         },
         "n_candidates": len(fps), "n_passing": len(passing), "n_admitted": len(admitted),
         "rejected": rejected, "correction": corr,
+        "overfit_precheck": precheck_report, "multiplicity_gate": _mult,
         "revive_deferred": {"requested": int(args.revive_deferred),
                             "score_after_gate_loop": revive_probe},
         "t_crit_equiv_icir": round(t_equiv, 4) if t_equiv else None,

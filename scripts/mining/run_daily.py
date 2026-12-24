@@ -396,6 +396,8 @@ def main(argv=None) -> int:
     ap.add_argument("--no-admit", dest="admit", action="store_false", help="只深评不准入")
     ap.add_argument("--walk-forward", action="store_true", help="深评启用 Walk-Forward（更慢）")
     ap.add_argument("--skip-mine", action="store_true", help="跳过快筛挖掘")
+    ap.add_argument("--enable-cross-section", action="store_true",
+                    help="向 mine_factors.py 透传截面算子开关（CSRank/CSGroup* 等）")
     ap.add_argument("--skip-promote", action="store_true", help="跳过深评")
     ap.add_argument("--skip-audit", action="store_true",
                     help="跳过入池因子三项审计（价格暴露/同质/2023+ OOS）")
@@ -473,6 +475,8 @@ def main(argv=None) -> int:
             cmd = [PY, str(ROOT / "scripts" / "mining" / "mine_factors.py"),
                    "--budget", str(args.budget), "--seed", str(seed),
                    "--family", args.family, "--revive-deferred", str(args.revive_deferred)]
+            if getattr(args, "enable_cross_section", False):
+                cmd.append("--enable-cross-section")
             rc = _tee_run(cmd, run_dir / "mine.log", env)
             report["stages"]["mine"] = {"rc": rc, "log": str(run_dir / "mine.log")}
         if not args.skip_promote:
