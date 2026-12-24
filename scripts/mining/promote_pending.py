@@ -263,6 +263,17 @@ def _pre_evaluation_direction_from_gate(gate: dict) -> str | None:
     return _factor_direction_metadata(direction_meta)
 
 
+def _node_from_row(row: dict):
+    """优先按账本的 ast_json 权威快照还原节点，缺失/损坏时回退 expr_qlib 文本解析。"""
+    raw_ast = row.get("ast_json")
+    if raw_ast:
+        try:
+            return G.ast_from_json(raw_ast)
+        except Exception:  # noqa: BLE001 快照不可读时回退文本解析
+            pass
+    return G.parse(str(row.get("expr_qlib") or ""))
+
+
 def build_queue_entries(rows: list[dict]) -> tuple[list[dict], list[str]]:
     """把账本待深评行转换为带预评估方向的队列条目。
 
@@ -283,7 +294,7 @@ def build_queue_entries(rows: list[dict]) -> tuple[list[dict], list[str]]:
     for r in rows:
         fp = str(r.get("fingerprint") or "")
         try:
-            node = G.parse(str(r.get("expr_qlib") or ""))
+            node = _node_from_row(r)
         except Exception as exc:
             skipped.append(f"{fp}(表达式非法:{exc})")
             continue
@@ -325,8 +336,10 @@ def _queue_rows(led: Ledger, family: str | None, limit: int):
                     （旧语法曾放行的裸 Gt/Lt、量纲错配等，本次不送深评）
         done_rows:  warehouse 或统一资产目录已有记录、无需重复深评的指纹列表
     """
+    cols = {r[1] for r in led.conn.execute("PRAGMA table_info(trials)").fetchall()}
+    ast_col = ", ast_json" if "ast_json" in cols else ""
     sql = ("SELECT trial_id, fingerprint, expr_qlib, family, horizon, ic_mean, icir, "
-           "win_rate, coverage, gate_json FROM trials WHERE verdict = 'to_warehouse'")
+           f"win_rate, coverage, gate_json{ast_col} FROM trials WHERE verdict = 'to_warehouse'")
     args: list = []
     if family:
         sql += " AND family = ?"
@@ -343,7 +356,7 @@ def _queue_rows(led: Ledger, family: str | None, limit: int):
             done.append(r["fingerprint"])
             continue
         try:
-            node = G.parse(str(r["expr_qlib"]))
+            node = _node_from_row(r)
         except Exception as exc:
             stale.append((r["fingerprint"], f"parse: {exc}"))
             continue
