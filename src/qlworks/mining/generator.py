@@ -64,12 +64,27 @@ class Generator:
     def __init__(self, fields: Optional[Sequence[str]] = None,
                  windows: Sequence[int] = G.DEFAULT_WINDOWS,
                  max_depth: int = G.MAX_DEPTH, max_nodes: int = G.MAX_NODES,
-                 require_ops: Optional[Sequence[str]] = None):
+                 require_ops: Optional[Sequence[str]] = None,
+                 enable_cross_section: bool = False):
+        """初始化生成器。
+
+        入参:
+            fields/windows/max_depth/max_nodes: 搜索空间定义。
+            require_ops: 必须包含的算子（定向挖掘用）。
+            enable_cross_section: 是否把截面算子纳入采样。
+        边界:
+            默认关闭截面算子：它们只在原生后端执行，纳入默认空间会改变既有
+            统计口径与产出结构；需要时显式开启。
+        注意:
+            开启后产出的因子必须在深评端走 grammar/native 后端，
+            Qlib 表达式层无法表达（适配器会显式拒绝，不会静默降级）。
+        """
         self.fields = list(fields) if fields else G.numeric_fields()
         self.windows = list(windows)
         self.max_depth = max_depth
         self.max_nodes = max_nodes
         self.require_ops = tuple(require_ops) if require_ops else ()
+        self.enable_cross_section = bool(enable_cross_section)
         if not self.fields:
             raise ValueError("没有可用字段：请检查 field_registry.yaml 的 available 标记")
 
@@ -80,18 +95,69 @@ class Generator:
 
     # ── 单次随机构造 ──
 
-    def _leaf(self, rng: random.Random) -> G.Node:
+    def _registry(self) -> Dict[str, G.FieldMeta]:
+        """字段注册表缓存（量纲导向采样用，按需加载一次）。"""
+        if getattr(self, "_field_registry", None) is None:
+            self._field_registry = G.load_registry()
+        return self._field_registry
+
+    def _dim(self, node: G.Node) -> str:
+        """节点的量纲标签；"" 表示未知。"""
+        try:
+            return G._dim_of(node, self._registry())  # noqa: SLF001 同包内部契约
+        except Exception:
+            return ""
+
+    def _leaf(self, rng: random.Random, dim: Optional[str] = None) -> G.Node:
+        """取叶子节点；给了 dim 时优先返回同量纲字段，避免生成即被量纲门拒绝。"""
+        if dim and dim != "const":
+            pool = [
+                f for f in self.fields
+                if self._dim(G.field_node(f)) == dim
+            ]
+            if pool:
+                return G.field_node(rng.choice(pool))
         return G.field_node(rng.choice(self.fields))
 
-    def _make(self, rng: random.Random, depth: int) -> G.Node:
-        """递归构造一棵随机子树（深度从 1 起）。"""
-        if depth >= self.max_depth or rng.random() < 0.28:
-            return self._leaf(rng)
+    def _make(self, rng: random.Random, depth: int, dim: Optional[str] = None) -> G.Node:
+        """递归构造一棵随机子树（深度从 1 起）。
 
-        kind = rng.choices(
-            ["ts1", "ts2", "arith", "cmp", "unary", "pow", "maxmin"],
-            weights=[30, 9, 26, 11, 14, 5, 5], k=1,
-        )[0]
+        入参:
+            rng: 随机源。
+            depth: 当前深度（从 1 起）。
+            dim: 期望量纲；给出时优先用同量纲叶子/子结构，减少量纲门拒绝。
+        出参:
+            未校验的候选子树。
+        说明:
+            仅"加减法+比较"两侧需要同量纲；乘除与幂不受此约束。
+        """
+        if depth >= self.max_depth or rng.random() < 0.28:
+            return self._leaf(rng, dim)
+
+        kinds = ["ts1", "ts2", "arith", "cmp", "unary", "pow", "maxmin"]
+        weights = [30, 9, 26, 11, 14, 5, 5]
+        if self.enable_cross_section:
+            # 截面算子单列一组：只做一层包裹，避免 CS(CS(x)) 这类无意义叠加
+            kinds.append("cs")
+            weights.append(10)
+        kind = rng.choices(kinds, weights=weights, k=1)[0]
+
+        if kind == "cs":
+            op = rng.choice(generator_operators("cross_section"))
+            inner = self._make(rng, depth + 1)
+            # CSNeutral 对市值变换取残差恒为 0，采样到必然被校验层丢掉：
+            # 这里直接回退成 inner，省下一次试次预算（校验层仍保留同一条拦截规则）。
+            if op == "CSNeutral" and G.is_size_only(inner):
+                return inner
+            if op in G.GROUP_OPS:
+                groups = sorted(
+                    name for name, meta in self._registry().items()
+                    if meta.is_categorical and meta.available
+                )
+                if not groups:
+                    return inner
+                return G.op_node(op, inner, G.field_node(rng.choice(groups)))
+            return G.op_node(op, inner)
 
         if kind == "ts1":
             op = rng.choice(generator_operators("ts1"))
@@ -106,18 +172,25 @@ class Generator:
                              self._make(rng, depth + 1),
                              G.const_node(rng.choice(self.windows)))
         if kind == "arith":
-            left = self._make(rng, depth + 1)
-            right = self._make(rng, depth + 1)
-            op = rng.choice(generator_operators("arith"))
+            # 合并 arith_safe（如 SafeDiv），让安全除法真正进入随机采样池而非仅作解析兼容
+            arith_pool = tuple(generator_operators("arith")) + tuple(
+                op for op in generator_operators("arith_safe")
+                if op not in generator_operators("arith")
+            )
+            op = rng.choice(arith_pool)
+            left = self._make(rng, depth + 1, dim)
+            # 加/减要求两侧同量纲：右子树带上左子树的量纲标签再采样
+            right_dim = self._dim(left) if op in ("+", "-") else None
+            right = self._make(rng, depth + 1, right_dim)
             if op in ("-", "/") and G.to_qlib(left) == G.to_qlib(right):
-                right = self._leaf(rng)
+                right = self._leaf(rng, right_dim)
             return G.op_node(op, left, right)
         if kind == "cmp":
             # 布尔比较用 qlib 的 Gt/Lt/Ge/Le（Greater/Less 在 qlib 里是取大/取小）
-            left = self._make(rng, depth + 1)
-            right = self._make(rng, depth + 1)
+            left = self._make(rng, depth + 1, dim)
+            right = self._make(rng, depth + 1, self._dim(left))
             if G.to_qlib(left) == G.to_qlib(right):
-                right = self._leaf(rng)
+                right = self._leaf(rng, self._dim(left))
             return G.op_node(rng.choice(generator_operators("compare")), left, right)
         if kind == "pow":
             # 幂指数固定为小常量集合，避免引入额外配置和无界参数搜索。
@@ -229,10 +302,16 @@ class Generator:
         口径与 enumerate_universe 的核心两两构造规则一致（不含 P0 最小二元模板补充）：
             + 和 * 允许同序列（x+x、x*x 合法），- 和 / 仅不同序列；
             比较（Sum(Gt/Lt, w≥60) 形式）与 Corr 仅不同序列；
-            Slope 只依赖单操作数（去重后为 lv1×窗口）。
+            Slope 只依赖单操作数（去重后为 lv1×窗口）；
+            截面算子（仅 enable_cross_section=True 时）每个算子 × 每条一阶序列。
 
         出参:
-            {level1, arith, cmp, corr, slope, total}
+            {level1, arith, cmp, corr, slope, cs, total}
+        注意:
+            cs 是"每条一阶序列都能挂到每个截面算子"的解析上界，与 arith/cmp 同样
+            是理论上界（生成器侧对 CSNeutral 的 size-only 输入仍会提前回退），
+            用途是让多重检验基数（n_eff/BHY 分母）不再漏算截面族，
+            而不是承诺全部组合都合法。
         """
         lv1 = len(self._level1())
         pairs = lv1 * (lv1 + 1) // 2
@@ -242,9 +321,11 @@ class Generator:
         cmp_n = neq * 2 * n_long_w
         corr = neq * len(self.windows) * len(generator_operators("pair"))
         slope = lv1 * len(self.windows)
-        total = lv1 + arith + cmp_n + corr + slope
+        # 截面族：开启时才占空间；关闭时恒为 0，与既有 level1/total 快照完全一致
+        cs = lv1 * len(generator_operators("cross_section")) if self.enable_cross_section else 0
+        total = lv1 + arith + cmp_n + corr + slope + cs
         return {"level1": lv1, "arith": arith, "cmp": cmp_n, "corr": corr,
-                "slope": slope, "total": total}
+                "slope": slope, "cs": cs, "total": total}
 
     def enumerate_universe(self, max_exprs: int = 200000,
                            with_level3: bool = False) -> List[G.Node]:

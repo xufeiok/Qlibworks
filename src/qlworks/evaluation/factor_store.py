@@ -2407,19 +2407,22 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
         return result
 
     def _compute(self, name, expr, start_date=None, end_date=None, stocks=None,
-                 duckdb_expr=None, compute_backend: str = "auto"):
+                 duckdb_expr=None, compute_backend: str = "auto", ast_json: str = ""):
         """计算因子（DuckDB 价格指标路径 → DuckDB 财务路径 → Qlib 兜底）。"""
         sd = start_date or self.config.start_time
         ed = end_date or self.config.end_time
 
-        if compute_backend not in {"auto", "duckdb", "qlib", "grammar"}:
+        if compute_backend not in {"auto", "duckdb", "qlib", "grammar", "native"}:
             raise ValueError(f"不支持的 compute_backend: {compute_backend}")
+        # native 是 grammar 后端的对外别名：两者同为自研 AST 求值器
+        if compute_backend == "native":
+            compute_backend = "grammar"
 
         # 显式 grammar：口径与快筛/lite_eval 完全同源（实测与 qlib 秩相关 1.0000）。
         # 只在明确需要时启用——单条求值比 qlib 慢，批量请用 batch_via_grammar。
         if compute_backend == "grammar":
             logger.info(f"[计算] {name} 显式指定 backend=grammar")
-            df = self._try_grammar(name, expr, sd, ed, stocks)
+            df = self._try_grammar(name, expr, sd, ed, stocks, ast_json=ast_json)
             if df is not None:
                 return df
             raise RuntimeError(f"无法用 grammar 计算因子 {name}: {expr}")
@@ -2468,18 +2471,28 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
                     return df
                 if df is not None:
                     logger.warning(f"[计算] {name} DuckDB 财务结果退化，回退到 Qlib...")
-        # 注意：这里【不】接 grammar 直通。单条走 grammar 要重拉原始字段，
+        # 第 2.5 层：原生后端（grammar 直通）——只在表达式含"原生独有算子"时启用。
+        # 截面算子（CSRank/CSZScore/CSGroup*）、SafeDiv 等 Qlib 表达式层无法表达的
+        # 算子，此前在 auto 链里无处可去会直接失败；这里按 OperatorSpec 判定后
+        # 交给 grammar，语义与快筛完全同源。常规量价因子仍不走这条（单条更慢）。
+        if self._requires_native_backend(expr):
+            df = self._try_grammar(name, expr, sd, ed, stocks, ast_json=ast_json)
+            if df is not None:
+                logger.info(f"[计算] {name} 含原生独有算子，走 grammar 直通")
+                return df
+        # 注意：常规表达式【不】接 grammar 直通。单条走 grammar 要重拉原始字段，
         # 实测比 qlib 慢（Corr 仅 0.17×，见 verify_store_grammar.py），
         # 接进主路径等于给含 Corr 的因子加 6 倍负优化。
         # 需要 grammar 口径时用 batch_via_grammar（共享面板，10 条约 3× 加速），
-        # 或显式 compute_backend="grammar"。
+        # 或显式 compute_backend="grammar" / "native"。
         # 第 3 层：Qlib 兜底（最慢但最全）
         df = self._try_qlib(name, expr, sd, ed, stocks)
         if df is not None:
             return df
         raise RuntimeError(f"无法计算因子 {name}: {expr}")
 
-    def _try_grammar(self, name, expr, start_date=None, end_date=None, stocks=None):
+    def _try_grammar(self, name, expr, start_date=None, end_date=None, stocks=None,
+                     ast_json: str = ""):
         """用 mining.grammar 的宽表引擎求值（挖掘表达式直通通道）。
 
         为什么加这一层，而不是扩展 _qlib_to_duckdb：
@@ -2506,24 +2519,45 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
             from qlworks.config import QLIB_DATA_DIR
         except ImportError:
             return None
-        if not expr:
-            return None
-        try:
-            node = G.parse(str(expr))
-            fields = sorted(G.fields_of(node))
-        except Exception:
-            return None
+        node = None
+        # AST 快照优先（权威定义）；缺快照或快照损坏时才回退解析 expr_qlib 文本
+        if ast_json:
+            try:
+                node = G.ast_from_json(ast_json)
+            except Exception:
+                node = None
+        if node is None:
+            if not expr:
+                return None
+            try:
+                node = G.parse(str(expr))
+            except Exception:
+                return None
+        fields = sorted(G.fields_of(node))
         if not fields:
             return None
-        # 能被翻译成 DuckDB SQL 的表达式不必走这里（那条路更快）
+        # 原生独有算子（CSRank/CSGroup* 等）本就必须走 grammar：跳过 _qlib_to_duckdb 提前退出
         try:
-            if self._qlib_to_duckdb(str(expr)) is not None:
-                return None
+            from qlworks.mining import expression_adapters as EA
+            native_only = EA.AdapterRegistry().native_only(node)
         except Exception:
-            pass
-        # grammar 只认字段注册表里的字段；CH: 前缀等 ClickHouse 表达式不适用
+            native_only = False
+        # 能被翻译成 DuckDB SQL 且非原生独有的表达式不必走这里（那条路更快）
+        if not native_only:
+            try:
+                if self._qlib_to_duckdb(str(expr)) is not None:
+                    return None
+            except Exception:
+                pass
+        # grammar 只认字段注册表里的字段；CH: 前缀等 ClickHouse 表达式不适用。
+        # 截面算子需要行业编码等类别字段，故把可用类别字段一并并入白名单。
         try:
             known = set(G.numeric_fields())
+            reg = G.load_registry()
+            known |= {
+                name for name, meta in reg.items()
+                if meta.is_categorical and meta.available
+            }
         except Exception:
             known = set()
         if known and any(f not in known for f in fields):
@@ -2546,9 +2580,12 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
         pool = stocks or resolve_instrument_codes(INSTRUMENTS)
         if not pool:
             return None
-        # 预热：滚动算子最长窗口 250 交易日(≈350 自然日)，季频字段还要吃
-        # 财报滞后，统一留 700 自然日，避免窗口头部出现假缺失。
-        warm = (pd.Timestamp(sd) - pd.Timedelta(days=700)).strftime("%Y-%m-%d")
+        # 预热：优先按已解析 AST 的静态回看推断（含自然日折算与 30 天日历余量）
+        try:
+            warm_days = self._warmup_days_for([G.to_qlib(node)])
+        except Exception:
+            warm_days = self._warmup_days_for([expr])
+        warm = (pd.Timestamp(sd) - pd.Timedelta(days=warm_days)).strftime("%Y-%m-%d")
         parts = []
         for i in range(0, len(pool), 500):
             batch = pool[i:i + 500]
@@ -2652,6 +2689,11 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
         if not pool:
             return {}
         fields = sorted(need_fields)
+        # 预热按本批全部表达式的最长回看推断，而不是固定值：
+        # 窗口嵌套 (Mean(Mean(x,20),20)) 与季频公告滞后都会拉长需求。
+        warmup_days = max(
+            int(warmup_days or 0), self._warmup_days_for([str(e) for _, e in factors])
+        )
         warm = (pd.Timestamp(sd) - pd.Timedelta(days=warmup_days)).strftime("%Y-%m-%d")
 
         # 分块累加：每块的宽表算完立即转长表，避免同时驻留全部股票的宽表
@@ -2707,6 +2749,55 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
             return pd.Series(False, index=df.index)
         vol = pd.to_numeric(vol, errors="coerce").fillna(0)
         return vol == 0
+
+    @staticmethod
+    def _warmup_days_for(exprs, default: int = 700) -> int:
+        """按表达式的最长回看推断预热自然日数。
+
+        入参:
+            exprs: qlib/grammar 表达式文本序列；无法解析的条目跳过。
+            default: 全部无法解析时的兜底值（沿用历史 700 自然日）。
+        出参:
+            预热自然日数 = max(各表达式回看折算天数) + 30 天日历余量。
+        说明:
+            回看由 AST 静态推断：窗口算子累加、Ref 按符号、季频字段加公告滞后。
+            旧实现固定 700 天，嵌套窗口会低估、深窗口会做无用功。
+        注意:
+            ClickHouse 片段等非本语言表达式解析失败时直接跳过，不抛异常。
+        """
+        try:
+            from qlworks.mining import grammar as G
+        except ImportError:
+            return default
+        best = 0
+        for expr in exprs or []:
+            try:
+                node = G.parse(str(expr))
+                best = max(best, int(G.back_rolling_days(node)))
+            except Exception:
+                continue
+        return best + 30 if best > 0 else default
+
+    def _requires_native_backend(self, expr: str) -> bool:
+        """表达式是否含"只有原生后端能算"的算子（截面算子等）。
+
+        入参:
+            expr: 表达式文本。
+        出参:
+            True 表示 DuckDB/Qlib 都无法表达，必须走 grammar 直通。
+        说明:
+            与 AdapterRegistry 使用同一判定（OperatorSpec.duckdb_support /
+            qlib_supported），避免第三份算子能力名单。
+        """
+        try:
+            from qlworks.mining import expression_adapters as EA
+            from qlworks.mining import grammar as G
+        except ImportError:
+            return False
+        try:
+            return bool(EA.AdapterRegistry().native_only(G.parse(str(expr))))
+        except Exception:
+            return False
 
     @staticmethod
     def _is_degenerate(df: pd.DataFrame) -> bool:

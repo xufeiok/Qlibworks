@@ -326,7 +326,10 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             horizon_profile.get("suggested_rebalance_days") or label_horizon
         )
         params = {
-            "lookback": max([int(c.const) for c in _consts(node)] or [1]),
+            # 回看按 AST 静态推断（窗口嵌套累加、Ref 带符号），
+            # 不再用 max(常量) 近似：Mean(Mean($close,20),20) 真实需要 38 天。
+            "lookback": G.longest_back_rolling(node),
+            "lookback_days": G.back_rolling_days(node),
             "freq": "daily",
             "label_horizon": label_horizon,
             "suggested_rebalance_days": suggested_rebalance,
@@ -370,6 +373,10 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             "version": "0.1-auto",
             "category": f"自动挖掘-{fam}",
             "sub_category": f"mining_{engine}",
+            # AST 是权威定义；expression.qlib 是可由它重新生成的派生产物。
+            "ast": G.node_to_dict(node),
+            "ast_schema": G.AST_SCHEMA_VERSION,
+            "grammar_version": G.GRAMMAR_VERSION,
             "expression": {"qlib": expr},
             "logic": logic,
             "parameters": params,

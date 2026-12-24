@@ -51,8 +51,8 @@ def _qlib_wma(values: np.ndarray) -> float:
     return float(np.nanmean(weights * values))
 
 
-def test_p0_operators_are_registered_and_quantile_stays_deferred():
-    """P0 算子应通过语法校验，Quantile 仍保留在后续批次。"""
+def test_p0_operators_are_registered_and_quantile_is_enabled():
+    """P0 算子应通过语法校验；Quantile 已按 qlib 语义启用（2026-12-24 第三批）。"""
     expressions = [
         "Delta($close, 20)",
         "WMA($close, 20)",
@@ -62,14 +62,19 @@ def test_p0_operators_are_registered_and_quantile_stays_deferred():
         "Power($close, 2)",
         "Greater($close, $open)",
         "Less($close, $open)",
+        "Quantile($close, 20, 0.5)",
     ]
     for expr in expressions:
         assert G.validate(G.parse(expr)) == []
 
-    assert "Quantile" in G.UNSUPPORTED_OPS
+    # 全量启用：不再有"登记但未实现"的算子
+    assert G.UNSUPPORTED_OPS == ()
+    assert "Quantile" not in G.UNSUPPORTED_OPS
     assert "Resi" not in G.UNSUPPORTED_OPS
     assert "Rsquare" not in G.UNSUPPORTED_OPS
-    assert G.validate(G.parse("Quantile($close, 20, 0.5)"))
+    # 分位点必须落在 (0,1) 开区间，端点退化为 Min/Max
+    assert G.validate(G.parse("Quantile($close, 20, 0.0)"))
+    assert G.validate(G.parse("Quantile($close, 20, 1.0)"))
 
 
 def test_p0_window_ops_respect_quarterly_window_guard():
@@ -120,11 +125,19 @@ def test_enumerate_universe_includes_minimal_binary_template_coverage():
 
 
 def test_p0_estimate_matches_expected_level1_and_total():
-    """固定 27 字段与 6 窗口时，新增 5 个窗口算子后估算应为 2862/90,095,760。"""
+    """固定 27 字段与 6 窗口时的搜索空间规模快照。
+
+    2026-12-24 第二批算子（PctChange/DecayLinear/Beta/CSDemean 等进采样池）上线后
+    level1 2862 → 3213、total 90,095,760 → 144,511,101；
+    同日第三批（Product/Mad/TsScale/Quantile 进 ts1，CSScale/CSGroupZScore/CSMedian
+    进截面池）后 level1 3213 → 3861、total 144,511,101 → 208,683,189。
+    该数字是"搜索空间指纹"的一部分（search_space_version），变动必须同步本快照，
+    否则多重检验基数与实际采样空间会脱钩。
+    """
     gen = Generator(fields=G.numeric_fields(), windows=G.DEFAULT_WINDOWS)
     estimate = gen.estimate_universe_size()
-    assert estimate["level1"] == 2862
-    assert estimate["total"] == 90_095_760
+    assert estimate["level1"] == 3861
+    assert estimate["total"] == 208_683_189
 
 
 def test_delta_wma_med_match_qlib_semantics():
