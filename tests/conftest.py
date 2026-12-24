@@ -55,3 +55,47 @@ def sample_panel_frame(sample_multi_index) -> pd.DataFrame:
         },
         index=sample_multi_index,
     )
+
+
+# 依赖真实行情库 / Qlib 数据目录 / 本地数仓文件的信号：命中即归入 slow 层。
+# 注意纯字符串编译（如 QlibAdapter.compile）不含这些信号，仍留在 fast 层。
+_SLOW_SOURCE_PATTERNS = (
+    "qlib.init(",
+    "QLIB_DATA_DIR",
+    "qlib_data",
+    "factor_data/warehouse",
+    "factor_data\\warehouse",
+    "factor_data/mining/trials.db",
+    "warehouse_status.json",
+    "import tushare",
+    "ts.pro_api",
+)
+
+
+def pytest_collection_modifyitems(items):
+    """自动给访问真实行情/Qlib 数据目录的用例打 slow 标记。
+
+    入参: items 为 pytest 收集到的 Item 列表（原地修改，无返回值）。
+    边界: 仅按测试函数及其模块源码中的显式路径/接口特征判定；已显式标记
+          slow 的用例不重复打标，避免 -m 统计失真。
+    """
+    import inspect
+
+    module_cache: dict = {}
+    for item in items:
+        if item.get_closest_marker("slow") is not None:
+            continue
+        haystacks = []
+        try:
+            haystacks.append(inspect.getsource(item.function))
+        except (OSError, TypeError):
+            pass
+        path = str(item.path)
+        if path not in module_cache:
+            try:
+                module_cache[path] = Path(path).read_text(encoding="utf-8")
+            except OSError:
+                module_cache[path] = ""
+        haystacks.append(module_cache[path])
+        if any(pat in text for text in haystacks for pat in _SLOW_SOURCE_PATTERNS):
+            item.add_marker(pytest.mark.slow)

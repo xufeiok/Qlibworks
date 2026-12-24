@@ -19,6 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "ruff>=0.4.0",
+  # 测试运行器：tests/ 全量用例依赖它；锁定下限避免 pytest 8 之前的
+  # importmode/parametrize 行为差异导致同一批用例结果漂移。
+  "pytest>=8.0.0",
 ]
 research = [
   "pyqlib>=0.9.0",
@@ -48,4 +51,12 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# 已知的环境相关告警：qlib 未安装时 tests 会 skip，不能让告警噪声掩盖真实失败。
+filterwarnings = [
+  "error::RuntimeWarning:qlworks.*",
+]
+# 需外部行情/qlib 的慢用例统一打标记，CI 里用 -m "not slow" 快速反馈。
+markers = [
+  "slow: 需要真实行情/qlib 数据源，CI 快速通道默认跳过",
+]
 
