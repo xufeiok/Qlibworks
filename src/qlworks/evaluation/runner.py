@@ -300,10 +300,12 @@ ORDER BY p.ts_code, p.trade_date"""
 
     def evaluate(self, factor_name, df, extra_config=None,
                  category="satellite", skip_candidate_pool=True,
-                 report_extras=True):
+                 report_extras=True, factor_expr=None):
         """对单因子执行完整评测流水线。
 
         Args:
+            factor_expr: 因子表达式文本（可选）。传入后报告会多一段"本因子用了
+                哪些算子、每个怎么算"，释义取自 operator_spec；不传则该段不出现。
             skip_candidate_pool: 默认 True（P0-1 单一准入通道，2026-10-12 单脚本化）。
                 候选池仅由 factor_screen.py --admit 三关检验写入，
                 evaluate() 只写 registry + qualified_factors 分档。
@@ -779,6 +781,7 @@ ORDER BY p.ts_code, p.trade_date"""
             rolling_ic_stability=rolling_ic_stability,
             risk_metrics=risk_metrics,
             q1_q10_significance=q1_q10_sig,
+            factor_expr=factor_expr,
         )
         report_path = gen.save(html)
         csv_path = str(report_dir / "_summary.csv")
@@ -816,7 +819,7 @@ ORDER BY p.ts_code, p.trade_date"""
     # ── Walk-Forward 滚动外推验证 ──
 
     def walk_forward_evaluate(self, factor_name, df, config_override=None,
-                              report_extras=True):
+                              report_extras=True, factor_expr=None):
         import numpy as np
         config = self.config
         if config_override:
@@ -824,7 +827,7 @@ ORDER BY p.ts_code, p.trade_date"""
                 if hasattr(config, k):
                     setattr(config, k, v)
         if not config.enable_walk_forward:
-            return self.evaluate(factor_name, df, report_extras=report_extras)
+            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
         df = df.sort_values('datetime').reset_index(drop=True)
         # 标签口径对齐：开关开启且含暴露列时，WF 外推 IC 同样使用中性化残差标签
         wf_label_col = config.label_name
@@ -844,7 +847,7 @@ ORDER BY p.ts_code, p.trade_date"""
                 raise RuntimeError(f"walk-forward 标签中性化失败: {e}") from e
         all_dates = sorted(df['datetime'].unique())
         if len(all_dates) < 200:
-            return self.evaluate(factor_name, df, report_extras=report_extras)
+            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
         train_days = config.wf_train_months * 21
         valid_days = config.wf_valid_months * 21
         step_days = config.wf_step_months * 21
@@ -853,7 +856,7 @@ ORDER BY p.ts_code, p.trade_date"""
         purge_days = max(int(getattr(config, "wf_purge_days", 5) or 0), horizon)
         embargo_days = max(int(getattr(config, "wf_embargo_days", 10) or 0), 0)
         if total_days < train_days + valid_days + purge_days + embargo_days:
-            return self.evaluate(factor_name, df, report_extras=report_extras)
+            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
         windows = []
         start_idx = 0
         while start_idx + train_days + valid_days <= total_days:
@@ -907,14 +910,14 @@ ORDER BY p.ts_code, p.trade_date"""
                 'direction_match': round(match, 4),
             })
         if not all_ic:
-            return self.evaluate(factor_name, df, report_extras=report_extras)
+            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
         wf_mean = float(np.mean(all_ic))
         wf_std = float(np.std(all_ic, ddof=1)) if len(all_ic) > 1 else 1.0
         wf_icir = wf_mean / wf_std * np.sqrt(config.ic_annual_factor) if wf_std > 1e-12 else 0.0
         # 方向一致性：多数窗口 sign 是否一致（估计稳定性）+ valid 段同号兑现率（外推有效性）
         sign_consistency = float(np.mean(signs)) if signs else 0.0
         direction_match_ratio = float(np.mean(matches)) if matches else 0.0
-        result = self.evaluate(factor_name, df, report_extras=report_extras)
+        result = self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
         result['walk_forward'] = {
             'windows': wf_rows,
             'wf_ic_mean': round(wf_mean, 6),

@@ -698,6 +698,8 @@ def evaluate_factor_list(
     for i, f in enumerate(factors, 1):
         name = f["name"]
         expr = f["expr"]
+        # 表达式文本透传给报告，用于展示"本因子用了哪些算子、每个怎么算"
+        factor_expr = str(expr) if not isinstance(expr, Mapping) else str(expr.get("qlib") or "")
         horizon = factor_label_horizon(f)
         label_expr, label_name = build_label_spec(horizon)
         if horizon not in evaluators:
@@ -873,12 +875,14 @@ def evaluate_factor_list(
                     name, df.reset_index(),
                     config_override={"category": f.get("category", "satellite")},
                     report_extras=report_extras,
+                    factor_expr=factor_expr,
                 )
             else:
                 result = evaluator.evaluate(
                     name, df.reset_index(),
                     category=f.get("category", "satellite"),
                     report_extras=report_extras,
+                    factor_expr=factor_expr,
                 )
             if isinstance(result, dict):
                 result["ic_stats"] = attach_weekly_ic_stats(

@@ -256,6 +256,31 @@ _SQL_WINDOW_FUNC_RE = re.compile(
 )
 
 
+def _theory_draft_from_expr(expr: str, engine: str) -> str:
+    """由表达式生成自动挖掘候选的经济含义初稿（warehouse meta 用）。
+
+    入参:
+        expr: Qlib 表达式文本；engine: 挖掘引擎名，用于溯源标注。
+    出参:
+        中文描述（数据面/加工链/信号读数 + 溯源）；表达式空或不可解析时退回纯溯源句。
+    边界:
+        只做结构翻译，不判断优劣、不给收益预期；不抛异常
+        （资产元数据写入不能被文案生成拖垮）。
+    """
+    text = (expr or "").strip()
+    body = ""
+    if text:
+        try:
+            from qlworks.mining import theory as T
+
+            body = T.describe_theory_expr(text)
+        except Exception:
+            body = ""
+    if not body:
+        body = f"表达式结构未识别：{text}" if text else "表达式缺失"
+    return f"{body}（自动挖掘候选：{engine} 生成，机器初稿；转正前需人工复核经济含义）"
+
+
 def _is_financial_expression(expr: Optional[str]) -> bool:
     """判断表达式是否引用季频财务字段。
 
@@ -691,7 +716,7 @@ class FactorStore:
             existing.get("theory_background")
             or src.get("theory_background")
             or (
-                f"自动挖掘候选（{engine or 'random'} 生成，待人工补经济含义）"
+                _theory_draft_from_expr(qlib_expr, engine or "random")
                 if name.startswith("M_") else ""
             )
         )

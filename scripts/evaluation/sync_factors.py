@@ -43,7 +43,7 @@ def main():
         try:
             df=ev.load_data(f["expr"],f["name"],start_time=args.start,end_time=args.end)
             layer=CAT_MAP.get(f.get("source",""),"satellite")
-            r=ev.evaluate(f["name"],df,category=layer); q=r["qual_result"]
+            r=ev.evaluate(f["name"],df,category=layer,factor_expr=f["expr"]); q=r["qual_result"]
             print(f"  tier={q['tier']} IC={r['ic_stats']['ic_mean']:.4f} ICIR={r['ic_stats']['icir']:.2f} 评分={q['composite_score']:.1f}")
         except Exception as e: print(f"  X {e}")
 

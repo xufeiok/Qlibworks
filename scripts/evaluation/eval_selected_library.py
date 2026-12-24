@@ -197,7 +197,8 @@ def main():
                 df = df.join(df_label, how="inner")
 
             # ── 执行评测 ──
-            result = evaluator.evaluate(name, df.reset_index(), category=f["category"])
+            result = evaluator.evaluate(name, df.reset_index(), category=f["category"],
+                                        factor_expr=f.get("expr") or None)
             q = result["qual_result"]
             tier = q["tier"]
             icon = {"core": "✓", "satellite": "~", "archive": " "}.get(tier, " ")

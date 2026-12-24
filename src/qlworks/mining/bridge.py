@@ -35,6 +35,7 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import yaml
 
 from qlworks.mining import grammar as G
+from qlworks.mining import theory as T
 
 
 def _project_root() -> Path:
@@ -279,6 +280,23 @@ def infer_family(node: G.Node) -> str:
     return "momentum_price"
 
 
+def _theory_draft(node: G.Node, engine: str) -> str:
+    """生成自动挖掘候选的经济含义初稿。
+
+    入参:
+        node: 因子 AST（权威定义）；engine: 挖掘引擎名（gp/random/...），用于溯源标注。
+    出参:
+        中文描述：结构翻译 + 引擎溯源 + "需人工复核"的边界提示。
+    边界:
+        AST 为空或翻译失败时退化为仅含溯源标注的一句话，不返回空串
+        （资产表 theory 字段不允许留空，避免下游把空值当成"无需解释"）。
+    注意:
+        文案是机器初稿，人工转正时应按实测表现改写；不宣称任何收益预期。
+    """
+    body = T.describe_theory(node) or "结构未识别"
+    return f"{body}（自动挖掘候选：{engine or 'random'} 生成，机器初稿；转正前需人工复核经济含义）"
+
+
 def _guess_return_source(node: G.Node) -> str:
     """从表达式里挑一个字段作为 return_source（语义元数据，不参与计算）。"""
     found: List[str] = []
@@ -363,8 +381,9 @@ def build_entries(items: Sequence[Dict], family: Optional[str] = None,
             mining_meta["horizon_profile"] = horizon_profile
         logic = {
             "return_source": _guess_return_source(node),
-            # 自动生成的候选没有真实经济学假设，如实标注，等人工转正时补
-            "theory": f"自动挖掘候选（{engine} 生成，待人工补经济含义）",
+            # 自动生成的候选没有人工写好的经济学假设：这里按 AST 结构生成机器初稿
+            # （数据面/加工链/信号读数），人工转正时在此基础上改写，而不是从空白开始。
+            "theory": _theory_draft(node, engine),
         }
         if expected_direction is not None:
             logic["expected_direction"] = expected_direction

@@ -606,6 +606,62 @@ class FactorReportGenerator:
             return ("信号持久", "#047857")
         return ("—", "#94a3b8")
 
+    def _operator_guide_section(self, factor_expr: Optional[str]) -> str:
+        """可折叠的“本因子用到哪些算子、每个怎么算”说明。
+
+        入参:
+            factor_expr: 因子表达式文本（qlib 风格）；None 或不可解析时返回空串。
+        出参:
+            HTML 片段；表达式不含算子或无释义时返回空串（不占版面）。
+        边界:
+            解析失败一律降级为空串，不让展示层影响报告主体生成；
+            只展示表达式里真正出现的算子，未出现的算子不进表。
+        注意:
+            释义与求值同源（operator_spec.describe_operator），改口径只需改 spec。
+        """
+        expr = (factor_expr or "").strip()
+        if not expr:
+            return ""
+        try:
+            from qlworks.mining.operator_glossary import describe_expression
+            items = describe_expression(expr)
+        except Exception:
+            return ""
+        if not items:
+            return ""
+        rows = []
+        for it in items:
+            name = self._escape_html(str(it.get("name", "")))
+            formula = self._escape_html(str(it.get("formula", "")))
+            note = self._escape_html(str(it.get("note", "")))
+            cost = it.get("complexity_cost", "")
+            pool = self._escape_html(str(it.get("generator_group", "") or "—"))
+            rows.append(
+                f'<tr><td><code>{name}</code></td>'
+                f'<td>{formula}</td><td>{note}</td>'
+                f'<td style="text-align:center;">{pool}</td>'
+                f'<td style="text-align:center;">{self._escape_html(str(cost))}</td></tr>'
+            )
+        return (
+            '<details class="guide">'
+            '<summary>🧮 本因子用到的算子（怎么算的）</summary>'
+            f'<div style="margin-top:6px;font-size:12px;color:#64748b;">'
+            f'因子表达式：<code>{self._escape_html(expr)}</code>　|　'
+            f'共 {len(items)} 个算子，口径与本系统求值实现一致；'
+            '全量算子见 docs/算子说明书.md。</div>'
+            '<table class="bench-table" style="margin-top:6px;">'
+            '<thead><tr><th>算子</th><th>计算方式</th><th>口径与注意</th>'
+            '<th>采样池</th><th>成本</th></tr></thead><tbody>'
+            + "".join(rows) +
+            '</tbody></table></details>'
+        )
+
+    @staticmethod
+    def _escape_html(text: str) -> str:
+        """转义 HTML 特殊字符，避免表达式或说明里的符号破坏表格结构。"""
+        return (text.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+
     def _metric_guide_section(self, label_expr: Optional[str],
                               eval_period: Optional[dict],
                               preprocess_info: Optional[dict]) -> str:
@@ -974,6 +1030,7 @@ class FactorReportGenerator:
         rolling_ic_stability: Optional[dict] = None,
         risk_metrics: Optional[dict] = None,
         q1_q10_significance: Optional[dict] = None,
+        factor_expr: Optional[str] = None,
     ) -> str:
         """生成完整 HTML 报告。"""
         ic_series = ic_stats.get("ic_series", pd.Series())
@@ -1131,6 +1188,9 @@ table.bench-table td, table.bench-table th {{ font-size:12.5px; }}
 
         # 指标口径与计算方式（可折叠，公式与源码一致）
         html += self._metric_guide_section(label_expr, eval_period, preprocess_info)
+
+        # 本因子用到哪些算子、每个怎么算（与 operator_spec 释义同源，可折叠）
+        html += self._operator_guide_section(factor_expr)
 
         # 核心指标卡片
         html += """<div class="section">

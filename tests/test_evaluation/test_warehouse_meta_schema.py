@@ -459,7 +459,8 @@ def test_deep_eval_uses_scratch_when_warehouse_missing(tmp_path, monkeypatch):
         def _load_labels(self, start, end):
             return label_df.copy()
 
-        def evaluate(self, name, df, category="satellite", report_extras=True):
+        def evaluate(self, name, df, category="satellite", report_extras=True,
+                     factor_expr=None, **_kwargs):
             return {
                 "qual_result": {"tier": "watch", "composite_score": 60.0},
                 "ic_stats": {"ic_mean": 0.02, "icir": 0.8, "icir_nw": 0.7},

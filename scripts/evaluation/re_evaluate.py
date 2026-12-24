@@ -233,7 +233,8 @@ def main():
             _col_status = {c: df[c].notna().sum() for c in df.columns}
             logger.info(f"  df列状态: {_col_status}")
             logger.info(f"  df行数: {len(df)}, circ_mv非空: {df['circ_mv'].notna().sum() if 'circ_mv' in df.columns else 'N/A'}, sw_l1非空: {df['sw_l1'].notna().sum() if 'sw_l1' in df.columns else 'N/A'}")
-            result = ev.evaluate(name, df.reset_index(), category="satellite")
+            result = ev.evaluate(name, df.reset_index(), category="satellite",
+                                 factor_expr=expr or None)
             q = result["qual_result"]
             tier = q["tier"]
 
