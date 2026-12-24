@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Optional
 
 DEFAULT_WINDOWS: tuple[int, ...] = (5, 10, 20, 60, 120, 250)
@@ -27,10 +27,14 @@ class OperatorSpec:
         duckdb_support: translate / fallback_qlib / reject，禁止静默不同语义。
         commutative: 是否满足交换律，供规范化和指纹复用。
         extra_fields: 表达式文本里看不到、但求值必须加载的隐式字段（如 CSNeutral 的 $circ_mv）。
+        formula: 计算方式的数学写法，供报告、CLI 与前端展示。
+        note: 口径边界与坑（与谁对齐、除零/缺失怎么处理、为什么不进采样池）。
     出参:
         不可变规格对象。
     边界:
         窗口约束以调用方传入 DEFAULT_WINDOWS 为准；自定义算子可声明自己的集合。
+        formula/note 是给人读的说明，不参与求值与校验；新增算子必须填写，否则
+        tests/test_mining/test_operator_docs.py 会直接失败。
     注意:
         新增算子必须在此注册一次；求值语义通过 evaluator 注入或复用既有分组。
     """
@@ -52,6 +56,8 @@ class OperatorSpec:
     supported: bool = True
     commutative: bool = False
     extra_fields: tuple[str, ...] = ()
+    formula: str = ""
+    note: str = ""
 
     def __post_init__(self) -> None:
         """校验规格自身一致性，避免坏定义扩散到多个模块。"""
@@ -87,6 +93,8 @@ def _s(
     supported: bool = True,
     commutative: bool = False,
     extra_fields: tuple[str, ...] = (),
+    formula: str = "",
+    note: str = "",
 ) -> OperatorSpec:
     """构造规格的内部简写，避免重复字段噪声。"""
     return OperatorSpec(
@@ -106,6 +114,8 @@ def _s(
         supported=supported,
         commutative=commutative,
         extra_fields=extra_fields,
+        formula=formula,
+        note=note,
     )
 
 
@@ -520,7 +530,106 @@ def _build_base_specs() -> tuple[OperatorSpec, ...]:
     return tuple(specs)
 
 
-_BASE_SPECS = _build_base_specs()
+# 逐算子说明：name -> (formula, note)。
+# formula 写计算方式（可照抄进公式截图），note 写口径边界与坑。
+# 与 grammar 里的求值实现一一对应；改语义必须同时改这里，否则
+# tests/test_mining/test_operator_docs.py 会失败。
+_OPERATOR_DOCS: dict[str, tuple[str, str]] = {
+    # ── 时序窗口：qlib 同族 ──
+    "Ref": ("Ref(x,w) = x[t−w]", "滞后取值，负偏移被拒绝（未来函数风险）；w≥1。"),
+    "Mean": ("Mean(x,w) = 窗口内非缺失值的算术均值", "min_periods=1：前 w−1 天用已有值算，不置 NaN。"),
+    "Std": ("Std(x,w) = 窗口内样本标准差（ddof=1）", "与 qlib 同口径；高风险列走两遍法稳算。Std=0 时下游除零请用 SafeDiv/ZScore。"),
+    "Sum": ("Sum(x,w) = 窗口内非缺失值求和", "min_periods=1；窗口全缺失才 NaN，不会返回 0。"),
+    "Max": ("Max(x,w) = 窗口内最大值", "min_periods=1，只看非缺失值。"),
+    "Min": ("Min(x,w) = 窗口内最小值", "min_periods=1，只看非缺失值。"),
+    "Skew": ("Skew(x,w) = 窗口内偏度（pandas rolling.skew）", "有效点少于 3 个为 NaN；无偏估计口径同 pandas。"),
+    "Kurt": ("Kurt(x,w) = 窗口内峰度（pandas rolling.kurt，超额峰度）", "有效点少于 4 个为 NaN；只走原生或回退 qlib。"),
+    "Rank": ("Rank(x,w) = 当日值在窗口内的百分位名次（pct=True，并列取平均）", "分母是窗口内非缺失个数，与 qlib 逐点一致（2026-12-14 锁定）；曾用 method=max 最大差 0.25，已废弃。"),
+    "EMA": ("EMA(x,w) = ewm(span=w, min_periods=1, adjust=True).mean()", "adjust 必须为 True：写成 adjust=False 与 qlib 差 0.6% 量级（2026-12-15 读源码确认）。"),
+    "Delta": ("Delta(x,w) = x[t] − x[t−w]", "保留原量纲（价差）；要成比率请套 PctChange 或除以前值。"),
+    "WMA": ("WMA(x,w) = Σ(w−k)·x[t−k] / Σ(w−k)，k=0..w−1", "近期权重高、线性递减；与 qlib 0.9.7 逐点一致。"),
+    "Med": ("Med(x,w) = 窗口内中位数", "min_periods=1：按窗口内已有值取中位，不是全样本中位数，极值抗性比 Mean 好。"),
+    "Resi": ("Resi(x,w) = x − OLS(x ~ t) 在窗口上的拟合值", "窗口内有效点少于 2 为 NaN；度量去掉线性趋势后的偏离。"),
+    "Rsquare": ("Rsquare(x,w) = 窗口内 x 对时间 t 回归的 R²", "有效点少于 2 为 NaN；衡量趋势解释力，与 Resi 同一回归。"),
+    "Quantile": ("Quantile(x,w,q) = 窗口 q 分位数，q∈(0,1)", "min_periods=1；q 端点 0/1 被常量门拒绝；与 qlib 可编译一致。"),
+    "PctChange": ("PctChange(x,w) = x[t]/x[t−w] − 1", "分母为 0 或缺失置 NaN（比率字段可能为 0，不挡会得 ±inf）；回看按 shift(w) 计，比通用窗口多 1 天。"),
+    "Var": ("Var(x,w) = Std(x,w)²（ddof=1）", "与 Std 完全同序，只做定义复现，不进采样池。"),
+    "CountIf": ("CountIf(cond,w) = 窗口内 cond≠0 的天数", "条件缺失视为不成立（false_on_nan）；首参必须是比较/逻辑算子。"),
+    "Product": ("Product(x,w) = 窗口内非缺失值连乘", "0 参与计算、符号按负号个数奇偶；用前缀 log 和 + 零计数实现，O(n)。"),
+    "Mad": ("Mad(x,w) = mean_t(|x − Mean(x,w)|)", "对齐 qlib 的平均绝对偏差，不是中位数 MAD；sliding_window 分块算，窗口越大内存越高。"),
+    "ZScore": ("ZScore(x,w) = (x − Mean(x,w)) / Std(x,w)", "Std=0（窗口内全等）→NaN；输出无量纲。"),
+    "TsScale": ("TsScale(x,w) = (x − Min) / (Max − Min)", "WQ ts_scale 口径；跨度 0 → NaN；输出落在 0~1。"),
+    "AvgDiff": ("AvgDiff(x,w) = x − Mean(x,w)", "保留量纲；等价 Mean 与减法的组合，仅定义复现。"),
+    "DecayLinear": ("DecayLinear(x,w) = Σ(w−k)·x[t−k] / Σ(w−k)，k=0..w−1", "Alpha101 的 DECAYLINEAR：最近日权重 w，最远日权重 1；缺失样本不占权重，分母只累计有效权重；用前缀和恒等式实现 O(n)。"),
+    "SumIf": ("SumIf(cond,x,w) = Σ_{窗口内 cond 成立} x", "条件缺失按不成立；x 缺失不参与求和；首参必须布尔。"),
+    "Sequence": ("Sequence(cond,w) = 截至当日条件连续成立的天数（上限 w）", "缺失视为不成立，断一次即归零；用于连涨/连跌类信号。"),
+    "TsBackfill": ("TsBackfill(x,w) = 用最近 w 个交易日内的最近有效值回填", "更早的空洞仍保持 NaN（ffill(limit=w)），WQ ts_backfill 的受限版。"),
+    # ── 时序窗口：极值与回归族 ──
+    "IdxMax": ("IdxMax(x,w) = 窗口内最大值的位置 + 1", "qlib 口径（1 起）；NaN 参与比较；min_periods=1，实际窗口可短于 w。"),
+    "IdxMin": ("IdxMin(x,w) = 窗口内最小值的位置 + 1", "同 IdxMax，is_max=False 分支；NaN 参与比较。"),
+    "Corr": ("Corr(x,y,w) = 窗口内 Pearson 相关系数", "任一侧滚动 std≈0（atol=2e-5）→NaN；两层滚动统计，单条 SQL 表达不了，只能回退 qlib。"),
+    "Cov": ("Cov(x,y,w) = 窗口内样本协方差", "与 pandas rolling.cov(min_periods=1) 逐点一致，可编译成 COVAR_SAMP。"),
+    "Beta": ("Beta(x,y,w) = Cov(x,y,w) / Var(y,w)", "对 y 的滚动暴露，不做尺度归一；Var(y)=0 → NaN。"),
+    "Slope": ("Slope(y,w) = 窗口内 y 对时间 t 的 OLS 斜率", "单位为「每交易日变化量」，保留原量纲；有效点少于 2 为 NaN。"),
+    "Sma": ("Sma(x,n,m)：Y[t] = (m·x[t] + (n−m)·Y[t−1]) / n", "通达信/聚宽递归式，首值以首个有效 x 初始化，x 缺失沿用上一期；qlib 无等价算子，只走原生，不进采样池。"),
+    # ── 一元与幂 ──
+    "Abs": ("Abs(x) = |x|", "量纲不变；对可负 level 算子放行，作用在 Rank/Std/Var/CountIf（恒非负）上被判为无信息。"),
+    "Log": ("Log(x) = ln(x)", "x≤0 → NaN；不允许嵌套 Log（二次对数无可解释含义）；季频有符号字段禁用。"),
+    "Sign": ("Sign(x) = sign(x) ∈ {−1, 0, 1}", "NaN 仍为 NaN；作用在恒非负算子上结果恒为 1，被校验拒绝。"),
+    "Sqrt": ("Sqrt(x) = √x", "x<0 → NaN（不返回复数，也不返回 0）。"),
+    "Power": ("Power(x,e) = x^e", "指数为常量时走标量广播；负底数配非整数指数按 numpy 规则得 NaN；生成器指数只有 2/3。"),
+    "SignedPower": ("SignedPower(x,e) = sign(x)·|x|^e", "Alpha101 的 signed power；e<1 才压缩尾部、改变排序，e∈{2,3} 时与 x 同序，故不进池。"),
+    # ── 四则 ──
+    "+": ("+(a,b) = a + b（对齐后逐元素相加）", "量纲按代数相加；任一侧缺失即为 NaN。"),
+    "-": ("-(a,b) = a − b（对齐后逐元素相减）", "可产生负值的 level 量纲，Abs/Sign 对其放行。"),
+    "*": ("*(a,b) = a × b（对齐后逐元素相乘）", "量纲相乘；一侧为纯常量时走标量广播，省掉常量节点。"),
+    "/": ("/(a,b) = a / b（逐元素，原生 pandas 语义）", "分母为 0 会得 ±inf（不会自动置 NaN）——需要 NaN 请改用 SafeDiv。"),
+    "SafeDiv": ("SafeDiv(a,b) = a / b，若 b=0 或缺失则 NaN", "与 / 分开登记，避免污染中缀归一化与指纹口径；缺失也保持 NaN。"),
+    # ── 逻辑与比较 ──
+    "If": ("If(cond, a, b) = cond≠0 取 a，否则取 b", "条件缺失按不成立取 b；三参顺序固定，不可交换。"),
+    "Greater": ("Greater(a,b) = 逐元素 max(a,b)", "钳位用（clamp 下界），NaN 按 numpy 传播规则处理。"),
+    "Less": ("Less(a,b) = 逐元素 min(a,b)", "钳位用（clamp 上界），NaN 按 numpy 传播规则处理。"),
+    "Gt": ("Gt(a,b) = a>b 取 1，否则 0", "缺失→0（false_on_nan）；只有 0/1 两档，必须被 ≥60 日累加（Sum/Mean/CountIf/SumIf/Sequence）才可入池。"),
+    "Lt": ("Lt(a,b) = a<b 取 1，否则 0", "同 Gt 的两档门与缺失口径。"),
+    "Ge": ("Ge(a,b) = a≥b 取 1，否则 0", "同 Gt 的两档门与缺失口径。"),
+    "Le": ("Le(a,b) = a≤b 取 1，否则 0", "同 Gt 的两档门与缺失口径。"),
+    "And": ("And(a,b) = (a≠0 且 b≠0) 取 1，否则 0", "缺失按假；布尔算子不能裸用，需后续累加或 If 消费。"),
+    "Or": ("Or(a,b) = (a≠0 或 b≠0) 取 1，否则 0", "缺失按假；语义同 And。"),
+    "Not": ("Not(x) = 非零取 0，零或缺失取 1", "false_on_nan 的延伸：缺失当假，取反为 1。"),
+    "Eq": ("Eq(a,b) = 两侧均有限且相等取 1，否则 0", "浮点精确相等，不做容差；只有 0/1 两档，单独用必被取值门淘汰，需套长窗累加。"),
+    "Neq": ("Neq(a,b) = 两侧均有限且不等取 1，否则 0", "任一侧缺失视为不成立，否则 NaN≠x 恒真会污染截面；属 compare 分组，可入池。"),
+    # ── 截面 ──
+    "CSRank": ("CSRank(x) = 同一交易日内 x 的百分位名次（pct=True）", "只在原生后端执行，qlib 表达式层无法表达；NaN 不计入分母。"),
+    "CSZScore": ("CSZScore(x) = (x − 截面均值) / 截面标准差", "独立截面分组；截面 std=0 → NaN；输出无量纲。"),
+    "CSDemean": ("CSDemean(x) = x − 当日截面均值", "保留原量纲；与 CSZScore 的唯一区别是不做尺度归一。"),
+    "CSMedian": ("CSMedian(x) = x − 当日截面中位数", "抗极值版 CSDemean，极值拖尾时排序更稳。"),
+    "CSScale": ("CSScale(x) = x / Σ|x|（当日截面）", "WQ scale 口径；分母为 0 → NaN；输出无量纲。"),
+    "CSWinsorize": ("CSWinsorize(x,n) = clip(x, median ± n·1.4826·MAD)", "n∈[1,10]，1.4826 是 MAD→σ 一致因子；预处理类算子，不进随机池。"),
+    "CSNeutral": ("CSNeutral(x,g) = 行业 + 规模两步 FWL 残差化（x 对行业哑变量与 ln($circ_mv) 回归取残差）", "隐式加载 $circ_mv（extra_fields，表达式文本里看不到）；规模口径固定流通市值，未提供 $total_mv 兄弟算子。"),
+    "CSGroupRank": ("CSGroupRank(x,g) = 组内百分位名次（pct=True，并列取平均）", "并列按段处理（lexsort 后按并列段取平均名次），与逐组 rank 逐点一致；组内单成员 → NaN。"),
+    "CSGroupDemean": ("CSGroupDemean(x,g) = x − 组内均值", "保留量纲；「只行业中性」就直接用它（CSGroupDemean(x,$sw_l1)），不必新增算子。"),
+    "CSGroupZScore": ("CSGroupZScore(x,g) = (x − 组内均值) / 组内样本标准差(ddof=1)", "组内 std≤0（含单成员组）→ NaN；与逐组数学定义一致，bincount 向量化实现。"),
+    "CSGroupBackfill": ("CSGroupBackfill(x,g) = 用当日同组中位数回填缺失", "只补 NaN、不覆盖有效值；组码缺失的行保持 NaN。"),
+    # ── 交易层 ──
+    "Hump": ("Hump(x,th) = x[t] 若 |x[t] − 保留值| ≥ th·|保留值|，否则沿用保留值", "th∈(0,1]；抑噪、压换手用，与输入高度共线、横截面 IC 增量≈0，只在交易层用，不进采样池，不参与 IC/IR 统计。"),
+}
+
+
+def _apply_docs(specs: Iterable[OperatorSpec]) -> tuple[OperatorSpec, ...]:
+    """把 _OPERATOR_DOCS 的说明注入规格。
+
+    入参: specs 为 _build_base_specs() 的产物。
+    出参: 每个 name 命中说明的规格副本（dataclass 不可变，用 replace 生成）。
+    边界: 未登记说明的算子保持空字符串，由测试捕获，不在此处抛错。
+    """
+    out = []
+    for spec in specs:
+        formula, note = _OPERATOR_DOCS.get(spec.name, ("", ""))
+        out.append(spec if not formula and not note else replace(spec, formula=formula, note=note))
+    return tuple(out)
+
+
+_BASE_SPECS = _apply_docs(_build_base_specs())
 _REGISTRY: dict[str, OperatorSpec] = {spec.name: spec for spec in _BASE_SPECS}
 _CUSTOM_EVALUATORS: dict[str, Callable[[Any, Any, Any], Any]] = {}
 
@@ -528,6 +637,30 @@ _CUSTOM_EVALUATORS: dict[str, Callable[[Any, Any, Any], Any]] = {}
 def get_operator_spec(name: str) -> Optional[OperatorSpec]:
     """按名称查询算子规格；未登记返回 None。"""
     return _REGISTRY.get(str(name))
+
+
+def describe_operator(name: str) -> Optional[dict]:
+    """返回单个算子的可读说明（公式、口径与能力标签）；未登记返回 None。
+
+    入参: name 为权威算子名（大小写敏感，解析层已折叠）。
+    出参: {name, category, args, formula, note, generator_group, qlib_supported,
+           duckdb_support, complexity_cost}，供报告、CLI 与前端直接渲染。
+    边界: 只做字典转换，不读数据、不做校验；说明缺失时 formula/note 为空字符串。
+    """
+    spec = _REGISTRY.get(str(name))
+    if spec is None:
+        return None
+    return {
+        "name": spec.name,
+        "category": spec.category,
+        "args": list(spec.arg_types),
+        "formula": spec.formula,
+        "note": spec.note,
+        "generator_group": spec.generator_group,
+        "qlib_supported": spec.qlib_supported,
+        "duckdb_support": spec.duckdb_support,
+        "complexity_cost": spec.complexity_cost,
+    }
 
 
 def list_operator_specs() -> tuple[OperatorSpec, ...]:
