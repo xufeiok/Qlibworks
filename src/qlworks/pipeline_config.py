@@ -212,6 +212,14 @@ class ResearchProtocol:
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
+# ==================== A 股现货原始费率（单一真源） ====================
+# 回测端（backtrader AShareCommission + slippage）与研究端成本模型共用这一组原始费率，
+# 禁止在脚本里重复硬编码；需要临时调整时统一走 .env 覆盖 qlworks.config 的同名常量。
+A_SHARE_STAMP_DUTY = 0.0005   # 印花税：卖出单向
+A_SHARE_COMMISSION = 0.0003   # 券商佣金：买卖双向
+A_SHARE_SLIPPAGE = 0.001      # 滑点：单边比例（相对成交价）
+
+
 @dataclass(frozen=True)
 class TransactionCostModel:
     """统一的单腿往返交易成本模型。
@@ -285,6 +293,34 @@ class TransactionCostModel:
         """
         t = max(float(turnover or 0.0), 0.0)
         return 2.0 * t * self.round_trip_per_leg_bps / 10000.0
+
+    @classmethod
+    def from_a_share_rates(
+        cls,
+        stamp_duty: float = A_SHARE_STAMP_DUTY,
+        commission: float = A_SHARE_COMMISSION,
+        slippage: float = A_SHARE_SLIPPAGE,
+    ) -> "TransactionCostModel":
+        """用 A 股现货原始费率（印花税/佣金/滑点）构造单腿往返成本模型。
+
+        入参:
+            stamp_duty: 印花税率，卖出单向。
+            commission: 佣金率，买卖双向。
+            slippage: 滑点比例，买卖各付一次。
+        出参:
+            单腿往返成本模型；entry_bps = (佣金+滑点)*1e4，exit_bps = (佣金+印花税+滑点)*1e4。
+        边界:
+            默认参数（万5 + 万3 + 千1）对应单腿往返 31bp，与回测端 backtrader 口径完全一致；
+            非法费率由 __post_init__ 抛 ValueError。
+        异常:
+            费率非数值/负数/非有限时由 __post_init__ 抛出 ValueError。
+        注意:
+            冲击成本在此方法中置 0，多头实盘口径不使用 extra impact_bps；
+            研究端多空口径继续用默认 DEFAULT_COST_MODEL（25bp）。
+        """
+        entry = (float(commission) + float(slippage)) * 10000.0
+        exit_ = (float(commission) + float(stamp_duty) + float(slippage)) * 10000.0
+        return cls(entry_bps=entry, exit_bps=exit_, impact_bps=0.0)
 
     def long_only_cost_rate(self, buy_turnover: float, sell_turnover: float) -> float:
         """计算可实施多头组合的买入与卖出成本率。

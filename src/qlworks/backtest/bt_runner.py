@@ -29,7 +29,7 @@ if bt_superplot_dir:
 
 import backtrader as bt
 
-from qlworks.config import STAMP_DUTY, COMMISSION as CFG_COMMISSION
+from qlworks.config import STAMP_DUTY, COMMISSION as CFG_COMMISSION, SLIPPAGE as CFG_SLIPPAGE
 
 try:
     from backtrader.analyzers import SuperPlot
@@ -362,7 +362,7 @@ def run_qlib_backtrader(
     initial_cash=100000.0,
     commission=CFG_COMMISSION,
     stamp_duty=STAMP_DUTY,
-    set_slippage_perc=0.001,
+    set_slippage_perc=CFG_SLIPPAGE,
     server_url='http://localhost:5888/api/backtest/upload',
     timeframe_label='1d',
     output_dir='./bt_output',

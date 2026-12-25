@@ -2,6 +2,10 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from qlworks.pipeline_config import (
+    A_SHARE_STAMP_DUTY, A_SHARE_COMMISSION, A_SHARE_SLIPPAGE,
+)
+
 try:
     from dotenv import load_dotenv
     _p = Path(__file__).resolve().parents[2] / '.env'
@@ -126,6 +130,9 @@ FINANCIAL_DATE_COLUMNS = {
 ADJUSTED_PRICE_TYPE = os.environ.get('ADJUSTED_PRICE_TYPE', 'qfq')
 
 # ==================== 交易费率配置 ====================
-STAMP_DUTY = float(os.environ.get('STAMP_DUTY', '0.0005'))  # 印花税（卖出单向），当前 A 股万5
-COMMISSION = float(os.environ.get('COMMISSION', '0.0003'))  # 券商佣金（双向），默认万3
+# 默认值统一派生自 qlworks.pipeline_config 的 A 股原始费率（单一真源），
+# 可用 .env 的 STAMP_DUTY/COMMISSION/SLIPPAGE 覆盖；禁止在脚本内重复硬编码。
+STAMP_DUTY = float(os.environ.get('STAMP_DUTY', A_SHARE_STAMP_DUTY))    # 印花税（卖出单向）
+COMMISSION = float(os.environ.get('COMMISSION', A_SHARE_COMMISSION))    # 券商佣金（双向）
+SLIPPAGE = float(os.environ.get('SLIPPAGE', A_SHARE_SLIPPAGE))          # 滑点（单边比例）
 

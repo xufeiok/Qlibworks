@@ -18,7 +18,7 @@ from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy import EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
 from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
-from qlworks.config import STAMP_DUTY as CFG_STAMP_DUTY, COMMISSION as CFG_COMMISSION
+from qlworks.config import STAMP_DUTY as CFG_STAMP_DUTY, COMMISSION as CFG_COMMISSION, SLIPPAGE as CFG_SLIPPAGE
 from qlworks.live.tree_strategy import get_live_strategy_config
 
 # ==============================================================================
@@ -31,7 +31,7 @@ INITIAL_CASH = 1000000.0                  # 初始资金
 # 避免回测端硬编码与挖掘/准入端费率口径分裂
 STAMP_DUTY = CFG_STAMP_DUTY               # 印花税（卖出单向），当前 A 股万5
 COMMISSION = CFG_COMMISSION               # 券商佣金（双向），当前 A 股万3
-SLIPPAGE = 0.001                          # 滑点比率（0.1%，买卖双向）
+SLIPPAGE = CFG_SLIPPAGE                   # 滑点比率（单边，买卖各付一次）
 STRATEGY_CLASS = EnhancedQlibStrategy     # 回测策略类（内置风控+选股逻辑）
 
 # — 过滤开关 —
