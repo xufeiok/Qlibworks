@@ -449,6 +449,18 @@ FUNC_ALIASES = {
     # 规模中性折叠到显式口径算子 CSSizeNeutral（第二个参数自己写市值字段）。
     "SizeNeutral": "CSSizeNeutral", "SizeNeutralize": "CSSizeNeutral",
     "CSNeutralSize": "CSSizeNeutral",
+    # [2026-12-26] 研报/通达信历史写法的时序算子异名：语义与权威算子逐点等价，
+    # 只做名字折叠，不改任何计算口径。
+    #   Ts_Max/Ts_Min/Ts_Rank = qlib 滚动 Max/Min/Rank（窗口内百分位名次）
+    #   MA(X,N)               = 通达信算术均值，等价 Mean
+    #   SMEAN(X,N,M)          = 递归 SMA，等价 Sma（GTJA Alpha22 等原式用法）
+    # 刻意不收 HIGHDAY/LOWDAY（IdxMax/IdxMin 返回"距窗口起点位置+1"，
+    # 而研报 HIGHDAY 是"距今天数"，两者差一个反向，直接折叠会静默改变语义）
+    # 也不收 SUMAC/REGBETA（前者无累加算子、后者原式缺窗口参数）。
+    "Ts_Max": "Max", "Ts_Min": "Min", "Ts_Rank": "Rank",
+    "MA": "Mean", "SMEAN": "Sma",
+    # 刻意不收 PROD：研报 PROD(X,N) 是"窗口内连乘"，与既有乘算族 Product 无窗口语义不同，
+    # 折叠会让 arity 直接错位；需要时另立滚动乘积算子。
     # 刻意不再收录 "Neutralize"：行业/规模/联合三种语义都可能，静默选一个就是
     # 猜口径；留给校验层报"未登记算子"，让调用方写清 CSGroupDemean 或 CSSizeNeutral。
 }
@@ -2311,6 +2323,11 @@ def _eval_impl(node: Node, panel: Panel, memo: Optional[SubtreeCache] = None) ->
         return _hump(_eval(args[0], panel, memo), float(args[1].const))
 
     if op in TS_WINDOW_OPS:
+        if len(args) < 2:
+            # 单参 Rank(x) 是研报"截面排名"的写法，而这里 Rank 是滚动排名；
+            # 以前直接 args[1] 触发 IndexError，错误信息看不出根因，现明确指向 CSRank。
+            hint = "；截面排名请改用 CSRank(x)" if op == "Rank" else ""
+            raise ValueError(f"{op} 需要 (x, 窗口) 两个参数{hint}")
         x = _eval(args[0], panel, memo)
         if args[1].const is None:
             raise ValueError(f"{op} 的窗口参数必须解析为常量")
