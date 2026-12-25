@@ -65,6 +65,8 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
 | 回测 | `python scripts/backtest/tree.py`（另有 `linear.py` / `icir` / `ensemble`） | Qlib Backtest |
 | 实盘目标 | `python scripts/live/generate_tree_targets.py` | 生成每日目标持仓 |
 
+> 挖掘端准入门的默认口径、实测判据与开关规范见 `docs/多重检验门口径说明.md`（默认 `--multiplicity-gate none`，不切 `bhy`）。
+
 ## 入池因子清单的三种投影（职责分离）
 
 | 文件 | 内容 | 用途 |
