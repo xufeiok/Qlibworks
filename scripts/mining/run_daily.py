@@ -383,10 +383,17 @@ def main(argv=None) -> int:
     ap.add_argument("--budget", type=int, default=3000, help="快筛试次预算（默认 3000）")
     ap.add_argument("--family", default="auto", help="快筛家族（auto/quality/value/...）")
     ap.add_argument("--seed", type=int, default=0, help="随机种子；0=按日期 YYYYMMDD 派生")
-    ap.add_argument("--revive-deferred", type=int, default=20, help="从 deferred 池复活的条数")
+    ap.add_argument("--revive-deferred", type=int, default=0,
+                    help="从 deferred 池复活的条数（默认 0：实测 40 条 momentum 复活样本"
+                         "alpha 放行率为 0，见 docs/deferred审计_20261225.md 第八节）")
     ap.add_argument("--promote-limit", type=int, default=None,
                     help=f"深评队列本批条数（默认 {DEFAULT_PROMOTE_LIMIT}；每条约 5-10 分钟；"
                          "显式传入时忽略 --adaptive-promote）")
+    ap.add_argument("--quota", type=int, default=None,
+                    help="快筛 alpha 放行条数；缺省与深评吞吐联动派生为 "
+                         "max(1, promote_limit - risk_quota)，避免每日放行多于每日消化")
+    ap.add_argument("--risk-quota", type=int, default=2,
+                    help="risk 家族单独放行条数（不占 alpha 名额，默认 2）")
     ap.add_argument("--adaptive-promote", action="store_true",
                     help="按深评积压深度自适应放大批量：deferred>=阈值或 computed>=阈值时"
                          "在 12~20 条之间取值（未达阈值仍用默认 6）")
@@ -443,8 +450,23 @@ def main(argv=None) -> int:
         "reason": promote_limit_reason,
         "adaptive": bool(args.adaptive_promote and args.promote_limit is None),
     }
+    # [P0-2] 配额与吞吐联动：快筛放行数不得超过当日深评条数，否则 to_warehouse 队列
+    # 结构性堆积（历史曾积压 126 条而 computed 仅 21 条）。alpha 填满剩余名额，risk 独立。
+    risk_quota = max(0, int(args.risk_quota))
+    alpha_quota = (int(args.quota) if args.quota is not None
+                   else max(1, int(promote_limit) - risk_quota))
+    report["quota_plan"] = {
+        "alpha": alpha_quota, "risk": risk_quota,
+        "source": "explicit" if args.quota is not None else "derived_from_promote_limit",
+        "promote_limit": int(promote_limit),
+    }
+    if alpha_quota + risk_quota > int(promote_limit):
+        print(f"[配额提示] alpha {alpha_quota} + risk {risk_quota} 超过深评吞吐 "
+              f"{promote_limit}，积压会增长（显式传入的 quota 优先，不做静默下调）",
+              flush=True)
     print(f"=== run_daily {day}  seed={seed}  budget={args.budget}  "
-          f"promote_limit={promote_limit} admit={args.admit} ===", flush=True)
+          f"promote_limit={promote_limit} quota={alpha_quota}+{risk_quota} "
+          f"admit={args.admit} ===", flush=True)
     if args.adaptive_promote or args.promote_limit is not None:
         print(f"[深评批量] {promote_limit_reason}", flush=True)
     try:
@@ -479,7 +501,8 @@ def main(argv=None) -> int:
             print("[1/4] 快筛挖掘 ...", flush=True)
             cmd = [PY, str(ROOT / "scripts" / "mining" / "mine_factors.py"),
                    "--budget", str(args.budget), "--seed", str(seed),
-                   "--family", args.family, "--revive-deferred", str(args.revive_deferred)]
+                   "--family", args.family, "--revive-deferred", str(args.revive_deferred),
+                   "--quota", str(alpha_quota), "--risk-quota", str(risk_quota)]
             if getattr(args, "enable_cross_section", False):
                 cmd.append("--enable-cross-section")
             rc = _tee_run(cmd, run_dir / "mine.log", env)
