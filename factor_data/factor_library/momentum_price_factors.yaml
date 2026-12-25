@@ -4660,16 +4660,16 @@ factors:
 - name: Alpha9
   category: 量价形态
   expression:
-    qlib: "Sma((($high+$low)/2-(Ref($high,1)+Ref($low,1)))/($high-$low)/$volume,7,2)"
+    qlib: "Sma((($high+$low)/2-(Ref($high,1)+Ref($low,1))/2)*($high-$low)/$volume,7,2)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(high, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(LAG(low, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f2 FROM s1),
-      s3 AS (SELECT *, CAST((((((high + low) / NULLIF(2, 0)) - (f1 + f2)) / NULLIF((high - low), 0)) / NULLIF(volume, 0)) AS DOUBLE) AS f3 FROM s2),
+      s3 AS (SELECT *, CAST((((high + low) / NULLIF(2, 0) - (f1 + f2) / NULLIF(2, 0)) * (high - low)) / NULLIF(volume, 0) AS DOUBLE) AS f3 FROM s2),
       s4 AS (SELECT *, CAST(((2.0 / 7) * list_sum(list_transform(list_filter(list(f3) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 41 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * POWER(1.0 - 2.0 / 7, COUNT(f3) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 41 PRECEDING AND CURRENT ROW) - 1 - i)))) AS DOUBLE) AS f4 FROM s3)
       SELECT ts_code, trade_date, CAST(f4 AS DOUBLE) AS value
       FROM s4
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\nSMA(((HIGH+LOW)/2-(DELAY(HIGH,1)+DELAY(LOW,1))/*(HIGH-LOW)/VOLUME,7，2)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha9 因子。具体业务含义参考原始研报公式解析。"
+  meaning: "【原始公式】\nSMA(((HIGH+LOW)/2-(DELAY(HIGH,1)+DELAY(LOW,1))/2)*(HIGH-LOW)/VOLUME,7,2)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha9 因子。历史导入版把乘号写成除号且 DELAY 项漏除 2，2026-12-25 已按研报原式修正。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
 - name: Alpha10
@@ -5593,16 +5593,20 @@ factors:
 - name: Alpha101
   category: 量价形态
   expression:
-    qlib: "((Rank(Corr($close,Sum(Mean($volume,30),37),15))))"
+    qlib: "((CSRank(Corr($close,Sum(Mean($volume,30),37),15)) < CSRank(Corr(CSRank($high*0.1+$vwap*0.9),CSRank($volume),11))) * -1)"
     duckdb: |-
-      WITH s1 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
+      WITH s1 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1,
+                         CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (high * 0.1 + vwap * 0.9)) AS DOUBLE) AS c1,
+                         CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS c2 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 36 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
-      s3 AS (SELECT *, CAST(CORR(close, f2) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 14 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2),
-      s4 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f3) AS DOUBLE) AS f4 FROM s3)
-      SELECT ts_code, trade_date, CAST(f4 AS DOUBLE) AS value
+      s3 AS (SELECT *, CAST(CORR(close, f2) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 14 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3,
+                     CAST(CORR(c1, c2) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 10 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f4 FROM s2),
+      s4 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f3) AS DOUBLE) AS r1,
+                     CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f4) AS DOUBLE) AS r2 FROM s3)
+      SELECT ts_code, trade_date, CAST(CASE WHEN (f3 IS NOT NULL AND f4 IS NOT NULL AND r1 < r2) THEN -1.0 ELSE 0.0 END AS DOUBLE) AS value
       FROM s4
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\n((RANK(CORR(CLOSE,SUM(MEAN(VOLUME,30),37),15))\\\n\n【核心含义】\n国泰君安191因子体系中的 Alpha101 因子。具体业务含义参考原始研报公式解析。"
+  meaning: "【原始公式】\n((RANK(CORR(CLOSE,SUM(MEAN(VOLUME,30),37),15)) < RANK(CORR(RANK(((HIGH * 0.1) + (VWAP * 0.9))),RANK(VOLUME),11))) * -1)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha101 因子。历史导入版只保留了前半截 RANK(CORR(...))，比较项与 *-1 整体丢失（退化为单调量），2026-12-25 已按原式补全：qlib 段用 CSRank 表达研报的截面 RANK，duckdb 段用 RANK() OVER (PARTITION BY trade_date) 实现。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
 - name: Alpha102
@@ -5900,18 +5904,20 @@ factors:
 - name: Alpha123
   category: 量价形态
   expression:
-    qlib: "((Rank(Corr(Sum((($high+$low)/2),20),Sum(Mean($volume,60),20),9))))"
+    qlib: "((CSRank(Corr(Sum((($high+$low)/2),20),Sum(Mean($volume,60),20),9)) < CSRank(Corr($low,$volume,6))) * -1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((high + low) / NULLIF(2, 0)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
       s3 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2),
       s4 AS (SELECT *, CAST(SUM(f3) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f4 FROM s3),
-      s5 AS (SELECT *, CAST(CORR(f2, f4) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f5 FROM s4),
-      s6 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f5) AS DOUBLE) AS f6 FROM s5)
-      SELECT ts_code, trade_date, CAST(f6 AS DOUBLE) AS value
+      s5 AS (SELECT *, CAST(CORR(f2, f4) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f5,
+                     CAST(CORR(low, volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f6 FROM s4),
+      s6 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f5) AS DOUBLE) AS r1,
+                     CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f6) AS DOUBLE) AS r2 FROM s5)
+      SELECT ts_code, trade_date, CAST(CASE WHEN (f3 IS NOT NULL AND f4 IS NOT NULL AND r1 < r2) THEN -1.0 ELSE 0.0 END AS DOUBLE) AS value
       FROM s6
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\n((RANK(CORR(SUM(((HIGH+LOW)/2),20),SUM(MEAN(VOLUME,60),20),9))\\\n\n【核心含义】\n国泰君安191因子体系中的 Alpha123 因子。具体业务含义参考原始研报公式解析。"
+  meaning: "【原始公式】\n((RANK(CORR(SUM(((HIGH + LOW) / 2), 20), SUM(MEAN(VOLUME,60), 20), 9))<RANK(CORR(LOW, VOLUME,6))) * -1)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha123 因子。历史导入版只保留了前半截 RANK(CORR(...))，比较项与 *-1 整体丢失，2026-12-25 已按原式补全：qlib 段用 CSRank 表达研报的截面 RANK，duckdb 段用 RANK() OVER (PARTITION BY trade_date) 实现。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
 - name: Alpha124
@@ -6342,7 +6348,7 @@ factors:
 - name: Alpha159
   category: 量价形态
   expression:
-    qlib: "(($close-Sum(Min($low,Ref($close,1)),6))/Sum(Max(HGIH,Ref($close,1))-Min($low,Ref($close,1)),6)*12*24+($close-Sum(Min($low,Ref($close,1)),12))/Sum(Max(HGIH,Ref($close,1))-Min($low,Ref(CL OSE,1)),12)*6*24+($close-Sum(Min($low,Ref($close,1)),24))/Sum(Max(HGIH,Ref($close,1))-Min($low,D ELAY($close,1)),24)*6*24)*100/(6*12+6*24+12*24)"
+    qlib: "(($close-Sum(Less($low,Ref($close,1)),6))/Sum(Greater($high,Ref($close,1))-Less($low,Ref($close,1)),6)*12*24+($close-Sum(Less($low,Ref($close,1)),12))/Sum(Greater($high,Ref($close,1))-Less($low,Ref($close,1)),12)*6*24+($close-Sum(Less($low,Ref($close,1)),24))/Sum(Greater($high,Ref($close,1))-Less($low,Ref($close,1)),24)*6*24)*100/(6*12+6*24+12*24)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(close, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(LEAST(low, f1) AS DOUBLE) AS f2 FROM s1),
@@ -6361,7 +6367,7 @@ factors:
       SELECT ts_code, trade_date, CAST(((((((((close - f3) / NULLIF(f5, 0)) * 12) * 24) + ((((close - f7) / NULLIF(f9, 0)) * 6) * 24)) + ((((close - f11) / NULLIF(f14, 0)) * 6) * 24)) * 100) / NULLIF((((6 * 12) + (6 * 24)) + (12 * 24)), 0)) AS DOUBLE) AS value
       FROM s14
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\n((CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),6))/SUM(MAX(HGIH,DELAY(CLOSE,1))-MIN(LOW,DELAY(CLOSE,1)),6)*12*24+(CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),12))/SUM(MAX(HGIH,DELAY(CLOSE,1))-MIN(LOW,DELAY(CL OSE,1)),12)*6*24+(CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),24))/SUM(MAX(HGIH,DELAY(CLOSE,1))-MIN(LOW,D ELAY(CLOSE,1)),24)*6*24)*100/(6*12+6*24+12*24)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha159 因子。具体业务含义参考原始研报公式解析。"
+  meaning: "【原始公式】\n((CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),6))/SUM(MAX(HIGH,DELAY(CLOSE,1))-MIN(LOW,DELAY(CLOSE,1)),6)*12*24+(CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),12))/SUM(MAX(HIGH,DELAY(CLOSE,1))-MIN(LOW,DELAY(CLOSE,1)),12)*6*24+(CLOSE-SUM(MIN(LOW,DELAY(CLOSE,1)),24))/SUM(MAX(HIGH,DELAY(CLOSE,1))-MIN(LOW,DELAY(CLOSE,1)),24)*6*24)*100/(6*12+6*24+12*24)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha159 因子。研报原文含 HGIH 笔误（应为 HIGH，与同式其它位置一致），历史导入版原样保留 HGIH 并夹带被拆碎的 Ref(CL OSE,1)/D ELAY(...) 脏串，表达式无法解析；2026-12-25 已统一改为 $high 并清理脏串，duckdb 段口径本就正确未改动。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
 - name: Alpha160
@@ -6772,12 +6778,12 @@ factors:
 - name: Alpha190
   category: 量价形态
   expression:
-    qlib: "(公式有部分缺失 有调整)\nLog((Count($close/Ref($close)-1>(($close/Ref($close,19))^(1/20)-1),20)-1)(SUMIF((($close/Ref($close)-1-($close/Ref($close,19))^(1/20)-1))^2,20,$close/Ref($close)-1<($close/Ref($close,19))^(1/20)-1))/((Count(($close/Ref($close)-1<($close/Ref($close,19))^(1/20)-1),20))(SUMIF(($close/Ref($close)-1-(($close/Ref($close,19))^(1/20)-1))^2,20,$close/Ref($close)-1>($close/Ref($close,19))^(1/20)-1))))\nLog((Count($close/Ref($close,1)-1>(($close/Ref($close,19))^(1/20)-1),20)-1)(SUMIF((($close/Ref($close,1)-1-($close/Ref($close,19))^(1/20)-1))^2,20,$close/Ref($close,1)-1<($close/Ref($close,19))^(1/20)-1))/((Count(($close/Ref($close,1)-1<($close/Ref($close,19))^(1/20)-1),20))(SUMIF(($close/Ref($close,1)-1-(($close/Ref($close,19))^(1/20)-1))^2,20,$close/Ref($close,1)-1>($close/Ref($close,19))^(1/20)-1))))"
+    qlib: "Log((Count($close/Ref($close,1)-1>(Pow($close/Ref($close,19),1/20)-1),20)-1)*SumIf(Pow(($close/Ref($close,1)-1)-(Pow($close/Ref($close,19),1/20)-1),2),20,$close/Ref($close,1)-1<(Pow($close/Ref($close,19),1/20)-1))/(Count($close/Ref($close,1)-1<(Pow($close/Ref($close,19),1/20)-1),20)*SumIf(Pow(($close/Ref($close,1)-1)-(Pow($close/Ref($close,19),1/20)-1),2),20,$close/Ref($close,1)-1>(Pow($close/Ref($close,19),1/20)-1))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(close, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(LAG(close, 19) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f2 FROM s1),
       s3 AS (SELECT *, CAST(COUNT(*) FILTER (WHERE (((close / NULLIF(f1, 0)) - 1) > (POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0))) - 1))) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f3 FROM s2),
-      s4 AS (SELECT *, CAST(POWER(((((close / NULLIF(f1, 0)) - 1) - POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0)))) - 1), 2) AS DOUBLE) AS f4 FROM s3),
+      s4 AS (SELECT *, CAST(POWER((((close / NULLIF(f1, 0)) - 1) - (POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0))) - 1)), 2) AS DOUBLE) AS f4 FROM s3),
       s5 AS (SELECT *, CAST(SUM(f4) FILTER (WHERE (((close / NULLIF(f1, 0)) - 1) < (POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0))) - 1))) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f5 FROM s4),
       s6 AS (SELECT *, CAST(COUNT(*) FILTER (WHERE (((close / NULLIF(f1, 0)) - 1) < (POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0))) - 1))) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f6 FROM s5),
       s7 AS (SELECT *, CAST(POWER((((close / NULLIF(f1, 0)) - 1) - (POWER((close / NULLIF(f2, 0)), (1 / NULLIF(20, 0))) - 1)), 2) AS DOUBLE) AS f7 FROM s6),
@@ -6785,6 +6791,6 @@ factors:
       SELECT ts_code, trade_date, CAST(LN(NULLIF((((f3 - 1) * f5) / NULLIF((f6 * f8), 0)), 0)) AS DOUBLE) AS value
       FROM s8
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\n（公式有部分缺失 有调整）\n原公式:\nLOG((COUNT(CLOSE/DELAY(CLOSE)-1>((CLOSE/DELAY(CLOSE,19))^(1/20)-1),20)-1)(SUMIF(((CLOSE/DELAY(CLOSE)-1-(CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1))/((COUNT((CLOSE/DELAY(CLOSE)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1),20))(SUMIF((CLOSE/DELAY(CLOSE)-1-((CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE)-1>(CLOSE/DELAY(CLOSE,19))^(1/20)-1))))\n修改后公式: \nLOG((COUNT(CLOSE/DELAY(CLOSE,1)-1>((CLOSE/DELAY(CLOSE,19))^(1/20)-1),20)-1)(SUMIF(((CLOSE/DELAY(CLOSE,1)-1-(CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE,1)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1))/((COUNT((CLOSE/DELAY(CLOSE,1)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1),20))(SUMIF((CLOSE/DELAY(CLOSE,1)-1-((CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE,1)-1>(CLOSE/DELAY(CLOSE,19))^(1/20)-1))))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha190 因子。具体业务含义参考原始研报公式解析。"
+  meaning: "【原始公式】\nLOG((COUNT(CLOSE/DELAY(CLOSE)-1>((CLOSE/DELAY(CLOSE,19))^(1/20)-1),20)-1)(SUMIF(((CLOSE/DELAY(CLOSE)-1-(CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1))/((COUNT((CLOSE/DELAY(CLOSE)-1<(CLOSE/DELAY(CLOSE,19))^(1/20)-1),20))(SUMIF((CLOSE/DELAY(CLOSE)-1-((CLOSE/DELAY(CLOSE,19))^(1/20)-1))^2,20,CLOSE/DELAY(CLOSE)-1>(CLOSE/DELAY(CLOSE,19))^(1/20)-1))))\n（研报书写省略了乘号，DELAY(CLOSE) 按 DELAY(CLOSE,1) 处理）\n\n【核心含义】\n国泰君安191因子体系中的 Alpha190 因子。历史导入版在表达式里混入了中文说明、重复两条公式且 Ref($close) 缺窗口，表达式无法解析；duckdb 段第四个 SUMIF 的被加项误写成 (ret - pow) - 1（应为 ret - (pow - 1)，即与原式差 1）。2026-12-25 已按原式重写 qlib 段并修正 duckdb 段的 ±1 偏差。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
