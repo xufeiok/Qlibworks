@@ -1,3 +1,14 @@
+"""
+[legacy 实验入口，非生产链路] train_tree.py
+
+生产训练入口只有两个（见 docs/训练入口说明.md）：
+- scripts/training/train_tree-doubao.py    → live 策略档案 tree（score_tree.csv）
+- scripts/training/train_from_selected.py  → live 策略档案 selected（score_tree_selected.csv）
+
+本脚本是早期「LOCAL_CONFIG + configs/tree_2025.yaml」驱动的实验版本，仅供配置对比实验与
+单元测试（tests/test_models/test_train_tree_config.py）使用，不产出实盘用的 score 文件；
+其产物不被 scripts/live/generate_tree_targets.py 读取。禁止把它接回实盘链路。
+"""
 import os
 import sys
 import warnings

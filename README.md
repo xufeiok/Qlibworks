@@ -57,7 +57,9 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
 |---|---|---|
 | 数据同步 | `python -m scripts.data.sync auto` | ClickHouse → Qlib 内核数据 |
 | 因子筛选 / 深评 / 准入 | `python scripts/training/factor_screen.py [--deep-eval] [--admit]` | 唯一评测入口，家族配置驱动 |
-| 树模型训练 | `python scripts/training/train_tree-doubao.py` | LGB + XGB + CatBoost 集成 |
+| 树模型训练（tree 档案） | `python scripts/training/train_tree-doubao.py` | LGB + XGB + CatBoost 集成，产出 `score_tree.csv`，实盘 tree 档案唯一入口 |
+| 精选模型训练（selected 档案） | `python scripts/training/train_from_selected.py` | 产出 `score_tree_selected.csv`，实盘 selected 档案唯一入口 |
+| 配置驱动实验（非实盘） | `python scripts/training/train_tree.py` | legacy 实验入口，只吃 `configs/tree_2025.yaml`，产物不进实盘，详见 `docs/训练入口说明.md` |
 | 线性训练 | `python scripts/training/train_linear.py` / `train_icir.py` | ICIR 加权线性 |
 | 批量评测 | `python scripts/evaluation/batch_eval_4.py` | 多因子批量驱动 |
 | 回测 | `python scripts/backtest/tree.py`（另有 `linear.py` / `icir` / `ensemble`） | Qlib Backtest |
