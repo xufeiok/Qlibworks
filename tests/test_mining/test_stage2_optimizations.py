@@ -63,8 +63,8 @@ def test_gate_short_board_boundaries():
     """最短板比率：正常取最小倍数，错误节点与缺失 DSR 返回 -inf。"""
     spec = EA.FairABSpec()
     raw_ok = {"ic": 0.06, "icir": 0.50, "dsr": 0.75, "dsr_valid": True, "error": None}
-    # |IC| 相对 min_ic=0.02 为 3 倍，|ICIR| 相对 0.20 为 2.5 倍，DSR 相对 0.50 为 1.5 倍
-    assert EA._gate_short_board(raw_ok, spec) == pytest.approx(1.5)
+    # |IC| 相对 min_ic=0.02 为 3 倍，|ICIR| 相对 0.20 为 2.5 倍；DSR 只作硬底线不进 min
+    assert EA._gate_short_board(raw_ok, spec) == pytest.approx(2.5)
     assert math.isinf(EA._gate_short_board({"error": "boom"}, spec))
     assert EA._gate_short_board(raw_ok, spec) < math.inf
     assert math.isinf(
@@ -138,3 +138,65 @@ def test_select_gp_nodes_falls_back_to_crowding():
     }
     nodes = EA._select_gp_nodes(result, 2, spec)
     assert len(nodes) == 2
+
+
+def _deep_rec(fingerprint, ic, icir, dsr, net=0.02, error=None):
+    """构造一条深评记录，供准入裁决测试使用。"""
+    return {
+        "fingerprint": fingerprint,
+        "ic": ic,
+        "icir": icir,
+        "dsr": dsr,
+        "dsr_valid": dsr is not None,
+        "net_marginal": net,
+        "error": error,
+    }
+
+
+def test_apply_admission_absolute_matches_legacy():
+    """absolute 口径与旧逻辑一致：四条绝对阈值全过才准入。"""
+    spec = EA.FairABSpec()
+    recs = EA._mark_deep_records([
+        _deep_rec("a", 0.06, 0.50, 0.75),
+        _deep_rec("b", 0.019, 0.50, 0.75),
+        _deep_rec("c", 0.06, 0.50, 0.40),
+        _deep_rec("d", 0.06, 0.50, 0.75, net=0.0),
+    ], spec)
+    admitted = EA._apply_admission(recs, spec)
+    assert admitted == ["a"]
+
+
+def test_apply_admission_quantile_takes_top_slice():
+    """quantile 口径按最短板比率取前 ceil(q*n) 条，且必须过可交易底线。"""
+    spec = EA.FairABSpec(admission_mode="quantile", admission_quantile=0.5)
+    recs = EA._mark_deep_records([
+        _deep_rec("strong", 0.10, 0.60, 0.90),
+        _deep_rec("mid", 0.04, 0.30, 0.60),
+        _deep_rec("weak", 0.021, 0.21, 0.51),
+        _deep_rec("untradable", 0.10, 0.60, 0.90, net=-0.01),
+    ], spec)
+    admitted = EA._apply_admission(recs, spec)
+    # 4 条记录 q=0.5 取 2 条：untradable 被可交易底线剔除，故准入 strong + mid
+    assert admitted == ["strong", "mid"]
+    assert all(rec["admitted"] == (rec["fingerprint"] in admitted) for rec in recs)
+
+
+def test_apply_admission_quantile_is_stricter_than_absolute():
+    """同一批记录下，quantile 准入数不超过 absolute，体现"门不再形同虚设"。"""
+    raw = [_deep_rec(f"f{i}", 0.05 + 0.001 * i, 0.30 + 0.01 * i, 0.60) for i in range(10)]
+    spec_abs = EA.FairABSpec()
+    spec_q = EA.FairABSpec(admission_mode="quantile", admission_quantile=0.10)
+    rec_abs = EA._mark_deep_records(raw, spec_abs)
+    rec_q = EA._mark_deep_records(raw, spec_q)
+    n_abs = len(EA._apply_admission(rec_abs, spec_abs))
+    n_q = len(EA._apply_admission(rec_q, spec_q))
+    assert n_abs == 10
+    assert n_q == 1
+
+
+def test_fair_ab_spec_rejects_bad_admission():
+    """非法准入口径/分位必须 fail-closed。"""
+    with pytest.raises(ValueError):
+        EA.FairABSpec(admission_mode="percentile")
+    with pytest.raises(ValueError):
+        EA.FairABSpec(admission_quantile=0.0)

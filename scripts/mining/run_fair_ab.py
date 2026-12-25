@@ -325,6 +325,18 @@ def main(argv=None) -> int:
     parser.add_argument("--population-size", type=int, default=8)
     parser.add_argument("--cost-bps", type=float, default=25.0)
     parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument(
+        "--admission-mode",
+        choices=("absolute", "quantile"),
+        default="absolute",
+        help="准入裁决口径：absolute=逐条过绝对阈值；quantile=过可交易底线后按最短板比率取分位",
+    )
+    parser.add_argument(
+        "--admission-quantile",
+        type=float,
+        default=0.10,
+        help="--admission-mode quantile 的分位比例（0~1]，每批深评按此比例准入",
+    )
     parser.add_argument("--output", required=True, help="JSON 报告输出路径")
     args = parser.parse_args(argv)
     if not args.demo and not args.lite_panel:
@@ -372,6 +384,8 @@ def main(argv=None) -> int:
             top_k=args.top_k,
             max_generations=args.max_generations,
             population_size=args.population_size,
+            admission_mode=args.admission_mode,
+            admission_quantile=args.admission_quantile,
             data_scope=(
                 "offline_real_panel_ab" if args.lite_panel else "offline_synthetic_ab"
             ),

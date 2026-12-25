@@ -51,6 +51,9 @@ class FairABSpec:
     min_icir: float = 0.20
     min_net_marginal: float = 0.0
     min_dsr: float = 0.50
+    # 准入策略：absolute=逐条过绝对阈值（旧口径）；quantile=按"最短板比率"取家族分位
+    admission_mode: str = "absolute"
+    admission_quantile: float = 0.10
 
     def __post_init__(self) -> None:
         """校验公平预算边界，防止一方获得额外搜索/评估资源。"""
@@ -64,6 +67,10 @@ class FairABSpec:
             raise ValueError("cost_bps 必须为非负有限数")
         if self.population_size < 2 or self.max_generations < 1:
             raise ValueError("population_size 至少为 2，max_generations 至少为 1")
+        if self.admission_mode not in ("absolute", "quantile"):
+            raise ValueError("admission_mode 只支持 absolute / quantile")
+        if not 0.0 < float(self.admission_quantile) <= 1.0:
+            raise ValueError("admission_quantile 必须在 (0, 1] 内")
 
 
 def _panel_digest(panel: Mapping[str, pd.DataFrame], fields: Sequence[str]) -> str:
@@ -281,43 +288,28 @@ def _fitness_factory(
 
 
 def _gate_short_board(raw: Mapping[str, object], spec: "FairABSpec") -> float:
-    """计算"最短板比率"：|IC| / |ICIR| / DSR 各自相对准入门槛的倍数取最小值。
+    """计算"最短板比率"：|IC| / |ICIR| 相对准入门槛的倍数取最小值。
 
     入参:
         raw:  评估器原始结果（需含 ic / icir / dsr / dsr_valid），可来自缓存
         spec: 公平 A/B 规格，提供 min_ic / min_icir / min_dsr
     出参:
-        float: 最短板比率，>1 表示三条统计门全部过线；不可评估时返回 -inf
+        float: 最短板比率，>1 表示统计门全部过线；不可评估或 DSR 未过底线时返回 -inf
     说明:
         准入是硬门，而 GP 的预注册五目标里只有 |ICIR| 与 DSR，没有 |IC|；
         若选种只按拥挤距离，会优先挑多样性个体而丢掉能过门的个体。
-        这里用三门的"最短板"做质量分，直接对准准入瓶颈，不改变预注册目标集。
+        这里用质量分直接对准准入瓶颈，不改变预注册目标集。
+        DSR 只作硬底线、不进 min：其倍数上限为 2，会把质量分整体压平导致并列。
     """
-    if raw.get("error"):
-        return -math.inf
-    try:
-        ic = abs(float(raw.get("ic") or 0.0))
-        icir = abs(float(raw.get("icir") or 0.0))
-    except (TypeError, ValueError):
-        return -math.inf
     dsr = (
         float(raw["dsr"])
         if raw.get("dsr_valid") and raw.get("dsr") is not None
         else float("nan")
     )
-    ratios = []
-    if float(spec.min_ic) > 0:
-        ratios.append(ic / float(spec.min_ic))
-    if float(spec.min_icir) > 0:
-        ratios.append(icir / float(spec.min_icir))
-    if float(spec.min_dsr) > 0:
-        if not math.isfinite(dsr):
-            # DSR 不可估时无法过统计门，直接判为最差，避免"缺 DSR 反而占优"。
-            return -math.inf
-        ratios.append(dsr / float(spec.min_dsr))
-    if not ratios or not all(math.isfinite(r) for r in ratios):
-        return -math.inf
-    return float(min(ratios))
+    return _quality_score(
+        ic=raw.get("ic"), icir=raw.get("icir"), dsr=dsr,
+        error=raw.get("error"), spec=spec,
+    )
 
 
 def _select_gp_nodes(
@@ -543,6 +535,122 @@ def _median_of(records: Sequence[Mapping], getter) -> float | None:
     return float(np.median(values))
 
 
+def _mark_deep_records(candidates: Sequence[Mapping], spec: "FairABSpec") -> list[dict]:
+    """把深评候选转成带 dsr / gate_score / admitted 字段的记录（未判定准入）。
+
+    入参:
+        candidates: 评估器 raw 结果列表
+        spec:       公平 A/B 规格，提供 min_ic / min_icir 作为质量分尺度
+    出参:
+        list[dict]: 每条含 dsr（不可估为 NaN）、gate_score（质量分）
+    说明:
+        gate_score 只取 |IC| 与 |ICIR| 两条门的倍数最小值，不把 DSR 放进 min：
+        DSR 上限为 1、门槛 0.5，其倍数最多 2，会把质量分整体压到同一上限、
+        造成三臂并列不可区分；DSR 改为硬底线（见 _apply_admission）。
+    """
+    out: list[dict] = []
+    for raw in candidates:
+        dsr_value = (
+            float(raw["dsr"])
+            if raw.get("dsr_valid") and raw.get("dsr") is not None
+            else float("nan")
+        )
+        rec = {**raw, "dsr": dsr_value}
+        rec["gate_score"] = _quality_score(
+            ic=raw.get("ic"), icir=raw.get("icir"), dsr=dsr_value,
+            error=raw.get("error"), spec=spec,
+        )
+        out.append(rec)
+    return out
+
+
+def _quality_score(*, ic, icir, dsr, spec: "FairABSpec", error=None) -> float:
+    """质量分：|IC|、|ICIR| 相对门槛的倍数取最小（不含 DSR，避免被 2 上限压平）。
+
+    入参:
+        ic/icir/dsr: 原始统计量
+        spec:        提供 min_ic / min_icir / min_dsr
+        error:       评估错误标记，非空直接判最差
+    出参:
+        float: 未封顶的质量分；不可评估或 DSR 不可估时返回 -inf
+    说明:
+        DSR 不可估的个体无法通过统计门，因此直接判最差，避免"缺 DSR 反而占优"。
+    """
+    if error:
+        return -math.inf
+    try:
+        ic_abs = abs(float(ic))
+        icir_abs = abs(float(icir))
+        dsr_val = float(dsr)
+    except (TypeError, ValueError):
+        return -math.inf
+    if not (math.isfinite(ic_abs) and math.isfinite(icir_abs) and math.isfinite(dsr_val)):
+        return -math.inf
+    if float(spec.min_dsr) > 0 and dsr_val < float(spec.min_dsr):
+        # 未过 DSR 硬底线的个体不进入质量排序（记为最差而不剔除，便于审计）
+        return -math.inf
+    ratios = []
+    if float(spec.min_ic) > 0:
+        ratios.append(ic_abs / float(spec.min_ic))
+    if float(spec.min_icir) > 0:
+        ratios.append(icir_abs / float(spec.min_icir))
+    if not ratios:
+        return -math.inf
+    return float(min(ratios))
+
+
+def _apply_admission(records: Sequence[dict], spec: FairABSpec) -> list[str]:
+    """按协议裁决准入，返回准入指纹列表（就地写入 admitted 字段）。
+
+    入参:
+        records: _mark_deep_records 产出的记录（同一 arm 同一 seed 的一批）
+        spec:    公平 A/B 规格，提供 admission_mode / admission_quantile 与绝对门槛
+    出参:
+        list[str]: 准入指纹，顺序与记录顺序一致
+    说明:
+        absolute：逐条过 |IC|/|ICIR|/DSR/净边际四条绝对阈值（旧口径，行为不变）。
+        quantile：先过可交易与 DSR 硬底线，再按 gate_score 取前 ceil(q×n) 条；
+                  用于避免"门几乎不筛人"，并保持分位内可比。
+        边界：records 为空或分位取 0 条时返回空列表，不抛异常。
+    """
+    mode = str(spec.admission_mode)
+    admitted_fps: list[str] = []
+    if mode == "quantile":
+        pool = [
+            rec for rec in records
+            if math.isfinite(float(rec["net_marginal"]))
+            and float(rec["net_marginal"]) > spec.min_net_marginal
+            and math.isfinite(rec["gate_score"])
+        ]
+        k = max(1, int(math.ceil(float(spec.admission_quantile) * len(records)))) if records else 0
+        pool.sort(key=lambda rec: (
+            -rec["gate_score"],
+            -abs(float(rec.get("icir") or 0.0)),
+            -abs(float(rec.get("ic") or 0.0)),
+            rec["fingerprint"],
+        ))
+        keep = {rec["fingerprint"] for rec in pool[:k]}
+        for rec in records:
+            rec["admitted"] = rec["fingerprint"] in keep
+            if rec["admitted"]:
+                admitted_fps.append(rec["fingerprint"])
+        return admitted_fps
+    for rec in records:
+        dsr_value = float(rec["dsr"])
+        admitted = bool(
+            abs(float(rec["ic"])) >= spec.min_ic
+            and abs(float(rec["icir"])) >= spec.min_icir
+            and math.isfinite(dsr_value)
+            and dsr_value >= spec.min_dsr
+            and math.isfinite(float(rec["net_marginal"]))
+            and float(rec["net_marginal"]) > spec.min_net_marginal
+        )
+        rec["admitted"] = admitted
+        if admitted:
+            admitted_fps.append(rec["fingerprint"])
+    return admitted_fps
+
+
 def _strategy_metrics(
     strategy: str,
     nodes_by_seed: Mapping[int, list[G.Node]],
@@ -581,26 +689,12 @@ def _strategy_metrics(
             ),
         )[: spec.deep_eval_budget]
         n_deep_total += len(deep_candidates)
-        seed_admitted = []
-        for raw in deep_candidates:
-            dsr_value = (
-                float(raw["dsr"])
-                if raw.get("dsr_valid") and raw.get("dsr") is not None
-                else float("nan")
-            )
-            admitted = bool(
-                abs(raw["ic"]) >= spec.min_ic
-                and abs(raw["icir"]) >= spec.min_icir
-                and math.isfinite(dsr_value)
-                and dsr_value >= spec.min_dsr
-                and math.isfinite(raw["net_marginal"])
-                and raw["net_marginal"] > spec.min_net_marginal
-            )
-            record = {**raw, "dsr": dsr_value, "admitted": admitted}
-            gate_samples.append(record)
-            if admitted:
-                admitted_records.append(record)
-                seed_admitted.append(raw["fingerprint"])
+        seed_records = _mark_deep_records(deep_candidates, spec)
+        seed_admitted = _apply_admission(seed_records, spec)
+        admitted_records.extend(
+            rec for rec in seed_records if rec["admitted"]
+        )
+        gate_samples.extend(seed_records)
         per_seed.append({
             "seed": int(seed),
             "n_candidates": len(nodes),
@@ -688,6 +782,17 @@ def _strategy_metrics(
         },
         "pbo_discountable": pbo_discountable,
         "deep_gate_summary": deep_gate_summary,
+        "admission": {
+            "mode": str(spec.admission_mode),
+            "quantile": float(spec.admission_quantile),
+            "min_ic": float(spec.min_ic),
+            "min_icir": float(spec.min_icir),
+            "min_dsr": float(spec.min_dsr),
+            "min_net_marginal": float(spec.min_net_marginal),
+            "admitted_median_gate_score": _median_of(
+                admitted_records, lambda r: float(r.get("gate_score", float("nan")))
+            ),
+        },
         "portfolio_net_marginal": (
             float(np.mean(net_values)) if net_values else None
         ),
@@ -712,6 +817,8 @@ def run_fair_ab(
     max_generations: int = 2,
     population_size: int = 8,
     data_scope: str = "offline_synthetic_ab",
+    admission_mode: str = "absolute",
+    admission_quantile: float = 0.10,
     clock: Callable[[], float] = time.perf_counter,
 ) -> dict:
     """在相同面板/预算/种子上比较 GP、随机与模板生成器。
@@ -724,6 +831,9 @@ def run_fair_ab(
         max_generations/population_size: GP 搜索预算（不影响另两策略的候选数）。
         data_scope: 报告声明的证据口径；默认合成面板口径，读真实缓存面板时须显式改为
             "offline_real_panel_ab"，避免把真实数据对照标注成合成对照。
+        admission_mode: 准入裁决口径，"absolute"（逐条过绝对阈值，默认）/ "quantile"
+            （过可交易底线后按最短板比率取分位，用于避免准入门几乎不筛人）。
+        admission_quantile: quantile 口径的分位比例，须在 (0, 1] 内。
         clock: 可注入单调计时器，便于确定性测试。
     出参:
         含公平性校验、三策略指标与 claims 的字典。
@@ -742,6 +852,8 @@ def run_fair_ab(
         top_k=int(top_k),
         max_generations=int(max_generations),
         population_size=int(population_size),
+        admission_mode=str(admission_mode),
+        admission_quantile=float(admission_quantile),
     )
     panel_dict, label_s, fields = _normalise_panel(panel, label)
     n_stocks = int(panel_dict[fields[0]].shape[1])
