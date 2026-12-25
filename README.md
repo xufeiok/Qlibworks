@@ -129,7 +129,7 @@ E:\Conda_env\Qlib_env\python.exe -m pip install -e .
 python -m pytest tests -q
 ```
 
-`tests/test_mining` 当前为 **12 个测试文件、110 个用例**（`python -m pytest tests/test_mining -q`）。
+`tests/test_mining` 覆盖挖掘端（生成器/语法/账本/公平 A/B/准入/算子语义），用例随迭代增长，以 `python -m pytest tests/test_mining -q` 的实际输出为准（不在文档里硬编码用例数，避免数字过期）。
 相关配套套件：`tests/test_evaluation/test_admit_logic.py`、`tests/test_evaluation/test_warehouse_meta_schema.py`、
 `tests/test_training/test_factor_monitor_selection.py`、`tests/test_training/test_pit_filter.py`。
 

@@ -67,7 +67,22 @@ def generate_targets(
     trade_date: str | None = None,
     strategy_name: str = DEFAULT_LIVE_STRATEGY,
     runtime_model_name: str | None = None,
+    allow_missing_quote: bool = False,
 ) -> tuple[pd.DataFrame, Path]:
+    """
+    生成指定交易日的目标持仓文件。
+
+    入参:
+    - trade_date: 目标交易日，默认取 score 文件最新日期
+    - strategy_name: live 策略档案名
+    - runtime_model_name: 运行时模型目录名，默认取配置
+    - allow_missing_quote: 目标日行情缺失/查询异常时是否继续生成。
+      默认 False（fail-closed），避免把可能停牌的股票写进实盘目标。
+    出参:
+    - (目标持仓 DataFrame, 当日信号文件路径)
+    异常:
+    - score 文件缺失或为空、目标日行情不可校验且未放行时抛异常退出。
+    """
     context = _resolve_live_context(strategy_name=strategy_name, runtime_model_name=runtime_model_name)
     config = context["config"]
     score_path = context["score_path"]
@@ -133,9 +148,21 @@ def generate_targets(
                     score_df = score_df[_sel]
                     print(f"    [停牌剔除] 目标日停牌 {len(_susp)} 只，剔除 {_before - len(score_df)} 行")
             else:
-                print("    [警告] 目标日行情缺失，跳过停牌剔除")
+                if not allow_missing_quote:
+                    raise RuntimeError(
+                        f"目标日 {_filter_date} 行情缺失，无法校验停牌股；"
+                        "确认无风险后可加 --allow-missing-quote 放行"
+                    )
+                print("    [警告] 目标日行情缺失，跳过停牌剔除（已显式放行）")
+        except RuntimeError:
+            raise
         except Exception as _e:
-            print(f"    [警告] 停牌剔除失败（{_e}），跳过")
+            if not allow_missing_quote:
+                raise RuntimeError(
+                    f"停牌剔除失败（{_e}），已按 fail-closed 终止；"
+                    "确认无风险后可加 --allow-missing-quote 放行"
+                ) from _e
+            print(f"    [警告] 停牌剔除失败（{_e}），跳过（已显式放行）")
     target_df = build_daily_target_positions(
         score_df=score_df,
         trade_date=target_date,
@@ -190,6 +217,11 @@ def _parse_args():
         default=None,
         help="目标持仓输出目录名；默认使用策略档案内置目录",
     )
+    parser.add_argument(
+        "--allow-missing-quote",
+        action="store_true",
+        help="目标日行情缺失或停牌剔除失败时仍继续生成（默认 fail-closed 直接终止）",
+    )
     return parser.parse_args()
 
 
@@ -199,6 +231,7 @@ def main():
         trade_date=args.trade_date,
         strategy_name=args.strategy,
         runtime_model_name=args.runtime_model_name,
+        allow_missing_quote=bool(args.allow_missing_quote),
     )
     print("=" * 60)
     print("树模型目标持仓生成完成")

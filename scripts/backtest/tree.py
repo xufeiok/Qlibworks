@@ -8,7 +8,8 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../src")))
 
 # 独立运行日志（终端沙盒超时后仍可查看进度）
-LOG = open(os.path.join(os.path.dirname(__file__), "_tree_run.log"), "w", buffering=1)
+# 运行日志句柄：仅在实际回测（main）时打开，避免 import 本脚本就产生 _tree_run.log 副作用
+LOG = None
 
 import qlib
 from qlib.data import D
@@ -17,6 +18,7 @@ from qlworks.backtest.bt_runner import run_qlib_backtrader
 from qlworks.backtest.bt_strategy import EnhancedQlibStrategy
 from qlworks.backtest.industry import load_industry_maps_pit, apply_industry_constraint_pit
 from qlworks.config import QLIB_DATA_DIR, CH_HOST, CH_PORT, CH_USER, CH_PASSWORD, CH_DATABASE, output_file, get_output_dir, CATEGORY_SELECTION, CATEGORY_BACKTEST
+from qlworks.config import STAMP_DUTY as CFG_STAMP_DUTY, COMMISSION as CFG_COMMISSION
 from qlworks.live.tree_strategy import get_live_strategy_config
 
 # ==============================================================================
@@ -25,8 +27,10 @@ from qlworks.live.tree_strategy import get_live_strategy_config
 
 # — 回测引擎参数 —
 INITIAL_CASH = 1000000.0                  # 初始资金
-STAMP_DUTY = 0.0005                       # 印花税（卖出单向），当前 A 股万5
-COMMISSION = 0.0003                       # 券商佣金（双向），当前 A 股万3
+# 费率统一由 qlworks.config 派生（可经 .env 的 STAMP_DUTY/COMMISSION 覆盖），
+# 避免回测端硬编码与挖掘/准入端费率口径分裂
+STAMP_DUTY = CFG_STAMP_DUTY               # 印花税（卖出单向），当前 A 股万5
+COMMISSION = CFG_COMMISSION               # 券商佣金（双向），当前 A 股万3
 SLIPPAGE = 0.001                          # 滑点比率（0.1%，买卖双向）
 STRATEGY_CLASS = EnhancedQlibStrategy     # 回测策略类（内置风控+选股逻辑）
 
@@ -188,6 +192,9 @@ def main():
                         help="仅保留 score 最高的 N 只候选股票；0=不限（默认）。"
                              "沙盒环境建议设置为 100 以加快回测速度。")
     args = parser.parse_args()
+
+    global LOG
+    LOG = open(os.path.join(os.path.dirname(__file__), "_tree_run.log"), "w", buffering=1)
 
     config = get_live_strategy_config(args.strategy)
     score_file = config["score_file"]

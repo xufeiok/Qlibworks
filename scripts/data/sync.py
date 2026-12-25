@@ -1,7 +1,7 @@
 """
 数据同步脚本 - 从 ClickHouse 同步 Qlib 内核数据到本地
 
-同步到 Qlib bin 格式的字段（仅 8 个）：
+同步到 Qlib bin 格式的字段（共 11 个）：
   - OHLCV: open, high, low, close, volume, amount
   - 市值:  total_mv, circ_mv
   - 行业:  sw_l1, sw_l2, sw_l3

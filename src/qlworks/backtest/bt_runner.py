@@ -7,18 +7,25 @@ import sys
 import duckdb
 
 # ========== Backtrader SuperPlot 路径配置 ==========
-# 优先从环境变量 BT_SUPERPLOT_DIR 读取，后兼容旧硬编码路径
+# 优先级：环境变量 BT_SUPERPLOT_DIR > 本机常见路径（存在才用） > 标准 backtrader 包
+# 不再无条件绑定某台机器的绝对路径；目录不存在时回退到 pip 安装的标准 backtrader。
 _bt_sp_env = os.environ.get('BT_SUPERPLOT_DIR')
-if _bt_sp_env:
-    bt_superplot_dir = os.path.abspath(_bt_sp_env)
-else:
-    bt_superplot_dir = os.path.abspath(r"e:\Quant\backtrader_superplot\backtrader_superplot")
-custom_bt_dir = os.path.join(bt_superplot_dir, "backtrader-1.9.74.123", "backtrader-1.9.74.123")
+_bt_sp_candidates = [p for p in (_bt_sp_env,) if p]
+_bt_sp_candidates.append(os.path.join(os.path.expanduser("~"), "backtrader_superplot", "backtrader_superplot"))
 
-if custom_bt_dir not in sys.path:
-    sys.path.insert(0, custom_bt_dir)
-if bt_superplot_dir not in sys.path:
-    sys.path.insert(0, bt_superplot_dir)
+bt_superplot_dir = ""
+custom_bt_dir = ""
+for _cand in _bt_sp_candidates:
+    _abs = os.path.abspath(_cand)
+    if os.path.isdir(_abs):
+        bt_superplot_dir = _abs
+        break
+if bt_superplot_dir:
+    custom_bt_dir = os.path.join(bt_superplot_dir, "backtrader-1.9.74.123", "backtrader-1.9.74.123")
+    if os.path.isdir(custom_bt_dir) and custom_bt_dir not in sys.path:
+        sys.path.insert(0, custom_bt_dir)
+    if bt_superplot_dir not in sys.path:
+        sys.path.insert(0, bt_superplot_dir)
 
 import backtrader as bt
 
