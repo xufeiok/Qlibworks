@@ -1,7 +1,10 @@
 # ============================================================================
 # 【momentum_price_factors 家族】因子统计（归档 2026-10-08）
 # ----------------------------------------------------------------------------
-# 因子总数: 359 | warehouse 缓存一一对应: 359/359 ✓
+# 因子总数: 358（2026-12-25 剔除 Alpha7：与 Alpha1 表达式与 SQL 完全一致，属重复导入）
+# warehouse 缓存 359 列（含已剔除的 Alpha7 历史列，不影响读取，多余列不参与评估）
+# 子类构成（2026-10-08 归档时的手工清单，仅留档；实际 量价形态 200 / 滚动统计 145 / 动量与反转 13，
+# 本清单已不完整，不得作为校验依据，如需真实构成请从 YAML 统计）
 # 子类构成:
   #   动量与反转  ×13
   #   EXTREME_REV IND_NEUT_MOM LTR_12m MOM_12m MOM_6m MOM_ACCEL
@@ -4623,22 +4626,6 @@ factors:
       FROM s4
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
   meaning: "【原始公式】\n(-1*TSMAX(CORR(TSRANK(VOLUME,5),YSRANK(HIGH,5),5),3))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha5 因子。具体业务含义参考原始研报公式解析。"
-  usage_scenario: "短周期多空博弈、量价背离与动量反转。"
-  strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
-- name: Alpha7
-  category: 量价形态
-  expression:
-    qlib: "(-1 * Corr(Rank(Delta(Log($volume),1)),Rank((($close-$open)/$open)),6))"
-    duckdb: |-
-      WITH s1 AS (SELECT *, CAST(LN(NULLIF(volume, 0)) AS DOUBLE) AS f1 FROM _raw),
-      s2 AS (SELECT *, CAST((f1 - LAG(f1, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
-      s3 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f2) AS DOUBLE) AS f3 FROM s2),
-      s4 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY ((close - open) / NULLIF(open, 0))) AS DOUBLE) AS f4 FROM s3),
-      s5 AS (SELECT *, CAST(CORR(f3, f4) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f5 FROM s4)
-      SELECT ts_code, trade_date, CAST(((-1) * f5) AS DOUBLE) AS value
-      FROM s5
-      WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
-  meaning: "【原始公式】\n(-1 * CORR(RANK(DELTA(LOG(VOLUME),1)),RANK(((CLOSE-OPEN)/OPEN)),6)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha7 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
 - name: Alpha8

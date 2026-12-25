@@ -1,10 +1,11 @@
 # ============================================================================
 # 【quality_factors 家族】因子统计（归档 2026-10-08）
 # ----------------------------------------------------------------------------
-# 因子总数: 14 | warehouse 缓存一一对应: 14/14 ✓
+# 因子总数: 13（2026-12-25 剔除 debt_to_assets：与 risk_factors.yaml 的「杠杆」条目表达式完全一致，
+# 按增补日志口径归 risk 家族为唯一归属；本族不再重复收录）
 # 子类构成:
-  #   质量  ×10
-  #   current_ratio debt_to_assets grossprofit_margin inv_turn netprofit_margin ocf_to_netprofit
+  #   质量  ×9
+  #   current_ratio grossprofit_margin inv_turn netprofit_margin ocf_to_netprofit
   #   roa_ttm roe_ttm gross_margin_chg_4q accruals_sloan
   #   成长  ×4
   #   basic_eps_yoy netprofit_yoy tr_yoy dt_profit_growth_yoy
@@ -30,15 +31,6 @@ factors:
   meaning: 流动比率。反映企业短期偿债能力和资金周转状况。
   usage_scenario: 全市场、尤其是现金流紧张的周期底部。
   strategy_hint: 正向因子，但过高可能意味着资金闲置。主要用于剔除流动性枯竭的个股。
-
-- name: debt_to_assets
-  category: 质量
-  expression:
-    qlib: $debt_to_assets
-    duckdb: debt_to_assets
-  meaning: 资产负债率。反映企业的财务杠杆和长期偿债风险。
-  usage_scenario: 信用债违约高发期、熊市防守阶段。
-  strategy_hint: 负向因子，常用于剔除高杠杆、高风险的暴雷潜雷股。
 
 - name: grossprofit_margin
   category: 质量

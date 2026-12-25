@@ -1,3 +1,12 @@
+# ============================================================================
+# 【留档说明 · 2026-12-25】
+# 本文件位于 factor_library/archive/ 子目录。FactorLibraryManager.list_strategies
+# 只扫描 factor_library 顶层 *.yaml（os.listdir，非递归），因此本文件【不参与加载】。
+# 191 条 Alpha 的【唯一活跃副本】是 factor_library/momentum_price_factors.yaml（187 条）
+# 与 factor_library/value_factors.yaml 等家族文件的对应条目；本文件仅作原始公式留档。
+# 严禁把本文件直接移回 factor_library 顶层：那会与 momentum_price_factors.yaml 造成
+# 187 条同名条目重复加载（加载器只按 name 去重并打印警告，不会报错，问题因此静默）。
+# ============================================================================
 name: gtja191_factor_dictionary
 version: '1.0'
 strategy_type: 国泰君安191 Alpha因子集

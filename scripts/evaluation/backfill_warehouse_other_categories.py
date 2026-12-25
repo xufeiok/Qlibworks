@@ -15,7 +15,9 @@ from qlworks.evaluation import DEFAULT_CONFIG, FactorStore
 from qlworks.evaluation.warehouse_sync import load_factor_definitions, resolve_append_start_date
 
 WH = r"E:\Quant\Qlibworks\factor_data\warehouse"
-STRATEGIES = ["quality_factors", "value_factors", "risk_factors", "growth_factors", "other_factors", "sentiment_factors"]
+# [2026-12-25] 移除 growth_factors：该家族已作废并入 quality，文件移入
+# factor_library/archive/growth_factors_merged_20261215.yaml，不再参与加载。
+STRATEGIES = ["quality_factors", "value_factors", "risk_factors", "other_factors", "sentiment_factors"]
 
 def stale_names():
     names = []

@@ -10,6 +10,9 @@
 #   q_revenue_growth_yoy $q_sales_yoy       → 该字段 0 标的物化，暂不并入
 #   dt_profit_growth_yoy $dt_netprofit_yoy  → 已并入 quality_factors.yaml（成长 类）
 # 备份：_archive/growth_factors_merged_20261215.yaml
+# [2026-12-25] 实际落位：factor_library/archive/growth_factors_merged_20261215.yaml。
+#   本文件已不在顶层，FactorLibraryManager 不再加载；其中 dt_profit_growth_yoy 与
+#   quality_factors.yaml 的同名条目重复的问题随之消失。请勿移回顶层。
 # 本文件保留原因：scripts/evaluation/backfill_warehouse_other_categories.py
 #   的 STRATEGIES 仍引用该文件名，删除会导致回填脚本读空。
 # ============================================================================
