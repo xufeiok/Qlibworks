@@ -3,10 +3,10 @@
     "set_version": "mining_admitted_h5",
     "horizon": "h5",
     "count": 8,
-    "updated_at": "2026-12-22T09:07:34",
+    "updated_at": "2026-12-26T03:12:48",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
-    "audit_registry_updated_at": "2026-12-22T09:07:34",
+    "audit_registry_updated_at": "2026-12-22T10:54:25",
     "audit_registry_oos_end": "2026-12-11",
     "audit_skipped": [],
     "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
@@ -47,7 +47,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.542)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -83,7 +83,7 @@
         "oos_decay": 1.0378,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -121,7 +121,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -159,7 +159,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.518)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -197,7 +197,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.515)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -233,7 +233,7 @@
         "oos_decay": 1.0363,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -271,7 +271,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     },
     {
@@ -309,7 +309,7 @@
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.579)"
         ],
-        "audited_at": "2026-12-22T09:07:34"
+        "audited_at": "2026-12-22T10:54:25"
       }
     }
   ]

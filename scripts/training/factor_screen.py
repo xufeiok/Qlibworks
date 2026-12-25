@@ -2114,6 +2114,11 @@ def _run_deep_eval_mode(args, cfg):
                 print(f"  [准入前审计] 跳过（{_exc}），按原口径继续准入")
 
         admitted = 0
+        # [2026-12-26 修复] 逐因子循环里的实验身份变量必须在循环外初始化：
+        # 首条候选因 tier 不可入池而 continue 时，循环体不会执行到赋值处，
+        # 下一轮在 2144 行的 `if not _experiment_id` 会抛 UnboundLocalError（实测 Alpha99→CORD20 触发）。
+        _experiment_id = ""
+        _experiment_identity = {}
         for i, r in enumerate(_admit_queue, 1):
             name = r["name"]
             tier = args.tier or r.get("tier") or "satellite"

@@ -3,7 +3,7 @@
     "set_version": "mining_admitted_h20",
     "horizon": "h20",
     "count": 5,
-    "updated_at": "2026-12-22T10:54:25",
+    "updated_at": "2026-12-26T03:12:48",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
     "audit_registry_updated_at": "2026-12-22T10:54:25",
