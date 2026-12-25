@@ -132,7 +132,7 @@ def cleanup_stale_cache(
     出参:
         含 stale/deleted/freed_bytes/freed_mb/files/errors 的统计字典。
     边界:
-        只处理 panel_/label/ref_ 前缀的已知缓存文件及超过 1 小时的孤儿 .tmp；
+        只处理 panel_/label/ref_/elig_ 前缀的已知缓存文件及超过 1 小时的孤儿 .tmp；
         其他文件保持不动。当前签名的缓存不会被删除。
     异常:
         单个文件删除失败记录到 errors，不阻断其余清理。
@@ -190,9 +190,16 @@ def cleanup_stale_cache(
             name.startswith("ref_v2_")
             and any(name.endswith(f"_{sig}_{fields_sig}.parquet") for sig in sample_sigs)
         )
-        is_known_cache = name.startswith(("panel_", "label", "ref_"))
+        # 资格掩码快路径：与面板同签名，形状不符时加载端会自行回退重算
+        is_elig = (
+            name.startswith("elig_")
+            and any(
+                name.endswith(f"_{fields_sig}_{sig}.npz") for sig in sample_sigs
+            )
+        )
+        is_known_cache = name.startswith(("panel_", "label", "ref_", "elig_"))
         is_orphan_tmp = name.endswith(".tmp") and age >= max(float(min_age_seconds or 0.0), 3600.0)
-        if (is_known_cache and not (is_panel or is_label or is_ref)) or is_orphan_tmp:
+        if (is_known_cache and not (is_panel or is_label or is_ref or is_elig)) or is_orphan_tmp:
             stale.append(path)
 
     freed = 0
@@ -609,6 +616,58 @@ class LiteEval:
             "sample_version": SAMPLE_ALGO_VERSION,
         }
 
+    def _elig_path(self) -> Path:
+        """资格掩码缓存路径（与面板共用签名，避免跨池/跨数据复用掩码）。"""
+        return self.cache_dir / (
+            f"elig_{self.n}_{self.start}_{self.end}_s{self.seed}_"
+            f"{self._fields_sig()}_{self._sample_sig()}.npz"
+        )
+
+    def _load_elig_fast(self) -> Optional[pd.DataFrame]:
+        """读取资格掩码快路径。
+
+        入参: 无。
+        出参: 与面板同轴（日期 × 股票）的 bool 宽表；文件缺失、形状不符或
+              股票列表不一致时返回 None，由调用方回退重算。
+        边界: 只在 instruments/_dates 已就绪后调用。
+        异常: 无（读取失败一律回退重算，不改变结果）。
+        """
+        p = self._elig_path()
+        if not p.exists() or not self.instruments or self._dates is None:
+            return None
+        try:
+            with np.load(p, allow_pickle=False) as z:
+                arr = z["arr"]
+                inst = [str(x) for x in z["instruments"]]
+                dates = pd.DatetimeIndex(np.asarray(z["dates_ns"], dtype="datetime64[ns]"))
+            if arr.shape != (len(dates), len(inst)):
+                return None
+            if list(inst) != [str(c) for c in self.instruments]:
+                return None
+            if len(dates) != len(self._dates) or not dates.equals(self._dates):
+                return None
+            return pd.DataFrame(arr, index=dates, columns=inst)
+        except Exception:
+            return None
+
+    def _save_elig_fast(self, mask: pd.DataFrame) -> None:
+        """把资格掩码写入快路径缓存；失败忽略（不影响结果，只影响下次耗时）。"""
+        try:
+            p = self._elig_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(p.parent), suffix=".tmp")
+            # 必须用文件句柄写入：np.savez 传字符串且不以 .npz 结尾时会自行追加后缀
+            with os.fdopen(fd, "wb") as fh:
+                np.savez(
+                    fh,
+                    arr=np.asarray(mask.to_numpy(), dtype=bool),
+                    instruments=np.asarray([str(c) for c in mask.columns]),
+                    dates_ns=np.asarray(mask.index.values, dtype="datetime64[ns]"),
+                )
+            Path(tmp).replace(p)
+        except Exception:
+            pass
+
     def _ensure_eligibility_wide(self) -> None:
         """构建与面板同轴的逐日 ST/次新股资格掩码。
 
@@ -621,6 +680,10 @@ class LiteEval:
         if not self.eligibility_filter or self._eligibility_wide is not None:
             return
         if not self.instruments or self._dates is None:
+            return
+        cached = self._load_elig_fast()
+        if cached is not None:
+            self._eligibility_wide = cached
             return
         from qlworks.factors.filter_utils import build_tradeable_mask
         from qlworks.config import QLIB_DATA_DIR
@@ -643,6 +706,7 @@ class LiteEval:
         self._eligibility_wide = pd.DataFrame(
             arr, index=self._dates, columns=self.instruments
         )
+        self._save_elig_fast(self._eligibility_wide)
 
     def _apply_eligibility_wide(self) -> None:
         """将资格掩码应用到当前标签宽表。

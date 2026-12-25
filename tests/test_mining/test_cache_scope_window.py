@@ -69,3 +69,26 @@ def test_cleanup_keeps_both_scopes(tmp_path):
     assert ok_strict.name not in listed
     assert ok_window.name not in listed
     assert ok_label.name not in listed
+
+
+def test_cleanup_keeps_elig_mask(tmp_path):
+    """资格掩码快路径（elig_ 前缀）同样按签名保留，否则命中路径退回 36s 重算。"""
+    window = LiteEval(n_instruments=1, cache_scope="window")
+    fields, sig = window._fields_sig(), window._sample_sig()
+    keep = tmp_path / f"elig_800_2010-01-01_2019-12-31_s13_{fields}_{sig}.npz"
+    stale = tmp_path / f"elig_800_2010-01-01_2019-12-31_s13_{fields}_ffffffff.npz"
+    for p in (keep, stale):
+        p.write_bytes(b"x")
+
+    info = lite_mod.cleanup_stale_cache(tmp_path, dry_run=True, min_age_seconds=0.0)
+    listed = {Path(item).name for item in info["files"]}
+    assert stale.name in listed
+    assert keep.name not in listed
+
+
+def test_elig_path_naming():
+    """掩码缓存文件名必须同时带字段签名与作用域签名，避免跨口径复用。"""
+    window = LiteEval(n_instruments=1, cache_scope="window")
+    name = window._elig_path().name
+    assert name.startswith("elig_1_")  # 探针实例 n_instruments=1
+    assert name.endswith(f"_{window._fields_sig()}_{window._sample_sig()}.npz")
