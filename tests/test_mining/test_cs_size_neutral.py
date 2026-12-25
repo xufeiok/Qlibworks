@@ -194,15 +194,21 @@ def test_cs_size_neutral_log_domain_gate_and_backends():
 
 
 def test_search_space_unchanged_by_research_only_operator():
-    """研究态算子不得改动搜索空间上界与指纹（这是本次拆分的前提）。"""
+    """研究态算子不得改动搜索空间上界与指纹（这是本次拆分的前提）。
+
+    2026-12-25 注册表补登 `$vwap` 使数值字段 27 → 28，快照随之更新：
+    level1 3861 → 4004、total 208,683,189 → 224,428,204；
+    指纹 7471bdd4186c → 5ebf163699d9（cs=True 4658167ff0cc → d73218aae2bf）。
+    该算子本身仍未进生成器池，故"研究态算子不扩空间"的结论不变。
+    """
     gen = GEN.Generator(fields=G.numeric_fields(), windows=G.DEFAULT_WINDOWS)
     universe = gen.estimate_universe_size()
-    assert universe["level1"] == 3861
-    assert universe["total"] == 208683189
+    assert universe["level1"] == 4004
+    assert universe["total"] == 224428204
     assert "CSSizeNeutral" not in GEN.generator_operators("cross_section")
     # 指纹随 cross_section 开关的两个既有取值保持不变
-    assert G.search_space_version() == "7471bdd4186c"
-    assert G.search_space_version(enable_cross_section=True) == "4658167ff0cc"
+    assert G.search_space_version() == "5ebf163699d9"
+    assert G.search_space_version(enable_cross_section=True) == "d73218aae2bf"
 
 
 # ─────────────────────── 6. 别名语义与新算子文本往返 ───────────────────────

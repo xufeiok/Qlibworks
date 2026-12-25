@@ -48,6 +48,15 @@ fields:
   unit: 元
   dim: money
   desc: 成交额
+- name: $vwap
+  source: qlib
+  freq: d
+  is_categorical: false
+  available: true
+  unit: 元
+  dim: price
+  desc: 成交量加权均价（前复权，与 $close 同口径）
+  note: 2026-12-25 由 scripts/data/dump_vwap.py 从 ClickHouse 派生物化为 qlib bin（amount*10/vol*adj/adj_latest）
 - name: $circ_mv
   source: qlib
   freq: d

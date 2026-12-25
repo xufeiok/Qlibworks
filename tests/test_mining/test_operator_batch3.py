@@ -430,13 +430,17 @@ def test_group_rank_vectorised_matches_loop_with_ties():
 
 
 def test_estimate_universe_size_counts_cross_section():
-    """开启截面时估算必须把截面族计入 total，关闭时与既有快照完全一致。"""
+    """开启截面时估算必须把截面族计入 total，关闭时与既有快照完全一致。
+
+    2026-12-25 注册表补登 `$vwap`（数值字段 27 → 28），关闭截面的快照随之由
+    208,683,189 调整为 224,428,204；截面族的计算关系不变。
+    """
     off = Generator(fields=G.numeric_fields(), windows=G.DEFAULT_WINDOWS)
     on = Generator(fields=G.numeric_fields(), windows=G.DEFAULT_WINDOWS,
                    enable_cross_section=True)
     e_off, e_on = off.estimate_universe_size(), on.estimate_universe_size()
     assert e_off["cs"] == 0
-    assert e_off["total"] == 208_683_189
+    assert e_off["total"] == 224_428_204
     cs_ops = len(OS.generator_operators("cross_section"))
     assert e_on["cs"] == e_off["level1"] * cs_ops
     assert e_on["total"] == e_off["total"] + e_on["cs"]

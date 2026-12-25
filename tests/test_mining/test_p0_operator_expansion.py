@@ -130,14 +130,16 @@ def test_p0_estimate_matches_expected_level1_and_total():
     2026-12-24 第二批算子（PctChange/DecayLinear/Beta/CSDemean 等进采样池）上线后
     level1 2862 → 3213、total 90,095,760 → 144,511,101；
     同日第三批（Product/Mad/TsScale/Quantile 进 ts1，CSScale/CSGroupZScore/CSMedian
-    进截面池）后 level1 3213 → 3861、total 144,511,101 → 208,683,189。
+    进截面池）后 level1 3213 → 3861、total 144,511,101 → 208,683,189；
+    2026-12-25 注册表补登 `$vwap`（数值字段 27 → 28）后 level1 3861 → 4004、
+    total 208,683,189 → 224,428,204。
     该数字是"搜索空间指纹"的一部分（search_space_version），变动必须同步本快照，
     否则多重检验基数与实际采样空间会脱钩。
     """
     gen = Generator(fields=G.numeric_fields(), windows=G.DEFAULT_WINDOWS)
     estimate = gen.estimate_universe_size()
-    assert estimate["level1"] == 3861
-    assert estimate["total"] == 208_683_189
+    assert estimate["level1"] == 4004
+    assert estimate["total"] == 224_428_204
 
 
 def test_delta_wma_med_match_qlib_semantics():
