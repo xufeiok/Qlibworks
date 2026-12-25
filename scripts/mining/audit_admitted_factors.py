@@ -642,7 +642,7 @@ def build_markdown(groups, exposure, homogeneity, oos, verdicts, meta) -> str:
     lines.append("# 入池挖掘因子三项审计报告")
     lines.append("")
     lines.append(f"- 生成时间：{meta['generated_at']}")
-    lines.append(f"- 输入：`factor_data/factor_sets/mining_admitted_h*.json`（"
+    lines.append("- 输入：统一因子资产目录 `factor_assets`（`status=admitted`；"
                  + "、".join(f"h{h}={len(v)}" for h, v in sorted(groups.items())) + "）")
     lines.append("- 审计项：① 价格/行业市值暴露（LiteEval 2010-2022） ② 同组同质相关（2020-2022） ③ 2023+ 样本外验证")
     lines.append("- 阈值：`price_r2>0.30` 或 `resid_keep<0.50` → 价格伪装；`|indmv_ic/ic|<0.50` 或方向翻转 → 行业/市值污染（value/quality 硬门）；"
@@ -888,7 +888,7 @@ def update_oos_review_watchlist(entries: dict[str, dict]) -> list[str]:
             "oos_ic": oos.get("ic_oos"),
             "oos_icir_nw": oos.get("icir_nw_oos"),
             "oos_t_nw": oos.get("t_nw_oos"),
-            "is_ic": oos.get("ic_is"),
+            "is_ic": oos.get("is_ic"),
             "red_flags": oos_reds,
             "warn_flags": verdict.get("warn_flags") or [],
             "action": "人工复核：保留在候选池（可降权），确认后再决定是否退役",
@@ -1143,7 +1143,7 @@ def main(argv=None) -> int:
 
     groups, assets = load_admitted_groups(ROOT)
     if not groups:
-        print("[审计] 没有入池因子清单（factor_sets/mining_admitted_h*.json），中止")
+        print("[审计] 没有入池因子（统一资产目录 factor_assets 中无 status=admitted 记录），中止")
         return 1
     print("[审计] 入池因子: " + ", ".join(f"h{h}×{len(v)}" for h, v in sorted(groups.items())))
 

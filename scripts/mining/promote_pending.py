@@ -8,8 +8,8 @@
 
       1) 读账本 verdict='to_warehouse' 的试次（先进先出，按 trial_id 升序），
          重建定义（expr_qlib → grammar.parse → bridge.build_entries）；
-      2) 写入 factor_data/factor_library/mining_queue.yaml（独立文件名，不覆盖
-         mining_pending.yaml / mining_admitted.yaml，供因子库检索到定义）；
+      2) 写入 factor_data/mining/mining_queue.yaml（独立文件名，不覆盖
+         mining_pending.yaml / mining_admitted.yaml，供 --factor-list 深评消费）；
       3) 写因子名单 JSON factor_data/mining/deep_eval_queue.json（factor_screen 可读）；
       4) 默认只落盘并打印可复制命令（不调深评）；加 --run 直接调 factor_screen 子进程
          执行深评（--admit 透传三关准入）。深评/准入完成后由 factor_screen 的
@@ -454,7 +454,9 @@ def main() -> int:
         led.close()
         return 0
 
-    # 1) 队列 YAML（因子库只认 factor_data/factor_library/*.yaml，供 --factor-list 查定义）
+    # 1) 队列 YAML（落在 factor_data/mining/，刻意不放 factor_library：
+    #    该目录每个 *.yaml 都会被 FactorLibraryManager.list_strategies() 当正式家族扫描，
+    #    队列文件混进去会被误当正式因子；本文件仅供 --factor-list 查定义）
     header = {
         "strategy_name": "mining_queue",
         "strategy_name_cn": "自动挖掘待深评队列",

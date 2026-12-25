@@ -210,10 +210,36 @@ class Generator:
                              self._make(rng, depth + 1))
         return self._leaf(rng)
 
+    def _make_with_required_op(self, rng: random.Random) -> Optional[G.Node]:
+        """当 require_ops 非空时，在根节点直接引导构造目标算子，降低定向挖掘丢弃率。"""
+        if not self.require_ops:
+            return None
+        op = rng.choice(self.require_ops)
+        spec = OS.get_operator_spec(op)
+        if spec is None or not spec.supported:
+            return None
+        if spec.category == "pair_window":
+            return G.op_node(
+                op,
+                self._make(rng, 2),
+                self._make(rng, 2),
+                G.const_node(rng.choice(self.windows)),
+            )
+        if spec.category in ("ts_window", "slope_window", "idx_window"):
+            return G.op_node(
+                op,
+                self._make(rng, 2),
+                G.const_node(rng.choice(self.windows)),
+            )
+        return None
+
     def one(self, rng: random.Random) -> Optional[G.Node]:
         """构造一条通过校验的表达式；连续失败返回 None。"""
         for _ in range(8):
-            node = self._make(rng, 1)
+            if self.require_ops and rng.random() < 0.6:
+                node = self._make_with_required_op(rng) or self._make(rng, 1)
+            else:
+                node = self._make(rng, 1)
             if G.validate(node):
                 continue
             depth, nodes = G.complexity(node)

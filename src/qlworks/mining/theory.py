@@ -13,7 +13,7 @@ from typing import List, Optional
 
 from . import grammar as G
 
-# 字段中文名：只覆盖生成器/资产库实际会出现的字段，未知字段原样回显。
+# 兜底字段中文名：优先复用 field_registry.yaml 的 desc，仅补充未登记或需简短展示的常见字段。
 _FIELD_LABEL = {
     "$close": "收盘价",
     "$open": "开盘价",
@@ -28,10 +28,36 @@ _FIELD_LABEL = {
     "$sw_l1": "申万一级行业",
     "$pe_ttm": "市盈率TTM",
     "$pb": "市净率",
-    "$roe_ttm": "ROE(TTM)",
-    "$revenue_yoy": "营收同比",
-    "$profit_yoy": "净利润同比",
+    "$ps_ttm": "市销率TTM",
+    "$dv_ttm": "股息率TTM",
+    "$money_flow": "主力资金流",
+    "$rzye": "融资余额",
+    "$roe": "净资产收益率",
+    "$roa": "总资产收益率",
+    "$grossprofit_margin": "毛利率",
+    "$netprofit_margin": "净利率",
+    "$debt_to_assets": "资产负债率",
+    "$current_ratio": "流动比率",
+    "$eps": "每股收益",
+    "$ocfps": "每股经营现金流",
+    "$netprofit_yoy": "净利润同比",
+    "$dt_netprofit_yoy": "扣非净利润同比",
+    "$basic_eps_yoy": "基本每股收益同比",
+    "$tr_yoy": "营业收入同比",
 }
+
+
+def _resolve_field_label(field_name: str) -> str:
+    """获取字段中文名：优先读本地简写映射，其次回退 grammar 字段注册表 desc。"""
+    if field_name in _FIELD_LABEL:
+        return _FIELD_LABEL[field_name]
+    try:
+        meta = G.load_registry().get(field_name)
+        if meta and meta.desc:
+            return meta.desc
+    except Exception:  # noqa: BLE001 注册表不可读时保留原始字段名
+        pass
+    return field_name
 
 # 加工方式短语：(算子, 说明模板)。模板用 {w} 表示窗口，{f} 表示字段中文名。
 _OP_STAGE = {
@@ -130,7 +156,7 @@ def _field_labels(node: G.Node, out: List[str]) -> None:
         未知字段原样回显（保留 `$` 前缀，便于回查字段白名单）。
     """
     if node.field:
-        label = _FIELD_LABEL.get(node.field, node.field)
+        label = _resolve_field_label(node.field)
         if label not in out:
             out.append(label)
     for arg in node.args:
@@ -255,5 +281,5 @@ def describe_theory(node: G.Node) -> str:
     if kind:
         parts.append(f"信号读数：{kind}。")
     elif outer:
-        parts.append("信号读数：输出是连续数值，越大代表该结构越强（方向需由实测 IC 符号确认）。")
+        parts.append("信号读数：输出是连续数值，越大代表该结构越强（方向由预评估假设确定，实测 IC 仅作验证）。")
     return "".join(parts)

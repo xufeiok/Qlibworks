@@ -20,7 +20,7 @@
 [产出]
     factor_data/mining/trials.db                          试次账本
     factor_data/mining/mine_summary_<ts>.json             本批统计
-    factor_data/factor_library/mining_pending.yaml        待评估因子定义
+    factor_data/mining/mining_pending.yaml              待评估因子定义
     factor_data/mining/pending_factors.json               待评估名单（--factor-list 可直接用）
 """
 
@@ -311,21 +311,9 @@ def _dedup_passing(
 def align_weekly_by_dates(pairs: list, min_overlap: int = 52) -> list:
     """多序列周频 IC 按公共日期对齐；日期缺失或交集不足时回退原数组顺序。
 
-    入参:
-        pairs: [(日期字符串列表或 None, np.ndarray), ...]。
-        min_overlap: 允许日期交集对齐的最小公共周数（PBO 至少需 52 周）。
-    出参:
-        np.ndarray 列表；日期对齐时所有序列等长且索引对应同一周截止日期。
+    直接复用 Ledger._align_ic_entries 单一实现，保持调用签名与 min_overlap 默认值兼容。
     """
-    if not pairs:
-        return []
-    if not all(ds and len(ds) == len(arr) for ds, arr in pairs):
-        return [np.asarray(arr, dtype=float) for _, arr in pairs]
-    maps = [{str(d)[:10]: float(v) for d, v in zip(ds, arr)} for ds, arr in pairs]
-    common = sorted(set.intersection(*(set(m.keys()) for m in maps)))
-    if len(common) < int(min_overlap):
-        return [np.asarray(arr, dtype=float) for _, arr in pairs]
-    return [np.asarray([m[k] for k in common], dtype=float) for m in maps]
+    return Ledger._align_ic_entries(pairs, min_overlap=int(min_overlap))
 
 
 def _load_pbo_series(led, family: str, horizon: int, panel_version: str = "",
@@ -337,8 +325,12 @@ def _load_pbo_series(led, family: str, horizon: int, panel_version: str = "",
     """
     cols = {r[1] for r in led.conn.execute("PRAGMA table_info(trials)").fetchall()}
     has_dates = "ic_weekly_dates" in cols
-    sel = "SELECT ic_weekly, horizon" + (", ic_weekly_dates" if has_dates else "") + (
-        " FROM trials WHERE family = ? AND horizon = ? "
+    has_gate = "gate_json" in cols
+    sel = (
+        "SELECT ic_weekly, horizon"
+        + (", ic_weekly_dates" if has_dates else "")
+        + (", gate_json" if has_gate else "")
+        + " FROM trials WHERE family = ? AND horizon = ? "
     )
     args: List = [family, int(horizon)]
     if panel_version:
@@ -364,6 +356,14 @@ def _load_pbo_series(led, family: str, horizon: int, panel_version: str = "",
         except Exception:
             continue
         if arr.size >= 52:
+            # 按预评估方向对齐符号，避免负向预期因子（如 value/反转）在 PBO 的 argmax(sr_tr) 中被当成最差策略。
+            if has_gate and row["gate_json"]:
+                try:
+                    gate = json.loads(row["gate_json"])
+                    if isinstance(gate, dict) and str(gate.get("expected_direction") or "").strip().lower() == "negative":
+                        arr = -arr
+                except (TypeError, ValueError):
+                    pass
             ds = None
             if has_dates and row["ic_weekly_dates"]:
                 try:

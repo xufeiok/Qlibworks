@@ -300,6 +300,8 @@ class Ledger:
             "horizon": "INTEGER",
             "ic_weekly": "BLOB",
             "weekly_ic_version": "TEXT DEFAULT ''",
+            "ic_weekly_dates": "TEXT DEFAULT ''",
+            "search_space_version": "TEXT DEFAULT ''",
         }
         for name, ddl in eval_additions.items():
             if name not in eval_cols:
@@ -492,11 +494,14 @@ class Ledger:
         horizon: Optional[int] = None,
         ic_weekly: Optional[np.ndarray] = None,
         weekly_ic_version: Optional[str] = None,
+        ic_weekly_dates: Optional[Sequence[str]] = None,
+        search_space_version: str = "",
     ) -> None:
         """写入或刷新一条实验身份历史；同一 experiment_id 幂等更新。
 
         入参:
-            family/horizon/ic_weekly: 用于把人工重评、调参和深评统一纳入多重检验。
+            family/horizon/ic_weekly/ic_weekly_dates/search_space_version:
+                用于把人工重评、调参和深评统一纳入多重检验并保持日期与空间口径一致。
             其余参数同调用方说明。
         边界:
             ic_weekly 按 float32 存储，空序列存 NULL，避免把缺失伪装为零信号。
@@ -504,8 +509,11 @@ class Ledger:
         if not experiment_id:
             return
         blob = None
+        dates_json = ""
         if ic_weekly is not None and len(ic_weekly) > 0:
             blob = np.asarray(ic_weekly, dtype=np.float32).tobytes()
+            if ic_weekly_dates and len(ic_weekly_dates) == len(ic_weekly):
+                dates_json = json.dumps([str(d)[:10] for d in ic_weekly_dates], ensure_ascii=False)
         resolved_weekly_version = self._resolve_weekly_ic_version(
             identity, blob is not None, weekly_ic_version or ""
         )
@@ -515,13 +523,14 @@ class Ledger:
                 resolved_horizon = int(identity["horizon"])
             except (TypeError, ValueError):
                 resolved_horizon = None
+        resolved_space = str(search_space_version or identity.get("search_space_version") or "")
         self.conn.execute(
             """INSERT INTO trial_evaluations(
                 experiment_id, fingerprint, grammar_version, cost_model_version,
                 panel_version, label_version, family, horizon, ic_weekly, weekly_ic_version,
-                identity_json, verdict,
+                ic_weekly_dates, search_space_version, identity_json, verdict,
                 metrics_json, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(experiment_id) DO UPDATE SET
                 fingerprint=excluded.fingerprint,
                 grammar_version=excluded.grammar_version,
@@ -532,6 +541,8 @@ class Ledger:
                 horizon=excluded.horizon,
                 ic_weekly=excluded.ic_weekly,
                 weekly_ic_version=excluded.weekly_ic_version,
+                ic_weekly_dates=excluded.ic_weekly_dates,
+                search_space_version=COALESCE(NULLIF(excluded.search_space_version, ''), trial_evaluations.search_space_version),
                 identity_json=excluded.identity_json,
                 verdict=excluded.verdict,
                 metrics_json=excluded.metrics_json,
@@ -547,6 +558,8 @@ class Ledger:
                 int(resolved_horizon) if resolved_horizon is not None else None,
                 blob,
                 resolved_weekly_version,
+                dates_json,
+                resolved_space,
                 json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str),
                 str(verdict or "invalid"),
                 json.dumps(metrics or {}, ensure_ascii=False, sort_keys=True, default=str),
@@ -750,6 +763,8 @@ class Ledger:
                     horizon=horizon,
                     ic_weekly=rec.ic_weekly,
                     weekly_ic_version=weekly_version,
+                    ic_weekly_dates=rec.ic_weekly_dates,
+                    search_space_version=search_space,
                 )
             if commit:
                 self.conn.commit()
@@ -768,6 +783,8 @@ class Ledger:
                     horizon=horizon,
                     ic_weekly=rec.ic_weekly,
                     weekly_ic_version=weekly_version,
+                    ic_weekly_dates=rec.ic_weekly_dates,
+                    search_space_version=search_space,
                 )
             return False
 
@@ -847,6 +864,8 @@ class Ledger:
                 horizon=horizon,
                 ic_weekly=rec.ic_weekly,
                 weekly_ic_version=weekly_version,
+                ic_weekly_dates=rec.ic_weekly_dates,
+                search_space_version=str(rec.search_space_version or ""),
             )
         if commit:
             self.conn.commit()
@@ -864,6 +883,8 @@ class Ledger:
         horizon: Optional[int] = None,
         ic_weekly: Optional[np.ndarray] = None,
         weekly_ic_version: Optional[str] = None,
+        ic_weekly_dates: Optional[Sequence[str]] = None,
+        search_space_version: str = "",
     ) -> None:
         """写入独立实验身份评估，不覆盖 trials 的最新快筛状态。
 
@@ -904,6 +925,8 @@ class Ledger:
             horizon=horizon,
             ic_weekly=ic_weekly,
             weekly_ic_version=weekly_ic_version,
+            ic_weekly_dates=ic_weekly_dates,
+            search_space_version=search_space_version,
         )
 
     def list_evaluations(self, fingerprint: str) -> List[Dict]:
@@ -1081,6 +1104,7 @@ class Ledger:
         if space_sql:
             sql += space_sql
             args.extend(space_args)
+        sql += " ORDER BY trial_id DESC"
         rows = self.conn.execute(sql, args).fetchall()
         pairs: List[tuple[Optional[list], np.ndarray]] = []
         seen_experiments: set[str] = set()
@@ -1100,8 +1124,15 @@ class Ledger:
                 if eid:
                     seen_experiments.add(eid)
 
+        eval_cols = {
+            r[1]
+            for r in self.conn.execute("PRAGMA table_info(trial_evaluations)").fetchall()
+        }
+        has_eval_dates = "ic_weekly_dates" in eval_cols
+        has_eval_space = "search_space_version" in eval_cols
+        eval_dates_expr = "ic_weekly_dates" if has_eval_dates else "'' AS ic_weekly_dates"
         eval_sql = (
-            "SELECT experiment_id, ic_weekly FROM trial_evaluations "
+            f"SELECT experiment_id, ic_weekly, {eval_dates_expr} FROM trial_evaluations "
             "WHERE ic_weekly IS NOT NULL AND length(ic_weekly) > 0"
         )
         eval_args: List = []
@@ -1122,15 +1153,27 @@ class Ledger:
             eval_sql += " AND weekly_ic_version = ?"
             eval_args.append(str(weekly_ic_version))
         if space_sql:
-            # 人工评估表没有空间归属，按空间统计时不计入（同 n_raw 口径）
-            eval_sql += " AND 1 = 0"
+            if has_eval_space:
+                eval_sql += space_sql
+                eval_args.extend(space_args)
+            else:
+                eval_sql += " AND 1 = 0"
+        eval_sql += " ORDER BY evaluation_id DESC"
         for r in self.conn.execute(eval_sql, eval_args).fetchall():
             eid = str(r["experiment_id"] or "").strip()
             if eid and eid in seen_experiments:
                 continue
             arr = np.frombuffer(r["ic_weekly"], dtype=np.float32).astype(float)
             if arr.size >= 20:
-                pairs.append((None, arr))
+                dates = None
+                if r["ic_weekly_dates"]:
+                    try:
+                        parsed = json.loads(r["ic_weekly_dates"])
+                        if isinstance(parsed, list) and len(parsed) == arr.size:
+                            dates = [str(d)[:10] for d in parsed]
+                    except (TypeError, ValueError):
+                        dates = None
+                pairs.append((dates, arr))
                 if eid:
                     seen_experiments.add(eid)
         # 全部序列均有日期时按公共周对齐（防不同批次结束日错位），否则保留原位置截尾口径
@@ -1246,6 +1289,11 @@ class Ledger:
             for r in self.conn.execute(t_sql, t_args).fetchall()
             if r["experiment_id"]
         }
+        eval_cols = {
+            r[1]
+            for r in self.conn.execute("PRAGMA table_info(trial_evaluations)").fetchall()
+        }
+        has_eval_space = "search_space_version" in eval_cols
         e_sql = "SELECT experiment_id FROM trial_evaluations WHERE 1=1"
         e_args: List = []
         if family:
@@ -1262,9 +1310,11 @@ class Ledger:
                 e_sql += " AND panel_version = ?"
                 e_args.append(str(panel_version))
         if space_sql:
-            # trial_evaluations 没有空间归属列：按空间统计时不能凭猜把人工评估
-            # 塞进任何一个族，宁可不计也不可能少算（计数偏保守方向相反，故不计）。
-            e_sql += " AND 1 = 0"
+            if has_eval_space:
+                e_sql += space_sql
+                e_args.extend(space_args)
+            else:
+                e_sql += " AND 1 = 0"
         eval_only = {
             str(r["experiment_id"])
             for r in self.conn.execute(e_sql, e_args).fetchall()
@@ -1304,6 +1354,14 @@ class Ledger:
                 tl_args.append(str(panel_version))
                 el_sql += " AND panel_version = ?"
                 el_args.append(str(panel_version))
+        if space_sql:
+            tl_sql += space_sql
+            tl_args.extend(space_args)
+            if has_eval_space:
+                el_sql += space_sql
+                el_args.extend(space_args)
+            else:
+                el_sql += " AND 1 = 0"
         legacy_trials = int(
             self.conn.execute(tl_sql, tl_args).fetchone()["c"]
         )

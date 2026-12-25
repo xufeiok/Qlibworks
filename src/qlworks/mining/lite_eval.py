@@ -1492,7 +1492,7 @@ class LiteEval:
                     s_full = pd.to_numeric(
                         ic_mat[name], errors="coerce"
                     ).replace([np.inf, -np.inf], np.nan).dropna()
-                    if int(s_full.notna().sum()) < 60:
+                    if s_full.size < 60:
                         continue
                     wk = (
                         weekly_frame[name].dropna()
