@@ -12,13 +12,13 @@
 
 用法:
   # 全量下载（断点续传）
-  python scripts/download_empty_tables.py
+  python scripts/data/download_empty_tables.py
 
   # 只补某张表
-  python scripts/download_empty_tables.py --skip money_flow stock_universe
+  python scripts/data/download_empty_tables.py --skip money_flow stock_universe
 
   # 重置某张表的进度重新下载
-  python scripts/download_empty_tables.py --reset daily_indicators
+  python scripts/data/download_empty_tables.py --reset daily_indicators
 """
 
 import json

@@ -37,6 +37,18 @@
 | `scripts/evaluation` 的历史评测变体（`batch_eval_*.py` 多版本） | 多版本并存，需按 `docs/因子开发管线组织方案.md` 的评测唯一入口收敛 | 先合并到 `batch_eval_4.py`，登记产物差异后再归档旧版 |
 | `scripts/mining` 的一次性校准与实验脚本（`*_calib*`、`*_ablation*`） | 部分为研究过程产物，输出在 `outputs/` | 保留到下一次挖掘端里程碑，再按需归档 |
 
+## 四档：根级脚手架清零（2026-12-25 晚执行）
+
+`scripts/` 根目录原有 7 个 `.py`，逐个全仓检索（py/md/yaml/json/toml/ps1/txt，417 个文件）后处置：
+
+| 文件 | 处置 | 依据 |
+|---|---|---|
+| `build.py`、`builder.py`、`builder_cont.py`、`gen_files.py`、`gen_module.py`、`gen_store.py` | `git mv` → `scripts/_archive/root_scaffolds/` | 仅被两份 docs 盘点记录提名，代码/配置零引用；`gen_store.py` 还是旧 `FactorStore` 类定义的文本副本，易被误当源码 |
+| `download_empty_tables.py` | `git mv` → `scripts/data/` | 数据侧工具（ClickHouse 空表抓取），有实际用途，按领域归位 |
+
+结果：`scripts/` 根目录 `.py` 文件数 **7 → 0**，`scripts/data` py 19 → 20。
+登记见 `scripts/_archive/root_scaffolds/README.md`。
+
 ## 维护规则
 
 - 新增脚本前先判断是否属于主流程入口；一次性任务脚本直接放 `scripts/_archive/oneoff/`。
