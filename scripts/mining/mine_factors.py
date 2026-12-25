@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from qlworks.mining import grammar as G            # noqa: E402
 from qlworks.mining import bridge                   # noqa: E402
+from qlworks.mining import quota_policy            # noqa: E402 配额口径与 run_daily 共用
 from qlworks.mining.generator import Generator      # noqa: E402
 from qlworks.mining.ledger import (  # noqa: E402
     LEGACY_PANEL_VERSION,
@@ -2130,12 +2131,14 @@ def main() -> None:
     # risk 走独立配额：它在深评准入阶段会被转投风控备选池（P0-2），不占 alpha 名额。
     # 此前混在一个 quota 里，risk 因子白吃 alpha 配额——实测 100 条批次里
     # 放行 3 条有 2 条是 risk，等于 2/3 的有效配额被浪费。
-    alpha_pool = [x for x in admitted if fam_of_fp.get(x[0]) != "risk"]
-    risk_pool = [x for x in admitted if fam_of_fp.get(x[0]) == "risk"]
-    admitted = alpha_pool[:args.quota] + risk_pool[:args.risk_quota]
-    if risk_pool:
-        print(f"  配额拆分: alpha {len(alpha_pool)} 条争 {args.quota} 个名额 / "
-              f"risk {len(risk_pool)} 条争 {args.risk_quota} 个名额（不互相挤占）")
+    # 拆池与取配额的算法统一放在 qlworks.mining.quota_policy，避免与 run_daily 双口径。
+    admitted, _quota_pool, _quota_stats = quota_policy.split_quota(
+        admitted, args.quota, args.risk_quota,
+        family_of=lambda x: fam_of_fp.get(x[0], ""),
+    )
+    if _quota_stats["risk_pool"]:
+        print(f"  配额拆分: alpha {_quota_stats['alpha_pool']} 条争 {args.quota} 个名额 / "
+              f"risk {_quota_stats['risk_pool']} 条争 {args.risk_quota} 个名额（不互相挤占）")
     for rank, (fp, _ic, _icir) in enumerate(admitted, start=1):
         ledger.mark_verdict(fp, "to_warehouse", commit=False, quota_rank=rank)
     ledger.flush()   # 必须提交：否则 to_warehouse 状态随连接关闭回滚，账本丢掉本批放行记录

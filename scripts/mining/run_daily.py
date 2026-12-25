@@ -47,6 +47,8 @@ DEFAULT_PROMOTE_LIMIT = 6
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from qlworks.mining import quota_policy as quota  # noqa: E402 配额口径唯一定义处
+
 from qlworks.mining.bridge import atomic_write_text  # noqa: E402
 from qlworks.pipeline_config import END_TIME  # noqa: E402
 from qlworks.runtime_manifest import collect_runtime_manifest  # noqa: E402
@@ -192,7 +194,7 @@ def resolve_promote_limit(
     入参:
         explicit: 显式传入的 --promote-limit；None 表示未显式指定。
         adaptive: 是否启用按积压深度自适应放大。
-        depths: _queue_depths() 结果；None 时自行读取账本。
+        depths: _queue_depths() 结果；None 时通过 depths_provider 读账本。
         base: 默认批量（6，保持既有节奏）。
         deferred_threshold: deferred 积压阈值（达到即触发放大）。
         computed_threshold: computed 积压阈值（达到即触发放大）。
@@ -200,32 +202,19 @@ def resolve_promote_limit(
     出参:
         (本批深评条数, 判定说明)。判定说明用于日志与 run_report 留痕。
     说明:
-        严重度 = max(deferred/阈值, computed/阈值)；severity<1 不放大，
-        1 对应 min_limit，2 及以上对应 max_limit，中间线性插值。
-        显式 --promote-limit 永远优先，便于夜间手工指定大批量。
+        纯算法已下沉到 qlworks.mining.quota_policy（与 mine_factors 共用同一口径），
+        本函数只负责把脚本层的账本查询 _queue_depths 注入进去，保持外部行为不变。
     """
-    if explicit is not None:
-        return int(explicit), f"显式 --promote-limit={explicit}"
-    if not adaptive:
-        return base, f"默认批量 {base}（未启用 --adaptive-promote）"
-    depths = depths if depths is not None else _queue_depths()
-    deferred = int(depths.get("deferred") or 0)
-    computed = int(depths.get("computed") or 0)
-    severity = max(
-        deferred / deferred_threshold if deferred_threshold > 0 else 0.0,
-        computed / computed_threshold if computed_threshold > 0 else 0.0,
-    )
-    if severity < 1.0:
-        return base, (
-            f"积压未达阈值（deferred={deferred}/{deferred_threshold}, "
-            f"computed={computed}/{computed_threshold}）→ 默认 {base}"
-        )
-    ratio = min((severity - 1.0) / 1.0, 1.0)
-    limit = int(round(min_limit + (max_limit - min_limit) * ratio))
-    limit = max(min_limit, min(max_limit, limit))
-    return limit, (
-        f"积压触发自适应（deferred={deferred}/{deferred_threshold}, "
-        f"computed={computed}/{computed_threshold}, severity={severity:.2f}）→ {limit}"
+    return quota.resolve_promote_limit(
+        explicit,
+        adaptive=adaptive,
+        depths=depths,
+        depths_provider=_queue_depths,
+        base=base,
+        deferred_threshold=deferred_threshold,
+        computed_threshold=computed_threshold,
+        min_limit=min_limit,
+        max_limit=max_limit,
     )
 
 
@@ -452,18 +441,17 @@ def main(argv=None) -> int:
     }
     # [P0-2] 配额与吞吐联动：快筛放行数不得超过当日深评条数，否则 to_warehouse 队列
     # 结构性堆积（历史曾积压 126 条而 computed 仅 21 条）。alpha 填满剩余名额，risk 独立。
-    risk_quota = max(0, int(args.risk_quota))
-    alpha_quota = (int(args.quota) if args.quota is not None
-                   else max(1, int(promote_limit) - risk_quota))
+    alpha_quota, risk_quota, quota_source = quota.derive_alpha_quota(
+        promote_limit, quota=args.quota, risk_quota=args.risk_quota,
+    )
     report["quota_plan"] = {
         "alpha": alpha_quota, "risk": risk_quota,
-        "source": "explicit" if args.quota is not None else "derived_from_promote_limit",
+        "source": quota_source,
         "promote_limit": int(promote_limit),
     }
-    if alpha_quota + risk_quota > int(promote_limit):
-        print(f"[配额提示] alpha {alpha_quota} + risk {risk_quota} 超过深评吞吐 "
-              f"{promote_limit}，积压会增长（显式传入的 quota 优先，不做静默下调）",
-              flush=True)
+    notice = quota.quota_pressure_notice(alpha_quota, risk_quota, promote_limit)
+    if notice:
+        print(f"[配额提示] {notice}", flush=True)
     print(f"=== run_daily {day}  seed={seed}  budget={args.budget}  "
           f"promote_limit={promote_limit} quota={alpha_quota}+{risk_quota} "
           f"admit={args.admit} ===", flush=True)
