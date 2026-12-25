@@ -280,18 +280,85 @@ def _fitness_factory(
     return _fitness
 
 
-def _select_gp_nodes(result: Mapping, budget: int) -> list[G.Node]:
-    """按 Pareto 层与拥挤距离从 GP 最终种群取固定数量候选。"""
+def _gate_short_board(raw: Mapping[str, object], spec: "FairABSpec") -> float:
+    """计算"最短板比率"：|IC| / |ICIR| / DSR 各自相对准入门槛的倍数取最小值。
+
+    入参:
+        raw:  评估器原始结果（需含 ic / icir / dsr / dsr_valid），可来自缓存
+        spec: 公平 A/B 规格，提供 min_ic / min_icir / min_dsr
+    出参:
+        float: 最短板比率，>1 表示三条统计门全部过线；不可评估时返回 -inf
+    说明:
+        准入是硬门，而 GP 的预注册五目标里只有 |ICIR| 与 DSR，没有 |IC|；
+        若选种只按拥挤距离，会优先挑多样性个体而丢掉能过门的个体。
+        这里用三门的"最短板"做质量分，直接对准准入瓶颈，不改变预注册目标集。
+    """
+    if raw.get("error"):
+        return -math.inf
+    try:
+        ic = abs(float(raw.get("ic") or 0.0))
+        icir = abs(float(raw.get("icir") or 0.0))
+    except (TypeError, ValueError):
+        return -math.inf
+    dsr = (
+        float(raw["dsr"])
+        if raw.get("dsr_valid") and raw.get("dsr") is not None
+        else float("nan")
+    )
+    ratios = []
+    if float(spec.min_ic) > 0:
+        ratios.append(ic / float(spec.min_ic))
+    if float(spec.min_icir) > 0:
+        ratios.append(icir / float(spec.min_icir))
+    if float(spec.min_dsr) > 0:
+        if not math.isfinite(dsr):
+            # DSR 不可估时无法过统计门，直接判为最差，避免"缺 DSR 反而占优"。
+            return -math.inf
+        ratios.append(dsr / float(spec.min_dsr))
+    if not ratios or not all(math.isfinite(r) for r in ratios):
+        return -math.inf
+    return float(min(ratios))
+
+
+def _select_gp_nodes(
+    result: Mapping,
+    budget: int,
+    spec: "FairABSpec | None" = None,
+    evaluator=None,
+) -> list[G.Node]:
+    """按 Pareto 层取固定数量候选：层内质量优先、拥挤距离仅作并列打破。
+
+    入参:
+        result:    run_gp_search 的输出（需 final_individuals）
+        budget:    需要取出的候选数量
+        spec:      可选的公平 A/B 规格；提供时启用质量优先排序
+        evaluator: 可选的统一评估器；提供时用其缓存取 |IC|/|ICIR|/DSR 计算质量分
+    出参:
+        list[G.Node]: 去重后的候选表达式节点，长度至多 budget
+    说明:
+        不提供 spec/evaluator 时退化为旧的"拥挤距离优先"，保持向后兼容。
+    """
     individuals: list[GPIndividual] = list(result["final_individuals"])
     metrics = [ind.metrics for ind in individuals]
     fronts = pareto_fronts(metrics)
     ordered: list[GPIndividual] = []
     for front in fronts:
         crowd = crowding_distances(metrics, front)
-        ranked = sorted(
-            front,
-            key=lambda idx: (-crowd.get(idx, 0.0), individuals[idx].fingerprint),
-        )
+        if spec is not None and evaluator is not None:
+            # 质量优先：同一 Pareto 层内先按准入门最短板排序，避免"多样性专挑"挤掉可准入个体。
+            ranked = sorted(
+                front,
+                key=lambda idx: (
+                    -_gate_short_board(evaluator.raw(individuals[idx].node), spec),
+                    -crowd.get(idx, 0.0),
+                    individuals[idx].fingerprint,
+                ),
+            )
+        else:
+            ranked = sorted(
+                front,
+                key=lambda idx: (-crowd.get(idx, 0.0), individuals[idx].fingerprint),
+            )
         ordered.extend(individuals[idx] for idx in ranked)
     out: list[G.Node] = []
     seen: set[str] = set()
@@ -438,7 +505,9 @@ def _generate_candidates(
                 evaluation_budget=search_budget,
                 fitness_fn=fitness,
             )
-            nodes_by_seed[int(seed)] = _select_gp_nodes(result, spec.n_candidates)
+            nodes_by_seed[int(seed)] = _select_gp_nodes(
+                result, spec.n_candidates, spec, evaluator
+            )
             seen.update(result.get("evaluated_fingerprints") or ())
     else:
         raise ValueError(f"未知策略: {strategy}")
@@ -450,6 +519,28 @@ def _generate_candidates(
             )
     elapsed = max(0.0, float(clock() - start))
     return nodes_by_seed, evaluator, elapsed
+
+
+def _median_of(records: Sequence[Mapping], getter) -> float | None:
+    """对记录列表按 getter 取值后取中位数；无有限值时返回 None。
+
+    入参:
+        records: 原始评估结果列表
+        getter:  单条记录到数值的映射函数
+    出参:
+        float | None: 中位数，或 None 表示样本为空/全非有限
+    """
+    values = []
+    for rec in records:
+        try:
+            val = float(getter(rec))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            values.append(val)
+    if not values:
+        return None
+    return float(np.median(values))
 
 
 def _strategy_metrics(
@@ -464,6 +555,7 @@ def _strategy_metrics(
     per_seed: list[dict] = []
     n_deep_total = 0
     admitted_records: list[dict] = []
+    gate_samples: list[dict] = []
 
     for seed in spec.seeds:
         nodes = list(nodes_by_seed.get(int(seed), []))
@@ -505,6 +597,7 @@ def _strategy_metrics(
                 and raw["net_marginal"] > spec.min_net_marginal
             )
             record = {**raw, "dsr": dsr_value, "admitted": admitted}
+            gate_samples.append(record)
             if admitted:
                 admitted_records.append(record)
                 seed_admitted.append(raw["fingerprint"])
@@ -548,6 +641,23 @@ def _strategy_metrics(
         if math.isfinite(raw["net_marginal"])
     ]
     pbo_value = pbo_result.get("pbo")
+    # PBO 只在未触边、且因子间不高度共线时才有区分力；否则仅记录数值、不参与比较。
+    pbo_discountable = bool(
+        pbo_value is not None
+        and np.isfinite(pbo_value)
+        and not pbo_result.get("degenerate", False)
+        and not pbo_result.get("saturated", False)
+    )
+    # 深评样本的门槛分布：用于判断"准入门是否过松"（若多数臂接近 100% 过线，说明门几乎不筛）。
+    deep_gate_summary = {
+        "n_samples": int(len(gate_samples)),
+        "median_abs_ic": _median_of(gate_samples, lambda r: abs(float(r.get("ic", 0.0)) or 0.0)),
+        "median_abs_icir": _median_of(gate_samples, lambda r: abs(float(r.get("icir", 0.0)) or 0.0)),
+        "median_dsr": _median_of(gate_samples, lambda r: float(r.get("dsr", float("nan")) or float("nan"))),
+        "median_net_marginal": _median_of(
+            gate_samples, lambda r: float(r.get("net_marginal", float("nan")) or float("nan"))
+        ),
+    }
     return {
         "strategy": strategy,
         "n_candidates_per_seed": int(spec.n_candidates),
@@ -576,6 +686,8 @@ def _strategy_metrics(
             key: (None if isinstance(val, float) and not np.isfinite(val) else val)
             for key, val in pbo_result.items()
         },
+        "pbo_discountable": pbo_discountable,
+        "deep_gate_summary": deep_gate_summary,
         "portfolio_net_marginal": (
             float(np.mean(net_values)) if net_values else None
         ),

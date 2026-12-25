@@ -247,18 +247,27 @@ def deflated_sharpe_from_series(
 deflated_sharpe_from_weekly_ic = deflated_sharpe_from_series
 
 
-def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
+def pbo(ic_matrix: np.ndarray, n_blocks: int = 16, demean: bool = False) -> dict:
     """Probability of Backtest Overfitting（CSCV）。
 
     入参:
         ic_matrix: (T, N) 周频 IC 矩阵，行=周，列=因子；NaN 以 0 中性填补
         n_blocks:  等分块数，必须是偶数，默认 16
+        demean:    是否先按列去均值（默认 False，保持旧口径）
     出参:
-        dict: pbo / n_splits / n_factors / n_obs / median_logit
+        dict: pbo / n_splits / n_factors / n_obs / median_logit /
+              n_blocks / avg_pair_corr / degenerate（可选 note）
     说明:
         块级聚合后组合，避免复制大矩阵：每块的 sum/sumsq/count 预先算好，
         训练集统计量 = 选中块的聚合相加，复杂度 O(C(S,S/2)×N) 而非 O(×T)。
         n_blocks 会按 T 自动下调（T < 4×n_blocks 时块太薄，统计量不稳）。
+        边界:
+          - T<8 或 N<2、有效列不足、块数不足时 pbo 返回 NaN 并附 note。
+          - demean=True 时衡量的是"相对强弱是否在样本外延续"；不去均值时，
+            因子间 IC 均值差异远大于抽样误差，排名几乎不反转，PBO 会系统性
+            趋近 0（恒等饱和），只能说明强弱分明，不能作为过拟合证据。
+        异常:
+          内部 NaN 以 0 填充并单独记有限值掩码，不抛异常。
     """
     mat = np.asarray(ic_matrix, dtype=float)
     if mat.ndim != 2 or mat.shape[0] < 8 or mat.shape[1] < 2:
@@ -284,8 +293,15 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
             "median_logit": float("nan"),
             "note": "有效非退化列不足（需至少 2 条有限且非常数序列）",
         }
-    # 保留足够有限的列后，再对局部缺失按中性 0 填充。
+    # 记录有限值掩码后再对局部缺失按中性 0 填充，避免缺失周被计入块分母压低均值/方差估计。
+    finite_mask = np.isfinite(mat).astype(float)
     mat = np.where(np.isfinite(mat), mat, 0.0)
+    if demean:
+        # 按列去均值：剔除"因子间 IC 均值高低"这一几乎恒定的成分，
+        # 只留时序波动，CSCV 的样本内外排序才有被噪声反转的余地。
+        col_cnt = finite_mask.sum(axis=0)
+        col_mean = mat.sum(axis=0) / np.maximum(col_cnt, 1.0)
+        mat = mat - col_mean
 
     # 块数自适应：保证每块至少 2 期
     s = int(min(n_blocks, T // 2))
@@ -301,9 +317,10 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
     bcnt = np.zeros((s, n_valid))
     for i in range(s):
         blk = mat[edges[i]:edges[i + 1]]
+        msk = finite_mask[edges[i]:edges[i + 1]]
         bsum[i] = blk.sum(axis=0)
         bsq[i] = (blk ** 2).sum(axis=0)
-        bcnt[i] = blk.shape[0]
+        bcnt[i] = msk.sum(axis=0)
 
     half = s // 2
     logits = []
@@ -313,25 +330,56 @@ def pbo(ic_matrix: np.ndarray, n_blocks: int = 16) -> dict:
         te_sum, te_sq, te_cnt = bsum[test_idx].sum(0), bsq[test_idx].sum(0), bcnt[test_idx].sum(0)
 
         def _sr(s_, sq_, c_):
-            mu = s_ / c_
-            var = np.maximum(sq_ / c_ - mu ** 2, 1e-12)
-            return mu / np.sqrt(var)
+            safe_c = np.maximum(c_, 1.0)
+            mu = s_ / safe_c
+            var = np.maximum(sq_ / safe_c - mu ** 2, 1e-12)
+            sr = mu / np.sqrt(var)
+            return np.where(c_ >= 2.0, sr, -np.inf)
 
         sr_tr = _sr(tr_sum, tr_sq, tr_cnt)
+        if not np.isfinite(sr_tr).any():
+            continue
         best = int(np.argmax(sr_tr))
         sr_te = _sr(te_sum, te_sq, te_cnt)
-        # 测试集排名：1=最差，N=最好
-        rank = int((sr_te <= sr_te[best]).sum())
-        omega = rank / (n_valid + 1.0)
+        if not np.isfinite(sr_te[best]):
+            continue
+        # 测试集排名（平均秩处理并列，避免并列值偏向高排名）：1=最差，N=最好
+        valid_te = np.isfinite(sr_te)
+        n_te = int(valid_te.sum())
+        lt_cnt = int((sr_te[valid_te] < sr_te[best]).sum())
+        eq_cnt = int((sr_te[valid_te] == sr_te[best]).sum())
+        rank = lt_cnt + 0.5 * (eq_cnt + 1.0)
+        omega = rank / (n_te + 1.0)
         omega = min(max(omega, 1e-6), 1 - 1e-6)
         logits.append(math.log(omega / (1 - omega)))
 
     logits = np.array(logits)
-    return {
-        "pbo": float((logits <= 0).mean()),
+    # 共线性诊断：IC 序列若高度同步，CSCV 的排序几乎不反转，PBO 会退化到 0。
+    # 这类 0 不是"没有过拟合"，而是"不可辨识"，必须单独标记，避免被当成稳健性证据。
+    with np.errstate(invalid="ignore", divide="ignore"):
+        corr = np.corrcoef(mat.T)
+    off_diag = corr[~np.eye(corr.shape[0], dtype=bool)]
+    avg_pair_corr = float(np.nanmean(np.abs(off_diag))) if off_diag.size else 0.0
+    degenerate = bool(avg_pair_corr >= 0.9)
+    pbo_value = float((logits <= 0).mean())
+    saturated = bool(pbo_value <= 1e-12 or pbo_value >= 1.0 - 1e-12)
+    out = {
+        "pbo": pbo_value,
         "n_splits": int(len(logits)),
         "n_factors": int(mat.shape[1]),
         "n_obs": int(T),
         "median_logit": float(np.median(logits)) if len(logits) else float("nan"),
         "n_blocks": int(s),
+        "avg_pair_corr": avg_pair_corr,
+        "degenerate": degenerate,
+        "saturated": saturated,
+        "demeaned": bool(demean),
     }
+    if degenerate:
+        out["note"] = "IC 序列平均 |相关| ≥ 0.9，CSCV 排名几乎不反转，PBO 退化，不可作为过拟合证据"
+    elif saturated:
+        out["note"] = (
+            "PBO 触边（0 或 1）：半样本期数过多，IC 均值差异远超抽样误差，"
+            "排名几乎必然延续或必然反转，该设定下 PBO 无区分力"
+        )
+    return out
