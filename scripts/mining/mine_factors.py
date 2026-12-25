@@ -1385,6 +1385,11 @@ def main() -> None:
                          "只对快筛候选复算，不对全量做，避免求值成本翻倍")
     ap.add_argument("--verify-ic-keep", type=float, default=0.5,
                     help="辅助面板 |IC| 相对主面板的最低保留比例")
+    ap.add_argument("--verify-cache-scope", choices=["window", "strict"], default="window",
+                    help="[P0-1] 辅助面板的缓存签名作用域：window=只认窗口内交易日与"
+                         "标签管线源码摘要，qlib 数据追加刷新后仍命中缓存（默认）；"
+                         "strict=数据源任一文 mtime 变化即失效（与主面板一致）。"
+                         "复核面板不进入实验身份，故允许窗口级口径")
     ap.add_argument("--verify-split", default="2016-12-31",
                     help="分时段一致性切分日：前段 ≤ 该日 < 后段")
     ap.add_argument("--neut-ic-families", default="quality,value",
@@ -2018,14 +2023,16 @@ def main() -> None:
     _verify_passing = [p for p in passing if fam_of_fp.get(p[0]) != "risk"]
     if _vseeds and _verify_passing:
         print(f"  [面板轮换] 候选 {len(_verify_passing)} 条做辅助面板复核"
-              f"（seed={_vseeds}，切分 {args.verify_split}，保留线 {args.verify_ic_keep:.0%}）...")
+              f"（seed={_vseeds}，切分 {args.verify_split}，保留线 {args.verify_ic_keep:.0%}，"
+              f"缓存作用域 {args.verify_cache_scope}）...")
         ic_main_map = {p[0]: p[1] for p in _verify_passing}
         # 与主面板判定口径对齐：需要正交的因子在辅助面板上也要先正交再算 IC
         _neut_fp = {r["fp"] for r in rows if r.get("neut_used") == "indmv"}
         for _s in _vseeds:
             try:
                 ev_aux = LiteEval(n_instruments=args.n_instruments, start=args.start,
-                                  end=args.end, seed=_s)
+                                  end=args.end, seed=_s,
+                                  cache_scope=args.verify_cache_scope)
                 ev_aux.prepare()
             except Exception as exc:                # noqa: BLE001
                 print(f"    [警告] 辅助面板 seed={_s} 准备失败，跳过该面板: {exc}")

@@ -43,6 +43,7 @@ from __future__ import annotations
 import os
 import json
 import sys
+import hashlib
 import tempfile
 import time
 from pathlib import Path
@@ -76,6 +77,40 @@ DEFAULT_START = MINING_START_DATE
 DEFAULT_END = MINING_END_DATE
 DEFAULT_SEED = 7
 SAMPLE_ALGO_VERSION = "pit_multi_snapshot_v3"
+
+# 面板缓存签名作用域：
+#   strict  —— 数据源任一相关文件（日历/股票池/特征 bin）mtime 变化即失效，
+#              口径最保守，默认沿用（历史 panel_version 与实验身份依赖它）。
+#   window  —— 只认"窗口内内容"：股票池字节、[start,end] 内的交易日列表、
+#              标签管线源码摘要与资格过滤开关；忽略特征 bin 的 mtime。
+#              qlib 数据是追加式物化，新日期写进窗口之外不会改动窗口内的历史行，
+#              因此追加刷新不应让已结束的历史窗口缓存整批失效（实测：一次数据刷新
+#              会让 7 份面板全部重建，800 股 × 2431 日约 3 分钟/份）。
+#              仅用于"复核类"面板（结果是方向一致性判据，不写入实验身份）。
+CACHE_SCOPES = ("strict", "window")
+
+
+def _digest_files(paths: Sequence[Path]) -> str:
+    """对若干源码文件取内容摘要，供 window 作用域签名使用。
+
+    入参:
+        paths: 需要纳入签名的文件路径列表。
+    出参:
+        8 位十六进制摘要；文件不可读时用路径字面量参与哈希（不静默忽略）。
+    边界:
+        只读文件内容，不写盘；不缓存结果，调用方负责按实例缓存。
+    异常:
+        无（读取失败被捕获并降级为路径字面量）。
+    """
+    h = hashlib.sha1()
+    for path in paths:
+        try:
+            h.update(Path(path).read_bytes())
+        except OSError:
+            h.update(str(path).encode("utf-8"))
+        h.update(b"|")
+    return h.hexdigest()[:8]
+
 
 # 辅助轴字段：必须进面板供中性化使用，但绝不能进 G.numeric_fields()
 # （那是生成器的算术原子池，行业编码参与加减乘除会产出无意义表达式）。
@@ -115,7 +150,16 @@ def cleanup_stale_cache(
         n_instruments=1, start=DEFAULT_START, end=DEFAULT_END, cache_dir=str(cache)
     )
     fields_sig = probe._fields_sig()
-    sample_sig = probe._sample_sig()
+    # strict 与 window 两种作用域各自有一组合法签名，二者都要保留：
+    # 只按 strict 判定会把复核面板的 window 缓存误删，下次复核立刻退回分钟级重建。
+    sample_sigs = {probe._sample_sig()}
+    try:
+        sample_sigs.add(LiteEval(
+            n_instruments=1, start=DEFAULT_START, end=DEFAULT_END,
+            cache_dir=str(cache), cache_scope="window",
+        )._sample_sig())
+    except Exception:
+        pass
     now = time.time()
     stale = []
     errors = []
@@ -128,21 +172,23 @@ def cleanup_stale_cache(
             continue
         is_panel = (
             name.startswith("panel_")
-            and (
-                name.endswith(f"_{fields_sig}_{sample_sig}.parquet")
-                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.npz")
-                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.npy")
-                or name.endswith(f"_{fields_sig}_{sample_sig}.wide.meta.json")
+            and any(
+                name.endswith(f"_{fields_sig}_{sig}.parquet")
+                or name.endswith(f"_{fields_sig}_{sig}.wide.npz")
+                or name.endswith(f"_{fields_sig}_{sig}.wide.npy")
+                or name.endswith(f"_{fields_sig}_{sig}.wide.meta.json")
+                for sig in sample_sigs
             )
         )
-        is_label = name.startswith("label") and (
-            name.endswith(f"_{sample_sig}.parquet")
-            or name.endswith(f"_{sample_sig}.wide.npy")
-            or name.endswith(f"_{sample_sig}.wide.meta.json")
+        is_label = name.startswith("label") and any(
+            name.endswith(f"_{sig}.parquet")
+            or name.endswith(f"_{sig}.wide.npy")
+            or name.endswith(f"_{sig}.wide.meta.json")
+            for sig in sample_sigs
         )
         is_ref = (
             name.startswith("ref_v2_")
-            and name.endswith(f"_{sample_sig}_{fields_sig}.parquet")
+            and any(name.endswith(f"_{sig}_{fields_sig}.parquet") for sig in sample_sigs)
         )
         is_known_cache = name.startswith(("panel_", "label", "ref_"))
         is_orphan_tmp = name.endswith(".tmp") and age >= max(float(min_age_seconds or 0.0), 3600.0)
@@ -423,11 +469,15 @@ class LiteEval:
     def __init__(self, n_instruments: int = DEFAULT_N, start: str = DEFAULT_START,
                  end: str = DEFAULT_END, cache_dir: Optional[str] = None,
                  seed: int = DEFAULT_SEED, subtree_cache_mb: int = 128,
-                 eligibility_filter: bool = True):
+                 eligibility_filter: bool = True, cache_scope: str = "strict"):
+        if cache_scope not in CACHE_SCOPES:
+            raise ValueError(f"未知 cache_scope: {cache_scope}（可选 {CACHE_SCOPES}）")
         self.n = int(n_instruments)
         self.start = start
         self.end = end
         self.seed = int(seed)
+        # 缓存签名作用域：strict=数据源任一文变更即失效；window=只认窗口内内容
+        self.cache_scope = str(cache_scope)
         # 子树结果缓存（公共子式复用）；<=0 关闭。worker 各自持有，按字节上限淘汰。
         self._sub_cache = G.SubtreeCache(max_bytes=int(subtree_cache_mb) * 1024 * 1024)
         self.eligibility_filter = bool(eligibility_filter)
@@ -472,8 +522,33 @@ class LiteEval:
         all_fields = list(G.numeric_fields()) + list(AXIS_FIELDS)
         return hashlib.sha1("|".join(sorted(all_fields)).encode()).hexdigest()[:8]
 
+    def _window_calendar_digest(self) -> str:
+        """返回 [start, end] 窗口内交易日列表的摘要（window 作用域专用）。
+
+        入参: 无，使用实例的 start/end。
+        出参: 8 位十六进制摘要；日历不可读时返回 "cal_unavailable"。
+        边界: 只保留窗口内的日期——窗口之后追加的新交易日不参与摘要，
+              这正是 window 作用域"追加刷新不失效"的依据。
+        异常: 无（读取失败降级为固定标记，签名随之退化到 strict 级别的保守）。
+        """
+        from qlworks.config import QLIB_DATA_DIR
+
+        cal = Path(QLIB_DATA_DIR) / "calendars" / "day.txt"
+        try:
+            lines = [ln.strip() for ln in cal.read_text(encoding="utf-8").splitlines()
+                     if ln.strip()]
+        except OSError:
+            return "cal_unavailable"
+        lo, hi = str(self.start)[:10], str(self.end)[:10]
+        inside = [d for d in lines if lo <= d <= hi]
+        return hashlib.sha1("|".join(inside).encode("ascii")).hexdigest()[:8]
+
     def _sample_sig(self) -> str:
-        """股票池、研究协议与数据快照签名，防止池/数据更新后误命中旧缓存。"""
+        """股票池、研究协议与数据快照签名，防止池/数据更新后误命中旧缓存。
+
+        strict（默认）: 日历/股票池/特征 bin 的 mtime 全部参与，任何数据刷新或代码变更都会失效。
+        window:        只认窗口内交易日、股票池字节与标签管线源码摘要，追加新日期不会失效。
+        """
         if self._sample_sig_value:
             return self._sample_sig_value
         import hashlib
@@ -484,7 +559,6 @@ class LiteEval:
             raw = pool.read_bytes()
         except Exception:
             raw = str(pool).encode("utf-8")
-        data_sig = self.qlib_source_sig()
         h = hashlib.sha1()
         h.update(SAMPLE_ALGO_VERSION.encode("ascii"))
         h.update(b"|")
@@ -494,7 +568,18 @@ class LiteEval:
             f"|elig={int(FILTER_ST)}:{int(FILTER_NEW_STOCKS)}:"
             f"{int(FILTER_LIMIT_UPDOWN)}:{int(self.eligibility_filter)}".encode("ascii")
         )
-        h.update(f"|data={data_sig}".encode("ascii"))
+        if self.cache_scope == "window":
+            # 窗口作用域：数据侧只认窗口内内容，代码侧只认影响标签口径的三个源文件
+            _pkg = Path(__file__).resolve().parents[1]
+            code_sig = _digest_files([
+                _pkg / "evaluation" / "label_pipeline.py",
+                _pkg / "factors" / "filter_utils.py",
+                _pkg / "pipeline_config.py",
+            ])
+            h.update(f"|scope=window|cal={self._window_calendar_digest()}".encode("ascii"))
+            h.update(f"|code={code_sig}".encode("ascii"))
+        else:
+            h.update(f"|data={self.qlib_source_sig()}".encode("ascii"))
         self._sample_sig_value = h.hexdigest()[:8]
         return self._sample_sig_value
 
