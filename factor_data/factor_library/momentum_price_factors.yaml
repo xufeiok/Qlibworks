@@ -648,7 +648,7 @@ factors:
 - name: Alpha185
   category: 量价形态
   expression:
-    qlib: Rank((-1*((1-($open/$close))^2)))
+    qlib: CSRank((-1*((1-($open/$close))^2)))
     duckdb: PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY (-1*((1-(open/close))^2)))
   meaning: '【原始公式】
 
@@ -808,7 +808,7 @@ factors:
 - name: Alpha37
   category: 量价形态
   expression:
-    qlib: (-1*Rank(((Sum($open,5)*Sum(($close/Ref($close,1)-1),5))-Ref((Sum($open,5)*Sum(($close/Ref($close,1)-1),5)),10))))
+    qlib: (-1*CSRank(((Sum($open,5)*Sum(($close/Ref($close,1)-1),5))-Ref((Sum($open,5)*Sum(($close/Ref($close,1)-1),5)),10))))
     duckdb: "WITH r AS (\n  SELECT ts_code, trade_date, open,\n         close / LAG(close, 1) OVER w - 1 AS ret1\n  FROM _raw\n  WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date)\n),\ns1 AS (\n  SELECT ts_code, trade_date,\n         SUM(open) OVER w5 AS sum_open5,\n         SUM(ret1) OVER w5 AS sum_ret5\n  FROM r\n  WINDOW w5 AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)\n),\ns2 AS (\n  SELECT ts_code, trade_date,\n         (sum_open5 * sum_ret5)\n         - LAG(sum_open5 * sum_ret5, 10) OVER (PARTITION BY ts_code ORDER BY trade_date) AS q\n  FROM s1\n)\nSELECT ts_code, trade_date,\n       (-1 * PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY q)) AS value\nFROM s2\nWHERE q IS NOT NULL\n"
   meaning: '【原始公式】
 
@@ -872,7 +872,7 @@ factors:
 - name: Alpha42
   category: 量价形态
   expression:
-    qlib: ((-1*Rank(Std($high,10)))*Corr($high,$volume,10))
+    qlib: ((-1*CSRank(Std($high,10)))*Corr($high,$volume,10))
     duckdb: "WITH s1 AS (\n  SELECT ts_code, trade_date,\n         STDDEV_SAMP(high) OVER w AS std_high,\n         CORR(high, volume) OVER w AS corr_hv\n  FROM _raw\n  WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW)\n)\nSELECT ts_code, trade_date,\n       (-1 * PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY std_high) * corr_hv) AS value\nFROM s1\nWHERE std_high IS NOT NULL\n"
   meaning: '【原始公式】
 
@@ -904,7 +904,7 @@ factors:
 - name: Alpha48
   category: 量价形态
   expression:
-    qlib: (-1*((Rank(((Sign(($close-Ref($close,1)))+Sign((Ref($close,1)-Ref($close,2))))+Sign((Ref($close,2)-Ref($close,3))))))*Sum($volume,5))/Sum($volume,20))
+    qlib: (-1*((CSRank(((Sign(($close-Ref($close,1)))+Sign((Ref($close,1)-Ref($close,2))))+Sign((Ref($close,2)-Ref($close,3))))))*Sum($volume,5))/Sum($volume,20))
     duckdb: "WITH s1 AS (\n  SELECT ts_code, trade_date,\n         SIGN(close - LAG(close, 1) OVER w)\n         + SIGN(LAG(close, 1) OVER w - LAG(close, 2) OVER w)\n         + SIGN(LAG(close, 2) OVER w - LAG(close, 3) OVER w) AS sgn,\n         SUM(volume) OVER w5 AS sum_vol5,\n         SUM(volume) OVER w20 AS sum_vol20\n  FROM _raw\n  WINDOW w   AS (PARTITION BY ts_code ORDER BY trade_date),\n         w5  AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),\n         w20 AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW)\n)\nSELECT ts_code, trade_date,\n       (-1 * (PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY sgn)\n              * sum_vol5 / NULLIF(sum_vol20, 0))) AS value\nFROM s1\nWHERE sum_vol20 IS NOT NULL\n"
   meaning: '【原始公式】
 
@@ -952,7 +952,7 @@ factors:
 - name: Alpha6
   category: 量价形态
   expression:
-    qlib: (Rank(Sign(Delta(((($open*0.85)+($high*0.15))),4)))*-1)
+    qlib: (CSRank(Sign(Delta(((($open*0.85)+($high*0.15))),4)))*-1)
     duckdb: "WITH base AS (\n  SELECT ts_code, trade_date,\n         SIGN((open * 0.85 + high * 0.15) - LAG(open * 0.85 + high * 0.15, 4)\n              OVER (PARTITION BY ts_code ORDER BY trade_date)) AS s\n  FROM _raw\n)\nSELECT ts_code, trade_date,\n       (-1 * PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY s)) AS value\nFROM base\nWHERE s IS NOT NULL\n"
   meaning: '【原始公式】
 
@@ -1111,7 +1111,7 @@ factors:
 - name: Alpha83
   category: 量价形态
   expression:
-    qlib: (-1*Rank(Cov(Rank($high),Rank($volume),5)))
+    qlib: (-1*CSRank(Cov(CSRank($high),CSRank($volume),5)))
     duckdb: "WITH s1 AS (\n  SELECT ts_code, trade_date,\n         PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY high) AS rk_high,\n         PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS rk_vol\n  FROM _raw\n),\ns2 AS (\n  SELECT ts_code, trade_date,\n         COVAR_SAMP(rk_high, rk_vol) OVER (\n           PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW\n         ) AS cov_rk\n  FROM s1\n)\nSELECT ts_code, trade_date,\n       (-1 * PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY cov_rk)) AS value\nFROM s2\nWHERE cov_rk IS NOT NULL\n"
   meaning: '【原始公式】
 
@@ -4615,7 +4615,7 @@ factors:
 - name: Alpha1
   category: 量价形态
   expression:
-    qlib: "(-1 * Corr(Rank(Delta(Log($volume),1)),Rank((($close-$open)/$open)),6))"
+    qlib: "(-1 * Corr(CSRank(Delta(Log($volume),1)),CSRank((($close-$open)/$open)),6))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LN(NULLIF(volume, 0)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -4646,7 +4646,7 @@ factors:
 - name: Alpha8
   category: 量价形态
   expression:
-    qlib: "Rank(Delta((((($high+$low)/2)*0.2)+($vwap*0.8)),4))-1"
+    qlib: "CSRank(Delta((((($high+$low)/2)*0.2)+($vwap*0.8)),4))-1"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((((high + low) / NULLIF(2, 0)) * 0.2) + (vwap * 0.8)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 4) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -4692,7 +4692,7 @@ factors:
 - name: Alpha12
   category: 量价形态
   expression:
-    qlib: "(Rank(($open-(Sum($vwap,10)/10)))) * (-1 * (Rank(Abs(($close-$vwap)))))"
+    qlib: "(CSRank(($open-(Sum($vwap,10)/10)))) * (-1 * (CSRank(Abs(($close-$vwap)))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(SUM(vwap) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (open - (f1 / NULLIF(10, 0)))) AS DOUBLE) AS f2 FROM s1),
@@ -4706,7 +4706,7 @@ factors:
 - name: Alpha16
   category: 量价形态
   expression:
-    qlib: "(-1*Ts_Max(Rank(Corr(Rank($volume),Rank($vwap),5)),5))"
+    qlib: "(-1*Ts_Max(CSRank(Corr(CSRank($volume),CSRank($vwap),5)),5))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY vwap) AS DOUBLE) AS f2 FROM s1),
@@ -4722,7 +4722,7 @@ factors:
 - name: Alpha17
   category: 量价形态
   expression:
-    qlib: "Rank(($vwap-Max($vwap,15)))^Delta($close,5)"
+    qlib: "CSRank(($vwap-Max($vwap,15)))^Delta($close,5)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MAX(vwap) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 14 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (vwap - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -4797,7 +4797,7 @@ factors:
 - name: Alpha25
   category: 量价形态
   expression:
-    qlib: "((-1*Rank((Delta($close,7)(1-Rank(Decaylinear(($volume/Mean($volume,20)),9))))))(1+Rank(Sum(($close/Ref($close,1)-1),250))))"
+    qlib: "((-1*CSRank((Delta($close,7)(1-CSRank(Decaylinear(($volume/Mean($volume,20)),9))))))(1+CSRank(Sum(($close/Ref($close,1)-1),250))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((close - LAG(close, 7) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -4867,7 +4867,7 @@ factors:
 - name: Alpha32
   category: 量价形态
   expression:
-    qlib: "(-1*Sum(Rank(Corr(Rank($high),Rank($volume),3)),3))"
+    qlib: "(-1*Sum(CSRank(Corr(CSRank($high),CSRank($volume),3)),3))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY high) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f2 FROM s1),
@@ -4883,7 +4883,7 @@ factors:
 - name: Alpha33
   category: 量价形态
   expression:
-    qlib: "((((-1*Ts_Min($low,5))+Ref(Ts_Min($low,5),5))*Rank(((Sum(($close/Ref($close,1)-1),240)-Sum(($close/Ref($close,1)-1),20))/220)))*Ts_Rank($volume,5))"
+    qlib: "((((-1*Ts_Min($low,5))+Ref(Ts_Min($low,5),5))*CSRank(((Sum(($close/Ref($close,1)-1),240)-Sum(($close/Ref($close,1)-1),20))/220)))*Ts_Rank($volume,5))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MIN(low) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(LAG(f1, 5) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f2 FROM s1),
@@ -4903,7 +4903,7 @@ factors:
 - name: Alpha35
   category: 量价形态
   expression:
-    qlib: "(Min(Rank(Decaylinear(Delta($open,1),15)),Rank(Decaylinear(Corr(($volume),(($open*0.65)+($open*0.35)),17),7)))*-1)"
+    qlib: "(Min(CSRank(Decaylinear(Delta($open,1),15)),CSRank(Decaylinear(Corr(($volume),(($open*0.65)+($open*0.35)),17),7)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((open - LAG(open, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 14 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (15 * (15 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -4921,7 +4921,7 @@ factors:
 - name: Alpha36
   category: 量价形态
   expression:
-    qlib: "Rank(Sum(Corr(Rank($volume),Rank($vwap)),6),2)"
+    qlib: "Rank(Sum(Corr(CSRank($volume),CSRank($vwap)),6),2)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY vwap) AS DOUBLE) AS f2 FROM s1),
@@ -4937,7 +4937,7 @@ factors:
 - name: Alpha39
   category: 量价形态
   expression:
-    qlib: "((Rank(Decaylinear(Delta(($close),2),8))-Rank(Decaylinear(Corr((($vwap*0.3)+($open*0.7)),Sum(Mean($volume,180),37),14),12)))*-1)"
+    qlib: "((CSRank(Decaylinear(Delta(($close),2),8))-CSRank(Decaylinear(Corr((($vwap*0.3)+($open*0.7)),Sum(Mean($volume,180),37),14),12)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((close - LAG(close, 2) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 7 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (8 * (8 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -4957,7 +4957,7 @@ factors:
 - name: Alpha41
   category: 量价形态
   expression:
-    qlib: "(Rank(Max(Delta(($vwap),3),5))*-1)"
+    qlib: "(CSRank(Max(Delta(($vwap),3),5))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((vwap - LAG(vwap, 3) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(MAX(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5003,7 +5003,7 @@ factors:
 - name: Alpha45
   category: 量价形态
   expression:
-    qlib: "(Rank(Delta(((($close*0.6)+($open*0.4))),1))*Rank(Corr($vwap,Mean($volume,150),15)))"
+    qlib: "(CSRank(Delta(((($close*0.6)+($open*0.4))),1))*CSRank(Corr($vwap,Mean($volume,150),15)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((close * 0.6) + (open * 0.4)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -5103,7 +5103,7 @@ factors:
 - name: Alpha54
   category: 量价形态
   expression:
-    qlib: "(-1*Rank((Std(Abs($close-$open),10)+($close-$open))+Corr($close,$open,10)))"
+    qlib: "(-1*CSRank((Std(Abs($close-$open),10)+($close-$open))+Corr($close,$open,10)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(ABS((close - open)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(STDDEV_SAMP(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5134,7 +5134,7 @@ factors:
 - name: Alpha56
   category: 量价形态
   expression:
-    qlib: "(Rank(($open-Ts_Min($open,12)))<Rank((Rank(Corr(Sum((($high   +$low)/2),19),Sum(Mean($volume,40),19),13))^5)))"
+    qlib: "(CSRank(($open-Ts_Min($open,12)))<CSRank((CSRank(Corr(Sum((($high   +$low)/2),19),Sum(Mean($volume,40),19),13))^5)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MIN(open) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (open - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -5196,7 +5196,7 @@ factors:
 - name: Alpha61
   category: 量价形态
   expression:
-    qlib: "(Max(Rank(Decaylinear(Delta($vwap,1),12)),Rank(Decaylinear(Rank(Corr(($low),Mean($volume,80),8)),17)))*-1)"
+    qlib: "(Max(CSRank(Decaylinear(Delta($vwap,1),12)),CSRank(Decaylinear(CSRank(Corr(($low),Mean($volume,80),8)),17)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((vwap - LAG(vwap, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (12 * (12 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -5215,7 +5215,7 @@ factors:
 - name: Alpha62
   category: 量价形态
   expression:
-    qlib: "(-1*Corr($high,Rank($volume),5))"
+    qlib: "(-1*Corr($high,CSRank($volume),5))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(CORR(high, f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1)
@@ -5244,7 +5244,7 @@ factors:
 - name: Alpha64
   category: 量价形态
   expression:
-    qlib: "(Max(Rank(Decaylinear(Corr(Rank($vwap),Rank($volume),4),4)),Rank(Decaylinear(Max(Corr(Rank($close),Rank(Mean($volume,60)),4),13),14)))*-1)"
+    qlib: "(Max(CSRank(Decaylinear(Corr(CSRank($vwap),CSRank($volume),4),4)),CSRank(Decaylinear(Max(Corr(CSRank($close),CSRank(Mean($volume,60)),4),13),14)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY vwap) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f2 FROM s1),
@@ -5313,7 +5313,7 @@ factors:
 - name: Alpha73
   category: 量价形态
   expression:
-    qlib: "((Ts_Rank(Decaylinear(Decaylinear(Corr(($close),$volume,10),16),4),5)-Rank(Decaylinear(Corr($vwap,Mean($volume,30),4),3)))*-1)"
+    qlib: "((Ts_Rank(Decaylinear(Decaylinear(Corr(($close),$volume,10),16),4),5)-CSRank(Decaylinear(Corr($vwap,Mean($volume,30),4),3)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(CORR(close, volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 15 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (16 * (16 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -5332,7 +5332,7 @@ factors:
 - name: Alpha74
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr(Sum((($low*0.35)+($vwap*0.65)),20),Sum(Mean($volume,40),20),7))+Rank(Corr(Rank($vwap),Rank($volume),6)))"
+    qlib: "(CSRank(Corr(Sum((($low*0.35)+($vwap*0.65)),20),Sum(Mean($volume,40),20),7))+CSRank(Corr(CSRank($vwap),CSRank($volume),6)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((low * 0.35) + (vwap * 0.65)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5353,7 +5353,7 @@ factors:
 - name: Alpha77
   category: 量价形态
   expression:
-    qlib: "Min(Rank(Decaylinear((((($high+$low)/2)+$high)-($vwap+$high)),20)),Rank(Decaylinear(Corr((($high+$low)/2),Mean($volume,40),3),6)))"
+    qlib: "Min(CSRank(Decaylinear((((($high+$low)/2)+$high)-($vwap+$high)),20)),CSRank(Decaylinear(Corr((($high+$low)/2),Mean($volume,40),3),6)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((((high + low) / NULLIF(2, 0)) + high) - (vwap + high)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (20 * (20 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -5451,7 +5451,7 @@ factors:
 - name: Alpha87
   category: 量价形态
   expression:
-    qlib: "((Rank(Decaylinear(Delta($vwap,4),7))+Ts_Rank(Decaylinear((((($low*0.9)+($low*0.1))-$vwap)/($open-(($high+$low)/2))),11),7))*-1)"
+    qlib: "((CSRank(Decaylinear(Delta($vwap,4),7))+Ts_Rank(Decaylinear((((($low*0.9)+($low*0.1))-$vwap)/($open-(($high+$low)/2))),11),7))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((vwap - LAG(vwap, 4) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (7 * (7 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -5483,7 +5483,7 @@ factors:
 - name: Alpha90
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr(Rank($vwap),Rank($volume),5))*-1)"
+    qlib: "(CSRank(Corr(CSRank($vwap),CSRank($volume),5))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY vwap) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f2 FROM s1),
@@ -5498,7 +5498,7 @@ factors:
 - name: Alpha91
   category: 量价形态
   expression:
-    qlib: "((Rank(($close-Max($close,5)))Rank(Corr((Mean($volume,40)),$low,5)))-1)"
+    qlib: "((CSRank(($close-Max($close,5)))CSRank(Corr((Mean($volume,40)),$low,5)))-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MAX(close) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (close - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -5514,7 +5514,7 @@ factors:
 - name: Alpha92
   category: 量价形态
   expression:
-    qlib: "(Max(Rank(Decaylinear(Delta((($close*0.35)+($vwap*0.65)),2),3)),Ts_Rank(Decaylinear(Abs(Corr((Mean($volume,180)),$close,13)),5),15))*-1)"
+    qlib: "(Max(CSRank(Decaylinear(Delta((($close*0.35)+($vwap*0.65)),2),3)),Ts_Rank(Decaylinear(Abs(Corr((Mean($volume,180)),$close,13)),5),15))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((close * 0.35) + (vwap * 0.65)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 2) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -5578,7 +5578,7 @@ factors:
 - name: Alpha99
   category: 量价形态
   expression:
-    qlib: "(-1*Rank(Cov(Rank($close),Rank($volume),5)))"
+    qlib: "(-1*CSRank(Cov(CSRank($close),CSRank($volume),5)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY close) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f2 FROM s1),
@@ -5640,7 +5640,7 @@ factors:
 - name: Alpha104
   category: 量价形态
   expression:
-    qlib: "(-1*(Delta(Corr($high,$volume,5),5)*Rank(Std($close,20))))"
+    qlib: "(-1*(Delta(Corr($high,$volume,5),5)*CSRank(Std($close,20))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(CORR(high, volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 5) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -5655,7 +5655,7 @@ factors:
 - name: Alpha105
   category: 量价形态
   expression:
-    qlib: "(-1*Corr(Rank($open),Rank($volume),10))"
+    qlib: "(-1*Corr(CSRank($open),CSRank($volume),10))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY open) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY volume) AS DOUBLE) AS f2 FROM s1),
@@ -5669,7 +5669,7 @@ factors:
 - name: Alpha107
   category: 量价形态
   expression:
-    qlib: "(((-1*Rank(($open-Ref($high,1))))*Rank(($open-Ref($close,1))))*Rank(($open-Ref($low,1))))"
+    qlib: "(((-1*CSRank(($open-Ref($high,1))))*CSRank(($open-Ref($close,1))))*CSRank(($open-Ref($low,1))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(high, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (open - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -5686,7 +5686,7 @@ factors:
 - name: Alpha108
   category: 量价形态
   expression:
-    qlib: "((Rank(($high-Min($high,2)))^Rank(Corr(($vwap),(Mean($volume,120)),6)))*-1)"
+    qlib: "((CSRank(($high-Min($high,2)))^CSRank(Corr(($vwap),(Mean($volume,120)),6)))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MIN(high) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (high - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -5747,7 +5747,7 @@ factors:
 - name: Alpha113
   category: 量价形态
   expression:
-    qlib: "(-1*((Rank((Sum(Ref($close,5),20)/20))*Corr($close,$volume,2))*Rank(Corr(Sum($close,5),Sum($close,20),2))))"
+    qlib: "(-1*((CSRank((Sum(Ref($close,5),20)/20))*Corr($close,$volume,2))*CSRank(Corr(Sum($close,5),Sum($close,20),2))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(close, 5) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5766,7 +5766,7 @@ factors:
 - name: Alpha114
   category: 量价形态
   expression:
-    qlib: "((Rank(Ref((($high-$low)/(Sum($close,5)/5)),2))*Rank(Rank($volume)))/((($high-$low)/(Sum($close,5)/5))/($vwap-$close)))"
+    qlib: "((CSRank(Ref((($high-$low)/(Sum($close,5)/5)),2))*CSRank(CSRank($volume)))/((($high-$low)/(Sum($close,5)/5))/($vwap-$close)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(SUM(close) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(((high - low) / NULLIF((f1 / NULLIF(5, 0)), 0)) AS DOUBLE) AS f2 FROM s1),
@@ -5783,7 +5783,7 @@ factors:
 - name: Alpha115
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr((($high*0.9)+($close*0.1)),Mean($volume,30),10))^Rank(Corr(Ts_Rank((($high+$low)/2),4),Ts_Rank($volume,10),7)))"
+    qlib: "(CSRank(Corr((($high*0.9)+($close*0.1)),Mean($volume,30),10))^CSRank(Corr(Ts_Rank((($high+$low)/2),4),Ts_Rank($volume,10),7)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((high * 0.9) + (close * 0.1)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5833,7 +5833,7 @@ factors:
 - name: Alpha119
   category: 量价形态
   expression:
-    qlib: "(Rank(Decaylinear(Corr($vwap,Sum(Mean($volume,5),26),5),7))-Rank(Decaylinear(Ts_Rank(Min(Corr(Rank($open),Rank(Mean($volume,15)),21),9),7),8)))"
+    qlib: "(CSRank(Decaylinear(Corr($vwap,Sum(Mean($volume,5),26),5),7))-CSRank(Decaylinear(Ts_Rank(Min(Corr(CSRank($open),CSRank(Mean($volume,15)),21),9),7),8)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 25 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5857,7 +5857,7 @@ factors:
 - name: Alpha120
   category: 量价形态
   expression:
-    qlib: "(Rank(($vwap-$close))/Rank(($vwap+$close)))"
+    qlib: "(CSRank(($vwap-$close))/CSRank(($vwap+$close)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (vwap - close)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (vwap + close)) AS DOUBLE) AS f2 FROM s1)
@@ -5870,7 +5870,7 @@ factors:
 - name: Alpha121
   category: 量价形态
   expression:
-    qlib: "((Rank(($vwap-Min($vwap,12)))^Ts_Rank(Corr(Ts_Rank($vwap,20),Ts_Rank(Mean($volume,60),2),18),3))*-1)"
+    qlib: "((CSRank(($vwap-Min($vwap,12)))^Ts_Rank(Corr(Ts_Rank($vwap,20),Ts_Rank(Mean($volume,60),2),18),3))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MIN(vwap) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (vwap - f1)) AS DOUBLE) AS f2 FROM s1),
@@ -5923,7 +5923,7 @@ factors:
 - name: Alpha124
   category: 量价形态
   expression:
-    qlib: "($close-$vwap)/Decaylinear(Rank(Ts_Max($close,30)),2)"
+    qlib: "($close-$vwap)/Decaylinear(CSRank(Ts_Max($close,30)),2)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MAX(close) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f1) AS DOUBLE) AS f2 FROM s1),
@@ -5937,7 +5937,7 @@ factors:
 - name: Alpha125
   category: 量价形态
   expression:
-    qlib: "(Rank(Decaylinear(Corr(($vwap),Mean($volume,80),17),20))/Rank(Decaylinear(Delta((($close*0.5)+($vwap*0.5)),3),16)))"
+    qlib: "(CSRank(Decaylinear(Corr(($vwap),Mean($volume,80),17),20))/CSRank(Decaylinear(Delta((($close*0.5)+($vwap*0.5)),3),16)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 79 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(CORR(vwap, f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 16 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5970,7 +5970,7 @@ factors:
 - name: Alpha130
   category: 量价形态
   expression:
-    qlib: "(Rank(Decaylinear(Corr((($high+$low)/2),Mean($volume,40),9),10))/Rank(Decaylinear(Corr(Rank($vwap),Rank($volume),7),3)))"
+    qlib: "(CSRank(Decaylinear(Corr((($high+$low)/2),Mean($volume,40),9),10))/CSRank(Decaylinear(Corr(CSRank($vwap),CSRank($volume),7),3)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((high + low) / NULLIF(2, 0)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 39 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -5991,7 +5991,7 @@ factors:
 - name: Alpha131
   category: 量价形态
   expression:
-    qlib: "(Rank(DELAT($vwap,1))^Ts_Rank(Corr($close,Mean($volume,50),18),18))"
+    qlib: "(CSRank(DELAT($vwap,1))^Ts_Rank(Corr($close,Mean($volume,50),18),18))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((vwap - LAG(vwap, 1) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f1) AS DOUBLE) AS f2 FROM s1),
@@ -6035,7 +6035,7 @@ factors:
 - name: Alpha136
   category: 量价形态
   expression:
-    qlib: "((-1*Rank(Delta(($close/Ref($close,1)-1),3)))*Corr($open,$volume,10))"
+    qlib: "((-1*CSRank(Delta(($close/Ref($close,1)-1),3)))*Corr($open,$volume,10))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(close, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(((close / NULLIF(f1, 0)) - 1) AS DOUBLE) AS f2 FROM s1),
@@ -6051,7 +6051,7 @@ factors:
 - name: Alpha138
   category: 量价形态
   expression:
-    qlib: "((Rank(Decaylinear(Delta(((($low*0.7)+($vwap*0.3))),3),20))-Ts_Rank(Decaylinear(Ts_Rank(Corr(Ts_Rank($low,8),Ts_Rank(Mean($volume,60),17),5),19),16),7))* -1)"
+    qlib: "((CSRank(Decaylinear(Delta(((($low*0.7)+($vwap*0.3))),3),20))-Ts_Rank(Decaylinear(Ts_Rank(Corr(Ts_Rank($low,8),Ts_Rank(Mean($volume,60),17),5),19),16),7))* -1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(((low * 0.7) + (vwap * 0.3)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 3) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -6073,7 +6073,7 @@ factors:
 - name: Alpha140
   category: 量价形态
   expression:
-    qlib: "Min(Rank(Decaylinear(((Rank($open)+Rank($low))-(Rank($high)+Rank($close))),8)),Ts_Rank(Decaylinear(Corr(Ts_Rank($close,8),Ts_Rank(Mean($volume,60),20),8),7),3))"
+    qlib: "Min(CSRank(Decaylinear(((CSRank($open)+CSRank($low))-(CSRank($high)+CSRank($close))),8)),Ts_Rank(Decaylinear(Corr(Ts_Rank($close,8),Ts_Rank(Mean($volume,60),20),8),7),3))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY open) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY low) AS DOUBLE) AS f2 FROM s1),
@@ -6097,7 +6097,7 @@ factors:
 - name: Alpha141
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr(Rank($high),Rank(Mean($volume,15)),9))*-1)"
+    qlib: "(CSRank(Corr(CSRank($high),CSRank(Mean($volume,15)),9))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY high) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 14 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -6113,7 +6113,7 @@ factors:
 - name: Alpha142
   category: 量价形态
   expression:
-    qlib: "(((-1*Rank(Ts_Rank($close,10)))*Rank(Delta(Delta($close,1),1)))*Rank(Ts_Rank(($volume/Mean($volume,20)),5)))"
+    qlib: "(((-1*CSRank(Ts_Rank($close,10)))*CSRank(Delta(Delta($close,1),1)))*CSRank(Ts_Rank(($volume/Mean($volume,20)),5)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((LEN(list_filter(list(close) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL AND v <= close))::DOUBLE / 10) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f1) AS DOUBLE) AS f2 FROM s1),
@@ -6197,7 +6197,7 @@ factors:
 - name: Alpha148
   category: 量价形态
   expression:
-    qlib: "((Rank(Corr(($open),Sum(Mean($volume,60),9),6))<Rank(($open-Ts_Min($open,14))))*-1)"
+    qlib: "((CSRank(Corr(($open),Sum(Mean($volume,60),9),6))<CSRank(($open-Ts_Min($open,14))))*-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(SUM(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -6303,7 +6303,7 @@ factors:
 - name: Alpha156
   category: 量价形态
   expression:
-    qlib: "(Max(Rank(Decaylinear(Delta($vwap,5),3)),Rank(Decaylinear(((Delta((($open*0.15)+($low*0.85)),2)/(($open*0.15)+($low*0.85)))-1),3)))-1)"
+    qlib: "(Max(CSRank(Decaylinear(Delta($vwap,5),3)),CSRank(Decaylinear(((Delta((($open*0.15)+($low*0.85)),2)/(($open*0.15)+($low*0.85)))-1),3)))-1)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((vwap - LAG(vwap, 5) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((list_sum(list_transform(list_filter(list(f1) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), v -> v IS NOT NULL), (v,i) -> v * (i + 1))) / (3 * (3 + 1) / 2.0)) AS DOUBLE) AS f2 FROM s1),
@@ -6322,7 +6322,7 @@ factors:
 - name: Alpha157
   category: 量价形态
   expression:
-    qlib: "(Min(PROD(Rank(Rank(Log(Sum(Ts_Min(Rank(Rank((-1*Rank(Delta(($close-1),5))))),2),1)))),1),5) +Ts_Rank(Ref((-1*($close/Ref($close,1)-1)),6),5))"
+    qlib: "(Min(PROD(CSRank(CSRank(Log(Sum(Ts_Min(CSRank(CSRank((-1*CSRank(Delta(($close-1),5))))),2),1)))),1),5) +Ts_Rank(Ref((-1*($close/Ref($close,1)-1)),6),5))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((close - 1) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST((f1 - LAG(f1, 5) OVER (PARTITION BY ts_code ORDER BY trade_date)) AS DOUBLE) AS f2 FROM s1),
@@ -6422,7 +6422,7 @@ factors:
 - name: Alpha163
   category: 量价形态
   expression:
-    qlib: "Rank(((((-1*($close/Ref($close,1)-1))Mean($volume,20))*$vwap)($high-$close)))"
+    qlib: "CSRank(((((-1*($close/Ref($close,1)-1))Mean($volume,20))*$vwap)($high-$close)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(LAG(close, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -6506,7 +6506,7 @@ factors:
 - name: Alpha170
   category: 量价形态
   expression:
-    qlib: "((((Rank((1/$close))$volume)/Mean($volume,20))(($high*Rank(($high-$close)))/(Sum($high,5)/5)))-Rank(($vwap-Ref($vwap,5))))"
+    qlib: "((((CSRank((1/$close))$volume)/Mean($volume,20))(($high*CSRank(($high-$close)))/(Sum($high,5)/5)))-CSRank(($vwap-Ref($vwap,5))))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY (1 / NULLIF(close, 0))) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(AVG(volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -6603,7 +6603,7 @@ factors:
 - name: Alpha176
   category: 量价形态
   expression:
-    qlib: "Corr(Rank((($close-Ts_Min($low,12))/(Ts_Max($high,12)-Ts_Min($low,12)))),Rank($volume),6)"
+    qlib: "Corr(CSRank((($close-Ts_Min($low,12))/(Ts_Max($high,12)-Ts_Min($low,12)))),CSRank($volume),6)"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(MIN(low) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(MAX(high) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f2 FROM s1),
@@ -6631,7 +6631,7 @@ factors:
 - name: Alpha179
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr($vwap,$volume,4))*Rank(Corr(Rank($low),Rank(Mean($volume,50)),12)))"
+    qlib: "(CSRank(Corr($vwap,$volume,4))*CSRank(Corr(CSRank($low),CSRank(Mean($volume,50)),12)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST(CORR(vwap, volume) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(RANK() OVER (PARTITION BY trade_date ORDER BY f1) AS DOUBLE) AS f2 FROM s1),
@@ -6712,7 +6712,7 @@ factors:
 - name: Alpha184
   category: 量价形态
   expression:
-    qlib: "(Rank(Corr(Ref(($open-$close),1),$close,200))+Rank(($open-$close)))"
+    qlib: "(CSRank(Corr(Ref(($open-$close),1),$close,200))+CSRank(($open-$close)))"
     duckdb: |-
       WITH s1 AS (SELECT *, CAST((open - close) AS DOUBLE) AS f1 FROM _raw),
       s2 AS (SELECT *, CAST(LAG(f1, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) AS f2 FROM s1),
