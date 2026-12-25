@@ -2037,10 +2037,15 @@ def _cs_neutral(x: pd.DataFrame, group: pd.DataFrame, size: pd.DataFrame,
 
     x_ok = np.isfinite(xv) & (code_idx >= 0)
     m_ok = np.isfinite(sv) & (code_idx >= 0)
-    cnt_x = np.bincount(key[x_ok], minlength=total).reshape(shape).astype(float)
-    sum_x = np.bincount(key[x_ok], weights=xv[x_ok], minlength=total).reshape(shape)
-    cnt_m = np.bincount(key[m_ok], minlength=total).reshape(shape).astype(float)
-    sum_m = np.bincount(key[m_ok], weights=sv[m_ok], minlength=total).reshape(shape)
+    # [2026-12-25] 行业去均值与规模回归必须用同一份样本：此前 x 的组内均值按
+    # x 自身有效集算、log 市值按市值有效集算，两者覆盖不一致时"去均值"不彻底，
+    # 残差仍残留行业暴露（实测 $pe_ttm 口径残差行业均值 8.9e-04，
+    # 而 $close 这类覆盖一致字段只有 1e-14）。改为按配对完整个例（x 与市值同时有效）统计。
+    pair_ok = x_ok & m_ok
+    cnt_x = np.bincount(key[pair_ok], minlength=total).reshape(shape).astype(float)
+    sum_x = np.bincount(key[pair_ok], weights=xv[pair_ok], minlength=total).reshape(shape)
+    cnt_m = np.bincount(key[pair_ok], minlength=total).reshape(shape).astype(float)
+    sum_m = np.bincount(key[pair_ok], weights=sv[pair_ok], minlength=total).reshape(shape)
 
     rows = np.arange(t_len)[:, None]
     pick = np.where(code_idx >= 0, code_idx, 0)
@@ -2050,7 +2055,7 @@ def _cs_neutral(x: pd.DataFrame, group: pd.DataFrame, size: pd.DataFrame,
         mean_x = mx / cx
         mean_m = sm / cm
     # 组内样本 <2 时去均值恒为 0（无截面差异），按既有契约置 NaN
-    valid = x_ok & m_ok & (cx >= 2) & (cm >= 2)
+    valid = pair_ok & (cx >= 2) & (cm >= 2)
     x_dm = np.where(valid, xv - mean_x, np.nan)
     s_dm = np.where(valid, sv - mean_m, np.nan)
 

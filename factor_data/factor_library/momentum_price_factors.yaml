@@ -84,7 +84,11 @@ factors:
   category: 动量与反转
   sub_category: industry_neutral
   expression:
-    qlib: ($close / Ref($close, 126) - 1 - $sw_industry_mean_ret_126) / $sw_industry_std_ret_126
+    # 2026-12-25 修正：原式引用 $sw_industry_mean_ret_126 / $sw_industry_std_ret_126 两个
+    # 字段注册表里并不存在的字段，原生引擎必然 KeyError（A/B 报告里该因子只能"跳过"）。
+    # 改用项目内行业分组算子 CSGroupZScore，语义一致（行业内 ret_126d 的 Z-score）。
+    # duckdb 分支保留原 SQL 不动（该口径仍是 ClickHouse 侧实现）。
+    qlib: CSGroupZScore($close / Ref($close, 126) - 1, $sw_l1)
     duckdb: "WITH stock_ret AS (\n  SELECT r.ts_code, r.trade_date,\n         r.close / LAG(r.close, 126) OVER (PARTITION BY r.ts_code ORDER BY r.trade_date) - 1 AS ret_126d,\n         i.sw_l1\n  FROM _raw r\n  LEFT JOIN _sw_industry i ON r.ts_code = i.ts_code\n),\nind_stats AS (\n  SELECT trade_date, sw_l1,\n         AVG(ret_126d) AS ind_mean,\n         STDDEV_SAMP(ret_126d) AS ind_std\n  FROM stock_ret\n  WHERE sw_l1 IS NOT NULL AND ret_126d IS NOT NULL\n  GROUP BY trade_date, sw_l1\n)\nSELECT s.ts_code, s.trade_date,\n       (s.ret_126d - i.ind_mean) / NULLIF(i.ind_std, 0) AS value\nFROM stock_ret s\nLEFT JOIN ind_stats i ON s.trade_date = i.trade_date AND s.sw_l1 = i.sw_l1\nWHERE s.ret_126d IS NOT NULL AND i.ind_std IS NOT NULL AND i.ind_std > 0\n"
   logic:
     return_source: close

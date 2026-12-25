@@ -72,7 +72,12 @@ factors:
 - name: ep_ind_neutral
   category: 价值
   expression:
-    qlib: 'CH: (1/pe_ttm) - group_mean(1/pe_ttm, sw_l1)'
+    # 2026-12-25 修正：原 qlib 字段是 ClickHouse 口径文本（CH: 前缀 + group_mean），
+    # 原生引擎直接 ParseError，该因子从未能在挖掘/评测链路求值。
+    # 现改为项目内行业中性算子 CSNeutral（行业去均值，行业口径与回测一致）；
+    # ClickHouse 口径保留在 duckdb 分支，供 CH 通路使用。
+    qlib: CSNeutral(SafeDiv(1.0, $pe_ttm), $sw_l1)
+    duckdb: 'CH: (1/pe_ttm) - group_mean(1/pe_ttm, sw_l1)'
   meaning: EP行业中性版。个股盈利收益率减去所属申万一级行业均值，剔除行业估值差异。
   usage_scenario: 行业内估值排序，避免价值因子集中在低估值行业。
   strategy_hint: 正向因子（EP高于行业均值=行业内低估）。
