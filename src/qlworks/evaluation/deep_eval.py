@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -630,6 +631,42 @@ def load_portfolio_context(
     return context
 
 
+def summarize_timings(results: list) -> dict:
+    """汇总单个因子的阶段耗时，供"每条 5-10 分钟"这类口径用实测数字替代估算。
+
+    入参:
+        results: evaluate_factor_list 的返回列表；每条可含 timings 字典
+            {load, eval, other, total}（秒）。
+    出参:
+        {"n": 成功条数, "total_s": 合计, "avg_total_s": 均值,
+         "p50_total_s": 中位, "avg": {load, eval, other},
+         "slowest": [(name, total), ...] 至多 3 条}
+    边界:
+        缺 timings 的条目（历史结果或异常路径）不计入 n，不影响其余统计。
+    异常:
+        无；空列表返回 n=0 与零值。
+    """
+    rows = [r for r in results if isinstance(r.get("timings"), dict)]
+    if not rows:
+        return {"n": 0, "total_s": 0.0, "avg_total_s": 0.0, "p50_total_s": 0.0,
+                "avg": {"load": 0.0, "eval": 0.0, "other": 0.0}, "slowest": []}
+    totals = sorted(float(r["timings"].get("total") or 0.0) for r in rows)
+    n = len(totals)
+    keys = ("load", "eval", "other")
+    return {
+        "n": n,
+        "total_s": round(sum(totals), 1),
+        "avg_total_s": round(sum(totals) / n, 1),
+        "p50_total_s": round(totals[n // 2], 1),
+        "avg": {k: round(sum(float(r["timings"].get(k) or 0.0) for r in rows) / n, 1)
+                for k in keys},
+        "slowest": sorted(
+            ((r.get("name"), round(float(r["timings"].get("total") or 0.0), 1)) for r in rows),
+            key=lambda x: x[1], reverse=True,
+        )[:3],
+    }
+
+
 def evaluate_factor_list(
     factors: list[dict],
     *,
@@ -720,6 +757,9 @@ def evaluate_factor_list(
         evaluator = evaluators[horizon]
         config = evaluator.config
         log.info(f"\n[{i}/{len(factors)}] {name}")
+        # 阶段计时：加载（仓库/scratch 取数 + 池过滤 + 标签/暴露合并）与评测（IC/分层/稳健性）分开记，
+        # 这样"每条深评 5-10 分钟"的冷启动开销能落到具体阶段，而不是靠估算。
+        t_factor_start = time.perf_counter()
 
         try:
             # [Citadel Alpha Lab] 正式仓库优先；缺失或未批准保留时只在 scratch 计算。
@@ -870,6 +910,7 @@ def evaluate_factor_list(
                 df = enrich_with_extra_fields(df, start_time, end_time, qlib_data_dir, log)
 
             # [AQR] 完整评测流水线
+            t_load_end = time.perf_counter()
             if walk_forward:
                 result = evaluator.walk_forward_evaluate(
                     name, df.reset_index(),
@@ -884,6 +925,7 @@ def evaluate_factor_list(
                     report_extras=report_extras,
                     factor_expr=factor_expr,
                 )
+            t_eval_end = time.perf_counter()
             if isinstance(result, dict):
                 result["ic_stats"] = attach_weekly_ic_stats(
                     result.get("ic_stats") or {}
@@ -927,6 +969,16 @@ def evaluate_factor_list(
             last_rows = f"({total_str}行, 至{last_dt})" if not recompute else ""
             print(f"  {icon} 等级={q['tier']:10s} IC={result['ic_stats']['ic_mean']:.4f} "
                   f"ICIR={result['ic_stats']['icir']:.2f} 评分={q['composite_score']:.1f} {last_rows}")
+            _t_total = time.perf_counter() - t_factor_start
+            _t_load = t_load_end - t_factor_start
+            _t_eval = t_eval_end - t_load_end
+            _t_other = _t_total - _t_load - _t_eval
+            timings = {
+                "load": round(_t_load, 2), "eval": round(_t_eval, 2),
+                "other": round(max(_t_other, 0.0), 2), "total": round(_t_total, 2),
+            }
+            print(f"    耗时 {_t_total:.1f}s（加载 {_t_load:.1f}s / 评测 {_t_eval:.1f}s / "
+                  f"记账等 {_t_other:.1f}s）")
 
             results.append({
                 "name": name,
@@ -939,11 +991,21 @@ def evaluate_factor_list(
                 "storage_source": storage_source,
                 "experiment_id": experiment_id,
                 "experiment_identity": experiment_identity,
+                "timings": timings,
             })
         except Exception as e:
             print(f"  [X] {name} 失败: {e}")
             import traceback
             traceback.print_exc()
 
+    _ts = summarize_timings(results)
+    if _ts["n"]:
+        log.info(
+            f"[耗时] {_ts['n']} 条合计 {_ts['total_s']}s，均值 {_ts['avg_total_s']}s / "
+            f"中位 {_ts['p50_total_s']}s；其中加载 {_ts['avg']['load']}s、"
+            f"评测 {_ts['avg']['eval']}s（均值）。最慢: {_ts['slowest']}"
+        )
+        print(f"[耗时] {_ts['n']} 条均值 {_ts['avg_total_s']}s（加载 {_ts['avg']['load']}s / "
+              f"评测 {_ts['avg']['eval']}s），中位 {_ts['p50_total_s']}s")
     print(f"\n完成! 报告: {base_config.report_dir}")
     return results
