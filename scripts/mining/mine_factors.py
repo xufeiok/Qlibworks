@@ -1404,6 +1404,10 @@ def main() -> None:
                          "0 表示关闭（纯随机，用于对照）")
     ap.add_argument("--workers", type=int, default=0,
                     help="并行进程数（0=自动：CPU 核数一半且不超过 8）")
+    ap.add_argument("--global-dedup", action="store_true", default=False,
+                    help="[P1-5] 账本全局去重：候选指纹在任意 panel_version 的历史试次里出现过"
+                         "即跳过（默认关，保持现行按 panel_version 语义；"
+                         "本批跳过条数写入快照 global_dedup）")
     ap.add_argument("--revive-deferred", type=int, default=0,
                     help="[P2-1] 从账本 verdict in ('deferred','risk_deferred') 的旧条目里"
                          "按家族均衡抽取 N 条，"
@@ -1470,7 +1474,14 @@ def main() -> None:
     )
     warehouse_fps, warehouse_stats = _load_warehouse_expression_fps()
     existing = ledger_fps | warehouse_fps
+    # [P1-5] 全局去重（默认关）：把"其它 panel_version 口径下已试过"的指纹也纳入跳过集合。
+    # 单独记一份差集，用于在生成后统计被丢弃条数（生成器内部跳过是静默的）。
+    global_extra: set = set()
+    if getattr(args, "global_dedup", False):
+        global_extra = set(ledger.fingerprints()) - existing
     print(f"  账本已有试次: {len(ledger_fps):,}")
+    if getattr(args, "global_dedup", False):
+        print(f"  全局去重: 额外跳过跨口径历史指纹 {len(global_extra):,} 条")
     print(f"  warehouse 表达式指纹: {len(warehouse_fps):,}"
           f"（有效表达式 {warehouse_stats['valid_expressions']}，"
           f"不合规/损坏跳过 {warehouse_stats['unusable']}）")
@@ -1487,6 +1498,14 @@ def main() -> None:
             print(f"  家族均衡: 从 {len(raw_nodes)} 条候选中按家族等量挑出 {len(nodes)} 条")
         else:
             nodes = raw_nodes[:args.budget]
+    # [P1-5] 生成后按全局差集再过滤一遍，并记录实际丢弃条数（供快照审计）
+    global_dedup_skipped = 0
+    if global_extra:
+        kept = [n for n in nodes if G.fingerprint(n) not in global_extra]
+        global_dedup_skipped = len(nodes) - len(kept)
+        nodes = kept
+        if global_dedup_skipped:
+            print(f"  全局去重: 本批丢弃 {global_dedup_skipped} 条跨口径已试候选")
     # [P2-1] 复活 deferred：旧口径被压下的条目没有可复用的 gate_json，
     # 只能解析后混入本批一起重过现行门链；不占 --budget 名额。
     # risk_deferred 与 deferred 同池取用：risk 走独立门与独立配额，名册分开是为了统计口径，
@@ -2347,6 +2366,11 @@ def main() -> None:
             "ledger_fingerprints": len(ledger_fps),
             "warehouse_expression_fingerprints": len(warehouse_fps),
             "warehouse_scan": warehouse_stats,
+        },
+        "global_dedup": {
+            "enabled": bool(getattr(args, "global_dedup", False)),
+            "extra_fingerprints": len(global_extra),
+            "skipped_candidates": int(global_dedup_skipped),
         },
         "n_candidates": len(fps), "n_passing": len(passing), "n_admitted": len(admitted),
         "rejected": rejected, "correction": corr,
