@@ -1031,19 +1031,34 @@ factors:
 
 - name: Alpha75
   category: 量价形态
+  # [2026-12-25 修正] 原导入版本为 Count($close<$open,50)/Count($close<$open,50)，分子分母同一条件，
+  # 恒等于 1.0（零信息量），duckdb 段仅为"DuckDB暂未实现"占位。现按国泰君安原式还原：
+  #   COUNT(CLOSE>OPEN & BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50) / COUNT(BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50)
+  # 即"基准指数下跌的交易日中，个股仍收涨的比例"。基准取 index_daily 的 000300.SH，
+  # 与 Alpha149/181/182 同一口径（duckdb 段引用面板列 benchmark_close/benchmark_open）。
+  # qlib 段保留原式留档：表达式层（grammar）无基准指数字段，本因子仅经 duckdb 后端计算。
   expression:
-    qlib: Count($close<$open,50)/Count($close<$open,50)
-    duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+    qlib: "Count(($close>$open&BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN),50)/Count(BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50)"
+    duckdb: |-
+      WITH s1 AS (
+          SELECT *,
+                 CAST(COUNT(*) FILTER (WHERE (close > open) AND (benchmark_close < benchmark_open))
+                      OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS DOUBLE) AS num,
+                 CAST(COUNT(*) FILTER (WHERE benchmark_close < benchmark_open)
+                      OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 49 PRECEDING AND CURRENT ROW) AS DOUBLE) AS den
+          FROM _raw)
+      SELECT ts_code, trade_date, CAST((num / NULLIF(den, 0)) AS DOUBLE) AS value
+      FROM s1
+      WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
   meaning: '【原始公式】
-
-    BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50)/COUNT(BANCHMARKINDEXCLOSE<BANCHMARKIN DEXOPEN,50)
+    COUNT(CLOSE>OPEN & BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50)/COUNT(BANCHMARKINDEXCLOSE<BANCHMARKINDEXOPEN,50)
 
 
     【核心含义】
-
-    国泰君安191因子体系中的 Alpha75 因子。具体业务含义参考原始研报公式解析。'
-  usage_scenario: 短周期多空博弈、量价背离与动量反转。
-  strategy_hint: 高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。
+    基准指数（沪深300）下跌的交易日里，个股仍收阳线的比例——衡量个股在弱势市场中的抗跌性/独立走强能力。
+    分母只数"指数下跌日"，分子再要求"该股当日收涨"，取值落在 [0,1]；越高说明该股越不依赖大盘。'
+  usage_scenario: 弱势与震荡市筛选抗跌个股、构建防御型组合时的独立走强打分。
+  strategy_hint: 正向因子（弱势市仍能收涨=抗跌），取值 [0,1]，日频；可与 Beta、下行波动率同向复核。
 
 - name: Alpha76
   category: 量价形态
