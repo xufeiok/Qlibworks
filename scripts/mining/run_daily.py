@@ -145,6 +145,9 @@ def _alpha_admit_stats() -> dict:
 def _queue_depths() -> dict:
     """读取深评积压深度（deferred / computed / to_warehouse），供自适应批量判断。
 
+    risk_deferred 合并计入 deferred：它同样是"过了快筛、尚未进下游"的积压，
+    按总积压触发放大判据保持与拆分 verdict 之前完全一致的行为。
+
     出参:
         {"deferred": n, "computed": n, "to_warehouse": n}；账本不可读时全 0。
     """
@@ -159,15 +162,17 @@ def _queue_depths() -> dict:
             conn.execute("PRAGMA busy_timeout=30000")
             rows = conn.execute(
                 "SELECT verdict, COUNT(*) FROM trials "
-                "WHERE verdict IN ('deferred', 'computed', 'to_warehouse') GROUP BY 1"
+                "WHERE verdict IN ('deferred', 'risk_deferred', 'computed', 'to_warehouse')"
+                " GROUP BY 1"
             ).fetchall()
         finally:
             conn.close()
     except sqlite3.Error:
         return depths
     for verdict, count in rows:
-        if verdict in depths:
-            depths[str(verdict)] = int(count)
+        key = "deferred" if verdict == "risk_deferred" else verdict
+        if key in depths:
+            depths[key] += int(count)
     return depths
 
 

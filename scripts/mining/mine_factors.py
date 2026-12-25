@@ -1400,9 +1400,14 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=0,
                     help="并行进程数（0=自动：CPU 核数一半且不超过 8）")
     ap.add_argument("--revive-deferred", type=int, default=0,
-                    help="[P2-1] 从账本 verdict='deferred' 的旧条目里按家族均衡抽取 N 条，"
+                    help="[P2-1] 从账本 verdict in ('deferred','risk_deferred') 的旧条目里"
+                         "按家族均衡抽取 N 条，"
                          "按现行门链重评并回写原行（不占 --budget 名额；现行 grammar 不合法的跳过）。"
                          "旧口径 deferred 没有可复用的 gate_json，只能整条重过；0 关闭")
+    ap.add_argument("--revive-family", default="",
+                    help="配合 --revive-deferred 使用：只从这些家族抽取（逗号分隔，"
+                         "如 momentum_price）；空串=各家族均衡轮转。"
+                         "用于避开 risk 家族的设计性堆积（见 docs/deferred审计_20261225.md）")
     ap.add_argument("--no-bridge", action="store_true", help="只记账本，不写 YAML/名单")
     ap.add_argument("--force-rebuild", action="store_true", help="忽略面板缓存")
     args = ap.parse_args()
@@ -1478,18 +1483,30 @@ def main() -> None:
         else:
             nodes = raw_nodes[:args.budget]
     # [P2-1] 复活 deferred：旧口径被压下的条目没有可复用的 gate_json，
-    # 只能解析后混入本批一起重过现行门链；按家族均衡抽样，不占 --budget 名额。
+    # 只能解析后混入本批一起重过现行门链；不占 --budget 名额。
+    # risk_deferred 与 deferred 同池取用：risk 走独立门与独立配额，名册分开是为了统计口径，
+    # 不是禁止复活；--revive-family 可把抽取收窄到指定家族（默认仍按家族均衡轮转）。
     revive_fps: set = set()
     revive_probe: Dict[str, int] = {}
     _cur_fps = {G.fingerprint(n) for n in nodes}
+    _fam_filter = {s.strip() for s in str(args.revive_family).split(",") if s.strip()}
+    if args.revive_family and args.revive_deferred <= 0:
+        print("  [复活] --revive-family 需配合 --revive-deferred N 使用，已忽略家族过滤")
+        _fam_filter = set()
     if args.revive_deferred > 0:
         _drows = [dict(r) for r in ledger.conn.execute(
-            "SELECT fingerprint, expr_qlib, family FROM trials WHERE verdict = 'deferred'")]
+            "SELECT fingerprint, expr_qlib, family FROM trials"
+            " WHERE verdict IN ('deferred', 'risk_deferred')")]
         _rng = np.random.default_rng(args.seed + 7919)
         _by_fam: Dict[str, List[dict]] = {}
         for _r in _drows:
             _by_fam.setdefault(_r["family"] or "other", []).append(_r)
         _fams = sorted(_by_fam)
+        if _fam_filter:
+            _fams = [f for f in _fams if f in _fam_filter]
+            if not _fams:
+                print(f"  [复活] 指定家族 {sorted(_fam_filter)} 在 deferred 池中没有条目，"
+                      f"本批不复活")
         for _f in _fams:
             _rng.shuffle(_by_fam[_f])
         _picked: List[dict] = []
@@ -1522,7 +1539,8 @@ def main() -> None:
             revive_fps.add(_fp)
             _rev_nodes.append(_n)
         nodes = list(nodes) + _rev_nodes
-        print(f"  [复活] 抽取 deferred {len(_picked)} 条（按家族均衡，seed={args.seed}）"
+        _scope = f"家族过滤 {sorted(_fam_filter)}" if _fam_filter else "按家族均衡"
+        print(f"  [复活] 抽取 deferred/risk_deferred {len(_picked)} 条（{_scope}，seed={args.seed}）"
               f"→ 合规可复评 {len(_rev_nodes)} 条，旧语法不合法/解析失败跳过 {_rev_bad} 条")
     node_map: Dict[str, G.Node] = {G.fingerprint(n): n for n in nodes}
     # [B2] 字段池锁定后仍可能被算子组合判到别的家族（如 size 字段 + Corr → risk），
@@ -1841,7 +1859,9 @@ def main() -> None:
         cov, ic, icir = r["coverage"], r["ic"], r["icir"]
         ic_g = r.get("ic_gate")
         fam_i = fam_of_fp.get(fp, args.family)
-        verdict = "deferred"
+        # risk 走独立门 + 独立配额（--risk-quota），未放行条目单独记 risk_deferred：
+        # 否则 alpha 候选名册会被 risk 的设计性堆积淹没（实测占 deferred 73.9%）。
+        verdict = "risk_deferred" if fam_i == "risk" else "deferred"
         if fam_i == "risk":
             if not _risk_fast_gate(r, args.min_coverage):
                 if cov < args.min_coverage:
@@ -1910,8 +1930,8 @@ def main() -> None:
         max_corr, max_corr_name = float("nan"), ""
         ref_weekly = ref_weekly_by_h.get(r["h"])
         widx_h = widx_by_h.get(r["h"])
-        if (verdict == "deferred" and ref_weekly is not None and not ref_weekly.empty
-                and widx_h is not None):
+        if (verdict in ("deferred", "risk_deferred") and ref_weekly is not None
+                and not ref_weekly.empty and widx_h is not None):
             max_corr, max_corr_name = lite.max_corr_with_refs(r["weekly"], widx_h, ref_weekly)
             if amp_ok(max_corr, args.max_corr):
                 verdict, rejected["redundant"] = "redundant", rejected["redundant"] + 1
@@ -1978,9 +1998,10 @@ def main() -> None:
                     # 数据/协议/语法/成本版本变化时刷新 trials 最新快照；
                     # 旧实验仍保留在 trial_evaluations 历史中。
                     ledger.refresh(_rec, commit=False)
-        if verdict == "deferred":
+        if verdict in ("deferred", "risk_deferred"):
             # 记录与判定口径一致的 IC（quality/value 为 indmv_ic），
-            # 供 3.5 步多面板复核比较，避免"正交 vs 裸"错配
+            # 供 3.5 步多面板复核比较，避免"正交 vs 裸"错配。
+            # risk_deferred 同样入池：它要参与 risk 独立配额的截断。
             passing.append((fp, ic_g or 0.0, icir or 0.0))
 
     # ── 3.5 多子样本面板轮换 + 分时段一致性（仅对快筛候选）──
@@ -2093,7 +2114,7 @@ def main() -> None:
         ledger.mark_verdict(fp, "to_warehouse", commit=False, quota_rank=rank)
     ledger.flush()   # 必须提交：否则 to_warehouse 状态随连接关闭回滚，账本丢掉本批放行记录
     print(f"\n  快筛通过 {len(passing)} 条，按配额放行 {len(admitted)} 条 "
-          f"（其余保留 deferred，不重复消耗下游算力）")
+          f"（其余保留 deferred/risk_deferred，不重复消耗下游算力）")
     if admitted:
         fam_cnt = {}
         for fp, _ic, _icir in admitted:
@@ -2324,6 +2345,7 @@ def main() -> None:
         "rejected": rejected, "correction": corr,
         "overfit_precheck": precheck_report, "multiplicity_gate": _mult,
         "revive_deferred": {"requested": int(args.revive_deferred),
+                            "family_filter": sorted(_fam_filter),
                             "score_after_gate_loop": revive_probe},
         "t_crit_equiv_icir": round(t_equiv, 4) if t_equiv else None,
         "n_weeks_median": _nw_med,

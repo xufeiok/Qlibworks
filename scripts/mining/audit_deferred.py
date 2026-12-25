@@ -2,9 +2,11 @@
 deferred 试次审计（只读）
 
 用途:
-    统计账本中 verdict='deferred' 的试次构成与质量分布，回答"这批因子到底是
-    被当日配额截断的优质候选，还是历史口径不同导致的残留"，为
-    --revive-deferred 抽取规模与 --quota 调整提供数据依据。
+    统计账本中 verdict in ('deferred','risk_deferred') 的试次构成与质量分布，
+    回答"这批因子到底是被当日配额截断的优质候选，还是历史口径不同导致的残留"，
+    为 --revive-deferred 抽取规模与 --quota 调整提供数据依据。
+    risk_deferred 是 risk 家族过独立风控门却未被 --risk-quota 放行的条目，单独计数，
+    以便把"alpha 候选缺额"与"风控堆积"分开看。
 
 入参:
     --db        账本路径，默认 factor_data/mining/trials.db
@@ -32,6 +34,8 @@ from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "factor_data" / "mining" / "trials.db"
+# 未进下游的候选名册：deferred=alpha 家族被配额截断，risk_deferred=risk 家族被风控配额拦下
+DEFERRED_VERDICTS = ("deferred", "risk_deferred")
 
 
 def _pct(values: List[float], q: float) -> float:
@@ -101,7 +105,7 @@ def collect(db_path: Path, top_days: int = 12) -> Dict[str, Any]:
     for r in rows:
         by_day[str(r["created_at"])[:10]][r["verdict"]] += 1
 
-    deferred = [r for r in rows if r["verdict"] == "deferred"]
+    deferred = [r for r in rows if r["verdict"] in DEFERRED_VERDICTS]
     admitted = [r for r in rows if r["verdict"] in ("admit", "computed")]
 
     def stats(rs) -> Dict[str, Any]:
@@ -126,6 +130,7 @@ def collect(db_path: Path, top_days: int = 12) -> Dict[str, Any]:
     top_batches = [
         {"date": d, "total": sum(c.values()),
          "deferred": c.get("deferred", 0),
+         "risk_deferred": c.get("risk_deferred", 0),
          "computed": c.get("computed", 0),
          "admit": c.get("admit", 0),
          "fast_reject": c.get("fast_reject", 0),
@@ -139,6 +144,8 @@ def collect(db_path: Path, top_days: int = 12) -> Dict[str, Any]:
         "verdict_counts": dict(verdict_counts.most_common()),
         "deferred": {
             "stats": stats(deferred),
+            "verdict_split": {v: sum(1 for r in deferred if r["verdict"] == v)
+                              for v in DEFERRED_VERDICTS},
             "by_family": dict(fam_only.most_common()),
             "by_family_stats": {fam: _stats(rs) for fam, rs in
                                 sorted(fam_rows.items(), key=lambda kv: -len(kv[1]))},
@@ -164,8 +171,10 @@ def render(res: Dict[str, Any]) -> str:
 
     d = res["deferred"]
     s = d["stats"]
+    spl = d.get("verdict_split") or {}
     out.append("")
-    out.append(f"### deferred 质量分布（行 {s['n_rows']} / 唯一指纹 {s['n_fingerprints']}）")
+    out.append(f"### 未进下游候选质量分布（行 {s['n_rows']} / 唯一指纹 {s['n_fingerprints']}；"
+               f"deferred {spl.get('deferred', 0)} + risk_deferred {spl.get('risk_deferred', 0)}）")
     out.append("")
     out.append("| 指标 | p25 | p50 | p75 | p90 | 其他 |")
     out.append("|---|---|---|---|---|---|")
@@ -209,13 +218,13 @@ def render(res: Dict[str, Any]) -> str:
     out.append("")
     out.append(f"### gate_json 完备率：{d['gate_json_present']}/{s['n_rows']} = {d['gate_json_rate']:.2%}")
     out.append("")
-    out.append("### 最近批次（每批被配额截断的 deferred 数量）")
+    out.append("### 最近批次（每批被配额截断的候选数量）")
     out.append("")
-    out.append("| 运行日 | 试次 | fast_reject | redundant | deferred | computed | admit |")
-    out.append("|---|---|---|---|---|---|---|")
+    out.append("| 运行日 | 试次 | fast_reject | redundant | deferred | risk_deferred | computed | admit |")
+    out.append("|---|---|---|---|---|---|---|---|")
     for b in res["batches"]:
         out.append(f"| {b['date']} | {b['total']} | {b['fast_reject']} | {b['redundant']} "
-                   f"| {b['deferred']} | {b['computed']} | {b['admit']} |")
+                   f"| {b['deferred']} | {b['risk_deferred']} | {b['computed']} | {b['admit']} |")
     return "\n".join(out)
 
 

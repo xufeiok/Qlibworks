@@ -54,7 +54,10 @@ VERDICTS = (
     "error",         # 求值异常（除零、字段缺失等）
     "fast_reject",   # 快筛未过门槛
     "redundant",     # 与库内已有因子高度冗余（IC 序列相关超阈值）
-    "deferred",      # 快筛通过但被当日配额截断，未进下游
+    "deferred",      # [alpha 候选] 快筛通过但被当日配额截断，未进下游
+    "risk_deferred", # [风控候选] risk 家族过了风控快筛门但未被 --risk-quota 放行；
+                     # 与 deferred 分开记账，避免 alpha 候选名册被弱信号淹没
+                     # （实测 risk 占 deferred 73.9%，|ICIR| 中位低于 alpha 地板）
     "to_warehouse",  # 已放行至全量计算
     "computed",      # 全量计算完成
     "a_pass",        # 通过 A 段粗筛
