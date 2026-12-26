@@ -30,6 +30,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: money_flow.net_mf_amount / (daily_prices.amount*1e4)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 主力资金净流入/成交额。资金情绪：主力净买入占比。
   usage_scenario: 主力资金流向跟踪，资金情绪选股。
   strategy_hint: 正向因子（主力净流入溢价）。
@@ -38,6 +41,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: daily_indicators.rzye / Ref20(rzye) - 1'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 融资余额 20 日变化率。杠杆情绪：融资买入动能。
   usage_scenario: 杠杆资金参与度变化，情绪周期跟踪。
   strategy_hint: 方向视策略而定（杠杆资金追涨杀跌，周期性强）。
@@ -46,6 +52,9 @@ factors:
   category: 交易情绪
   expression:
     qlib: 'CH: daily_indicators.turnover_rate / Mean20 - 1'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 换手率 / 20日均换手 - 1。换手异动情绪：放量/缩量。
   usage_scenario: 量能异动捕捉，高换手折价剔除。
   strategy_hint: 极端高换手通常负向（A股高换手折价）。
@@ -54,6 +63,9 @@ factors:
   category: 交易情绪
   expression:
     qlib: 'CH: daily_indicators.north_hold / Ref20(north_hold) - 1'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 北向持股 20 日变化率。外资情绪（2024-08 起日频停发，样本止 2024-06）。
   usage_scenario: 外资加仓/减仓跟踪。
   strategy_hint: 正向因子（外资净增仓溢价）。
@@ -62,6 +74,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: (money_flow.buy_elg_amount - money_flow.sell_elg_amount) / (buy_elg_amount + sell_elg_amount)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 超大单净流入占比。主力资金（机构/大户）净买入占超大单成交比。
   usage_scenario: 机构动向跟踪，超大单净流入溢价选股。
   strategy_hint: 正向因子（超大单净买入=机构看多）。
@@ -70,6 +85,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: (money_flow.buy_lg_amount - money_flow.sell_lg_amount) / (buy_lg_amount + sell_lg_amount)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 大单净流入占比。大户资金净买入占大单成交比。
   usage_scenario: 大户/私募动向跟踪。
   strategy_hint: 正向因子。
@@ -78,6 +96,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: (money_flow.buy_md_amount - money_flow.sell_md_amount) / (buy_md_amount + sell_md_amount)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 中单净流入占比。散户与中户资金净买入占比。
   usage_scenario: 散户情绪反向指标（中单净流入通常负向）。
   strategy_hint: 负向因子（散户追涨杀跌，中单净流入常预示短期顶部）。
@@ -86,6 +107,9 @@ factors:
   category: 资金情绪
   expression:
     qlib: 'CH: MA20((buy_lg+buy_elg - sell_lg - sell_elg) / daily_prices.amount)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 大单+超大单净流入占成交额比，20日均值。综合主力资金强度。
   usage_scenario: 主力资金持续流入跟踪，中期资金情绪。
   strategy_hint: 正向因子。
@@ -94,6 +118,9 @@ factors:
   category: 交易情绪
   expression:
     qlib: 'CH: MA5(daily_indicators.volume_ratio)'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 量比 5 日均值。当日成交量/过去5日均量的5日平滑。
   usage_scenario: 量能异动捕捉，关注度变化跟踪。
   strategy_hint: 极端高量比负向（放量过度）。
@@ -102,6 +129,9 @@ factors:
   category: 筹码/股东
   expression:
     qlib: 'CH: stk_holdernumber.holder_num / Ref4Q(holder_num) - 1'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 股东户数环比变化率（4季度）。户数减少=筹码集中=机构建仓。
   usage_scenario: 筹码集中度跟踪，主力吸筹信号。
   strategy_hint: 负向因子（户数减少=筹码集中=看涨）。
@@ -110,6 +140,9 @@ factors:
   category: 筹码/股东
   expression:
     qlib: 'CH: LinReg slope(holder_num, 4Q)'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 近4期股东户数线性斜率。持续下降=筹码持续集中。
   usage_scenario: 中期筹码趋势跟踪。
   strategy_hint: 负向因子（斜率<0=筹码集中=看涨）。
@@ -118,6 +151,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_dragon_tiger_stock_daily 近20日上榜次数'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 近20日龙虎榜上榜次数。游资关注度。
   usage_scenario: 游资活跃股跟踪（历史短：2025-09起）。
   strategy_hint: 极端高频负向（过热）。
@@ -126,6 +162,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_dragon_tiger_stock_daily.org_net_value / buy_value 近20日均值'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 龙虎榜机构席位净买入率。机构通过龙虎榜的买卖力度。
   usage_scenario: 龙虎榜机构动向跟踪。
   strategy_hint: 正向因子（机构净买入=看多）。
@@ -134,6 +173,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_limit_up_pool_daily.continue_day_cnt 近20日最大值'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 近20日涨停连板高度最大值。打板情绪周期位置。
   usage_scenario: 涨停动量跟踪（历史短：2025-01起）。
   strategy_hint: 极端高度负向（过热回调风险）。
@@ -142,6 +184,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_limit_up_pool_daily.seal_money / daily_indicators.circ_mv 近20日均值'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 涨停封板资金强度（封单金额/流通市值）。封板力度=做多决心。
   usage_scenario: 涨停封板质量评估。
   strategy_hint: 正向因子（封单强=做多坚决）。
@@ -150,6 +195,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_hot_stock_rank_daily.rank 近20日变化率（排名上升=关注度提升）'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 热门股搜索排名20日变化。社交媒体关注度变化。
   usage_scenario: 散户关注度跟踪（历史短：2025-09起）。
   strategy_hint: 排名急升负向（过热）。
@@ -158,6 +206,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_limit_break_pool_daily.open_times 近20日累计'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 近20日炸板次数（开板次数累计）。炸板多=封板不坚决=上方抛压重。
   usage_scenario: 涨停股封板质量评估（历史短：2025-09起）。
   strategy_hint: 负向因子（炸板多=弱势）。
@@ -166,6 +217,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: ths_limit_down_pool_daily 近20日跌停次数'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 近20日跌停次数。跌停多=恐慌抛售=弱势股。
   usage_scenario: 弱势股识别、排雷（历史短：2025-09起）。
   strategy_hint: 负向因子（跌停多=坚决回避）。
@@ -174,6 +228,9 @@ factors:
   category: 龙虎榜/涨停/热搜
   expression:
     qlib: 'CH: sum(net_value)/sum(buy_value) 近20日均值'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 近20日龙虎榜游资净买入率。游资净流入强度=短线资金追捧。
   usage_scenario: 游资偏好股跟踪（历史短：2025-09起）。
   strategy_hint: 正向因子（游资净流入=短线做多）。
@@ -182,6 +239,9 @@ factors:
   category: 资金情绪
   expression:
     ch: 'north_hold / Ref20(north_hold) - 1'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 北向持仓比例20日变化率。北向=聪明钱，持续加仓=外资看好。
   usage_scenario: 跟踪外资动向，北向加仓股往往中期跑赢。
   strategy_hint: 正向因子（北向加仓=外资看好），周频调仓。
@@ -190,6 +250,9 @@ factors:
   category: 资金情绪
   expression:
     ch: 'rzye / Ref20(rzye) - 1'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 融资余额20日变化率。融资盘=杠杆做多力量，急升=散户情绪过热。
   usage_scenario: 杠杆资金情绪指标，融资盘急升后往往见顶。
   strategy_hint: 反向因子（融资余额急升=情绪过热=短期见顶）。
@@ -198,6 +261,9 @@ factors:
   category: 资金情绪
   expression:
     tushare: 'mean((block_price-close)/close) 近20日'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 大宗交易折溢价率20日均值。大宗折价=机构出货，溢价=机构抢筹。
   usage_scenario: 机构大宗交易动向跟踪。
   strategy_hint: 反向因子（折价深=利空），周频跟踪。

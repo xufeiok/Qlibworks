@@ -75,6 +75,7 @@ factors:
     return_source: close
     theory: 涨停/跌停后的反转效应
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 1
     freq: daily
@@ -97,6 +98,7 @@ factors:
     return_source: close
     theory: 行业内标准化后的动量得分
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 126
     freq: daily
@@ -115,6 +117,7 @@ factors:
     return_source: close
     theory: 长期过度反应后的均值回归
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 252
     freq: daily
@@ -133,6 +136,7 @@ factors:
     return_source: close
     theory: 长期价格趋势延续
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 252
     freq: daily
@@ -151,6 +155,7 @@ factors:
     return_source: close
     theory: 中期价格趋势延续
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 126
     freq: daily
@@ -169,6 +174,7 @@ factors:
     return_source: close
     theory: 动量加速度，近期表现强于远期
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 126
     freq: daily
@@ -187,6 +193,7 @@ factors:
     return_source: close
     theory: 跳过最近一个月避免短期反转干扰
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 252
     skip: 20
@@ -206,6 +213,7 @@ factors:
     return_source: close
     theory: 短期过度反应后的均值回归
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 20
     freq: daily
@@ -224,6 +232,7 @@ factors:
     return_source: close
     theory: 超短期过度反应后的快速修正
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 5
     freq: daily
@@ -242,6 +251,7 @@ factors:
     return_source: close
     theory: 高波动率后的均值回归
     expected_direction: positive
+    direction_source: pre_evaluation_metadata
   parameters:
     lookback: 60
     freq: daily
@@ -254,6 +264,9 @@ factors:
   expression:
     qlib: ($close - Ref($close, 60)) / Ref($close, 60)
     duckdb: (close - lag(close, 60) over (partition by ts_code order by trade_date)) / lag(close, 60) over (partition by ts_code order by trade_date)
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 60日收益率。中期动量因子，筛选出中期处于上升通道的股票。
   usage_scenario: 趋势跟随策略的基础池筛选。
   strategy_hint: 正向因子，大前提是股票处于中期上升趋势中，然后再利用短期反转寻找上车点。
@@ -263,6 +276,9 @@ factors:
   expression:
     qlib: ($close - Ref($close, 20)) / Ref($close, 20)
     duckdb: (close - lag(close, 20) over (partition by ts_code order by trade_date)) / lag(close, 20) over (partition by ts_code order by trade_date)
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 过去20个交易日的收益率（月度动量）。
   usage_scenario: 适合中高频选股策略。A股存在短期的反转效应和中长期的动量效应。
   strategy_hint: 通常与基本面因子结合，作为趋势跟随策略的核心因子。
@@ -272,6 +288,9 @@ factors:
   expression:
     qlib: ($close - Ref($close, 5)) / Ref($close, 5)
     duckdb: (close - lag(close, 5) over (partition by ts_code order by trade_date)) / lag(close, 5) over (partition by ts_code order by trade_date)
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 5日收益率。周频核心反转因子，通常与下周收益呈负相关（跌得多的容易反弹）。
   usage_scenario: 周频调仓模型、超跌反弹策略。
   strategy_hint: 负向因子（需取反或作为排序的倒序指标），适合在宽幅震荡市捕捉短期超跌标的。
@@ -281,6 +300,9 @@ factors:
   expression:
     qlib: Std($volume,20)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     STD(VOLUME,20)
@@ -297,6 +319,9 @@ factors:
   expression:
     qlib: $close-Ref($close,20)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     CLOSE-DELAY(CLOSE,20)
@@ -425,6 +450,9 @@ factors:
   expression:
     qlib: Mean($amount,20)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     MEAN(AMOUNT,20)
@@ -474,6 +502,9 @@ factors:
   expression:
     qlib: (-1*Corr($open,$volume,10))
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     (-1*CORR(OPEN,VOLUME,10))
@@ -490,6 +521,9 @@ factors:
   expression:
     qlib: $close-Ref($close,5)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     CLOSE-DELAY(CLOSE,5)
@@ -797,6 +831,9 @@ factors:
   expression:
     qlib: Mean($close,12)/$close
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     MEAN(CLOSE,12)/CLOSE
@@ -976,6 +1013,9 @@ factors:
   expression:
     qlib: Mean($close,6)/$close
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     MEAN(CLOSE,6)/CLOSE
@@ -1008,6 +1048,9 @@ factors:
   expression:
     qlib: Std($amount,6)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     STD(AMOUNT,6)
@@ -1071,6 +1114,9 @@ factors:
   expression:
     qlib: Std(Abs(($close/Ref($close,1)-1))/$volume,20)/Mean(Abs(($close/Ref($close,1)-1))/$volume,20)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     STD(ABS((CLOSE/DELAY(CLOSE,1)-1))/VOLUME,20)/MEAN(ABS((CLOSE/DELAY(CLOSE,1)-1))/VOLUME,20)
@@ -1167,6 +1213,9 @@ factors:
   expression:
     qlib: Std($amount,20)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     STD(AMOUNT,20)
@@ -1183,6 +1232,9 @@ factors:
   expression:
     qlib: Std($volume,10)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     STD(VOLUME,10)
@@ -1279,6 +1331,9 @@ factors:
   expression:
     qlib: ($close-$open)/$open
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     K线实体比例：衡量开盘与收盘之间的价格变动（实体），反映日内多空力量的净胜出程度。正值表示多头占优，负值表示空头占优。
@@ -1386,7 +1441,7 @@ factors:
     qlib: $low/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
   logic:
-    expected_direction: negative
+    expected_direction: positive
     direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
@@ -1459,6 +1514,9 @@ factors:
   expression:
     qlib: Slope($close, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势斜率 (Beta/Slope)：过去10天价格序列对时间的线性回归斜率。代表价格的上涨或下跌趋势强度。
@@ -1481,6 +1539,9 @@ factors:
   expression:
     qlib: Slope($close, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势斜率 (Beta/Slope)：过去20天价格序列对时间的线性回归斜率。代表价格的上涨或下跌趋势强度。
@@ -1503,6 +1564,9 @@ factors:
   expression:
     qlib: Slope($close, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势斜率 (Beta/Slope)：过去30天价格序列对时间的线性回归斜率。代表价格的上涨或下跌趋势强度。
@@ -1525,6 +1589,9 @@ factors:
   expression:
     qlib: Slope($close, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势斜率 (Beta/Slope)：过去5天价格序列对时间的线性回归斜率。代表价格的上涨或下跌趋势强度。
@@ -1547,6 +1614,9 @@ factors:
   expression:
     qlib: Slope($close, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势斜率 (Beta/Slope)：过去60天价格序列对时间的线性回归斜率。代表价格的上涨或下跌趋势强度。
@@ -1569,6 +1639,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 10)-Mean($close<Ref($close, 1), 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     涨跌天数差值 (Count Difference)：过去10天中上涨天数与下跌天数占比的差值。直接反映多空天数力量对比。
@@ -1591,6 +1664,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 20)-Mean($close<Ref($close, 1), 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     涨跌天数差值 (Count Difference)：过去20天中上涨天数与下跌天数占比的差值。直接反映多空天数力量对比。
@@ -1613,6 +1689,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 30)-Mean($close<Ref($close, 1), 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     涨跌天数差值 (Count Difference)：过去30天中上涨天数与下跌天数占比的差值。直接反映多空天数力量对比。
@@ -1635,6 +1714,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 5)-Mean($close<Ref($close, 1), 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     涨跌天数差值 (Count Difference)：过去5天中上涨天数与下跌天数占比的差值。直接反映多空天数力量对比。
@@ -1657,6 +1739,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 60)-Mean($close<Ref($close, 1), 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     涨跌天数差值 (Count Difference)：过去60天中上涨天数与下跌天数占比的差值。直接反映多空天数力量对比。
@@ -1679,6 +1764,9 @@ factors:
   expression:
     qlib: Mean($close<Ref($close, 1), 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     下跌天数占比 (Count Negative)：过去10天中收益率为负的天数占比。反映空头占据优势的交易日频率。
@@ -1699,6 +1787,9 @@ factors:
   expression:
     qlib: Mean($close<Ref($close, 1), 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     下跌天数占比 (Count Negative)：过去20天中收益率为负的天数占比。反映空头占据优势的交易日频率。
@@ -1719,6 +1810,9 @@ factors:
   expression:
     qlib: Mean($close<Ref($close, 1), 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     下跌天数占比 (Count Negative)：过去30天中收益率为负的天数占比。反映空头占据优势的交易日频率。
@@ -1739,6 +1833,9 @@ factors:
   expression:
     qlib: Mean($close<Ref($close, 1), 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     下跌天数占比 (Count Negative)：过去5天中收益率为负的天数占比。反映空头占据优势的交易日频率。
@@ -1759,6 +1856,9 @@ factors:
   expression:
     qlib: Mean($close<Ref($close, 1), 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     下跌天数占比 (Count Negative)：过去60天中收益率为负的天数占比。反映空头占据优势的交易日频率。
@@ -1779,6 +1879,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     上涨天数占比 (Count Positive)：过去10天中收益率为正的天数占比。反映多头占据优势的交易日频率。
@@ -1799,6 +1902,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     上涨天数占比 (Count Positive)：过去20天中收益率为正的天数占比。反映多头占据优势的交易日频率。
@@ -1819,6 +1925,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     上涨天数占比 (Count Positive)：过去30天中收益率为正的天数占比。反映多头占据优势的交易日频率。
@@ -1839,6 +1948,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     上涨天数占比 (Count Positive)：过去5天中收益率为正的天数占比。反映多头占据优势的交易日频率。
@@ -1859,6 +1971,9 @@ factors:
   expression:
     qlib: Mean($close>Ref($close, 1), 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     上涨天数占比 (Count Positive)：过去60天中收益率为正的天数占比。反映多头占据优势的交易日频率。
@@ -1879,6 +1994,9 @@ factors:
   expression:
     qlib: Corr($close/Ref($close,1), Log($volume/Ref($volume, 1)+1), 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价收益率相关性 (Corr of Return/Volume)：过去10天价格收益率与成交量的相关系数。衡量上涨是否伴随放量。
@@ -1926,6 +2044,9 @@ factors:
   expression:
     qlib: Corr($close/Ref($close,1), Log($volume/Ref($volume, 1)+1), 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价收益率相关性 (Corr of Return/Volume)：过去30天价格收益率与成交量的相关系数。衡量上涨是否伴随放量。
@@ -1973,6 +2094,9 @@ factors:
   expression:
     qlib: Corr($close/Ref($close,1), Log($volume/Ref($volume, 1)+1), 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价收益率相关性 (Corr of Return/Volume)：过去60天价格收益率与成交量的相关系数。衡量上涨是否伴随放量。
@@ -2018,6 +2142,9 @@ factors:
   expression:
     qlib: Corr($close, Log($volume+1), 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价相关性 (Correlation)：过去20天价格与成交量的相关系数。反映''量增价涨''或''量缩价跌''等量价配合关系的紧密程度。
@@ -2038,6 +2165,9 @@ factors:
   expression:
     qlib: Corr($close, Log($volume+1), 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价相关性 (Correlation)：过去30天价格与成交量的相关系数。反映''量增价涨''或''量缩价跌''等量价配合关系的紧密程度。
@@ -2058,6 +2188,9 @@ factors:
   expression:
     qlib: Corr($close, Log($volume+1), 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价相关性 (Correlation)：过去5天价格与成交量的相关系数。反映''量增价涨''或''量缩价跌''等量价配合关系的紧密程度。
@@ -2078,6 +2211,9 @@ factors:
   expression:
     qlib: Corr($close, Log($volume+1), 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价相关性 (Correlation)：过去60天价格与成交量的相关系数。反映''量增价涨''或''量缩价跌''等量价配合关系的紧密程度。
@@ -2098,6 +2234,9 @@ factors:
   expression:
     qlib: IdxMax($high, 10)/10
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最高价距离天数 (Index of Max)：过去10天中最高价发生在那一天（距离当前的倒数天数）。反映高点的时效性。
@@ -2120,6 +2259,9 @@ factors:
   expression:
     qlib: IdxMax($high, 20)/20
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最高价距离天数 (Index of Max)：过去20天中最高价发生在那一天（距离当前的倒数天数）。反映高点的时效性。
@@ -2142,6 +2284,9 @@ factors:
   expression:
     qlib: IdxMax($high, 30)/30
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最高价距离天数 (Index of Max)：过去30天中最高价发生在那一天（距离当前的倒数天数）。反映高点的时效性。
@@ -2164,6 +2309,9 @@ factors:
   expression:
     qlib: IdxMax($high, 5)/5
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最高价距离天数 (Index of Max)：过去5天中最高价发生在那一天（距离当前的倒数天数）。反映高点的时效性。
@@ -2186,6 +2334,9 @@ factors:
   expression:
     qlib: IdxMax($high, 60)/60
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最高价距离天数 (Index of Max)：过去60天中最高价发生在那一天（距离当前的倒数天数）。反映高点的时效性。
@@ -2208,6 +2359,9 @@ factors:
   expression:
     qlib: IdxMin($low, 10)/10
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最低价距离天数 (Index of Min)：过去10天中最低价发生在那一天。反映低点的时效性。
@@ -2230,6 +2384,9 @@ factors:
   expression:
     qlib: IdxMin($low, 20)/20
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最低价距离天数 (Index of Min)：过去20天中最低价发生在那一天。反映低点的时效性。
@@ -2252,6 +2409,9 @@ factors:
   expression:
     qlib: IdxMin($low, 30)/30
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最低价距离天数 (Index of Min)：过去30天中最低价发生在那一天。反映低点的时效性。
@@ -2274,6 +2434,9 @@ factors:
   expression:
     qlib: IdxMin($low, 5)/5
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最低价距离天数 (Index of Min)：过去5天中最低价发生在那一天。反映低点的时效性。
@@ -2296,6 +2459,9 @@ factors:
   expression:
     qlib: IdxMin($low, 60)/60
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     最低价距离天数 (Index of Min)：过去60天中最低价发生在那一天。反映低点的时效性。
@@ -2318,6 +2484,9 @@ factors:
   expression:
     qlib: (IdxMax($high, 10)-IdxMin($low, 10))/10
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     高低点极值距离 (Index Distance)：过去10天内最高价和最低价发生天数的差值。反映趋势的运行节奏和周期。
@@ -2342,6 +2511,9 @@ factors:
   expression:
     qlib: (IdxMax($high, 20)-IdxMin($low, 20))/20
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     高低点极值距离 (Index Distance)：过去20天内最高价和最低价发生天数的差值。反映趋势的运行节奏和周期。
@@ -2366,6 +2538,9 @@ factors:
   expression:
     qlib: (IdxMax($high, 30)-IdxMin($low, 30))/30
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     高低点极值距离 (Index Distance)：过去30天内最高价和最低价发生天数的差值。反映趋势的运行节奏和周期。
@@ -2390,6 +2565,9 @@ factors:
   expression:
     qlib: (IdxMax($high, 5)-IdxMin($low, 5))/5
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     高低点极值距离 (Index Distance)：过去5天内最高价和最低价发生天数的差值。反映趋势的运行节奏和周期。
@@ -2414,6 +2592,9 @@ factors:
   expression:
     qlib: (IdxMax($high, 60)-IdxMin($low, 60))/60
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     高低点极值距离 (Index Distance)：过去60天内最高价和最低价发生天数的差值。反映趋势的运行节奏和周期。
@@ -2438,6 +2619,9 @@ factors:
   expression:
     qlib: Mean($close, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     移动平均 (Moving Average)：过去10天的价格移动平均相对当前价格的比值。反映短期均线乖离率，常用于均线回归或趋势判断。
@@ -2460,6 +2644,9 @@ factors:
   expression:
     qlib: Mean($close, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     移动平均 (Moving Average)：过去20天的价格移动平均相对当前价格的比值。反映短期均线乖离率，常用于均线回归或趋势判断。
@@ -2482,6 +2669,9 @@ factors:
   expression:
     qlib: Mean($close, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     移动平均 (Moving Average)：过去30天的价格移动平均相对当前价格的比值。反映短期均线乖离率，常用于均线回归或趋势判断。
@@ -2504,6 +2694,9 @@ factors:
   expression:
     qlib: Mean($close, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     移动平均 (Moving Average)：过去5天的价格移动平均相对当前价格的比值。反映短期均线乖离率，常用于均线回归或趋势判断。
@@ -2526,6 +2719,9 @@ factors:
   expression:
     qlib: Mean($close, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     移动平均 (Moving Average)：过去60天的价格移动平均相对当前价格的比值。反映短期均线乖离率，常用于均线回归或趋势判断。
@@ -2548,6 +2744,9 @@ factors:
   expression:
     qlib: Max($high, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最高价相对值 (Max)：过去10天的最高价相对当前价格的比值。反映当前价格距离前期高点的距离（阻力位）。
@@ -2570,6 +2769,9 @@ factors:
   expression:
     qlib: Max($high, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最高价相对值 (Max)：过去20天的最高价相对当前价格的比值。反映当前价格距离前期高点的距离（阻力位）。
@@ -2592,6 +2794,9 @@ factors:
   expression:
     qlib: Max($high, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最高价相对值 (Max)：过去30天的最高价相对当前价格的比值。反映当前价格距离前期高点的距离（阻力位）。
@@ -2614,6 +2819,9 @@ factors:
   expression:
     qlib: Max($high, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最高价相对值 (Max)：过去5天的最高价相对当前价格的比值。反映当前价格距离前期高点的距离（阻力位）。
@@ -2636,6 +2844,9 @@ factors:
   expression:
     qlib: Max($high, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最高价相对值 (Max)：过去60天的最高价相对当前价格的比值。反映当前价格距离前期高点的距离（阻力位）。
@@ -2658,6 +2869,9 @@ factors:
   expression:
     qlib: Min($low, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最低价相对值 (Min)：过去10天的最低价相对当前价格的比值。反映当前价格距离前期低点的距离（支撑位）。
@@ -2680,6 +2894,9 @@ factors:
   expression:
     qlib: Min($low, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最低价相对值 (Min)：过去20天的最低价相对当前价格的比值。反映当前价格距离前期低点的距离（支撑位）。
@@ -2702,6 +2919,9 @@ factors:
   expression:
     qlib: Min($low, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最低价相对值 (Min)：过去30天的最低价相对当前价格的比值。反映当前价格距离前期低点的距离（支撑位）。
@@ -2725,7 +2945,7 @@ factors:
     qlib: Min($low, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
   logic:
-    expected_direction: negative
+    expected_direction: positive
     direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
@@ -2749,6 +2969,9 @@ factors:
   expression:
     qlib: Min($low, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最低价相对值 (Min)：过去60天的最低价相对当前价格的比值。反映当前价格距离前期低点的距离（支撑位）。
@@ -2771,6 +2994,9 @@ factors:
   expression:
     qlib: Quantile($close, 10, 0.2)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间下分位数 (Quantile Down)：过去10天价格的20%分位数相对当前价格的比值。类似布林带下轨概念。
@@ -2793,6 +3019,9 @@ factors:
   expression:
     qlib: Quantile($close, 20, 0.2)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间下分位数 (Quantile Down)：过去20天价格的20%分位数相对当前价格的比值。类似布林带下轨概念。
@@ -2815,6 +3044,9 @@ factors:
   expression:
     qlib: Quantile($close, 30, 0.2)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间下分位数 (Quantile Down)：过去30天价格的20%分位数相对当前价格的比值。类似布林带下轨概念。
@@ -2837,6 +3069,9 @@ factors:
   expression:
     qlib: Quantile($close, 5, 0.2)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间下分位数 (Quantile Down)：过去5天价格的20%分位数相对当前价格的比值。类似布林带下轨概念。
@@ -2859,6 +3094,9 @@ factors:
   expression:
     qlib: Quantile($close, 60, 0.2)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间下分位数 (Quantile Down)：过去60天价格的20%分位数相对当前价格的比值。类似布林带下轨概念。
@@ -2881,6 +3119,9 @@ factors:
   expression:
     qlib: Quantile($close, 10, 0.8)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间上分位数 (Quantile Up)：过去10天价格的80%分位数相对当前价格的比值。类似布林带上轨概念。
@@ -2903,6 +3144,9 @@ factors:
   expression:
     qlib: Quantile($close, 20, 0.8)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间上分位数 (Quantile Up)：过去20天价格的80%分位数相对当前价格的比值。类似布林带上轨概念。
@@ -2925,6 +3169,9 @@ factors:
   expression:
     qlib: Quantile($close, 30, 0.8)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间上分位数 (Quantile Up)：过去30天价格的80%分位数相对当前价格的比值。类似布林带上轨概念。
@@ -2947,6 +3194,9 @@ factors:
   expression:
     qlib: Quantile($close, 5, 0.8)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间上分位数 (Quantile Up)：过去5天价格的80%分位数相对当前价格的比值。类似布林带上轨概念。
@@ -2969,6 +3219,9 @@ factors:
   expression:
     qlib: Quantile($close, 60, 0.8)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间上分位数 (Quantile Up)：过去60天价格的80%分位数相对当前价格的比值。类似布林带上轨概念。
@@ -2991,6 +3244,9 @@ factors:
   expression:
     qlib: Rank($close, 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格相对排位 (Rank)：当前价格在过去10天价格中的百分比排位。反映当前处于近期波动区间的什么水平。
@@ -3013,6 +3269,9 @@ factors:
   expression:
     qlib: Rank($close, 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格相对排位 (Rank)：当前价格在过去20天价格中的百分比排位。反映当前处于近期波动区间的什么水平。
@@ -3035,6 +3294,9 @@ factors:
   expression:
     qlib: Rank($close, 30)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格相对排位 (Rank)：当前价格在过去30天价格中的百分比排位。反映当前处于近期波动区间的什么水平。
@@ -3057,6 +3319,9 @@ factors:
   expression:
     qlib: Rank($close, 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格相对排位 (Rank)：当前价格在过去5天价格中的百分比排位。反映当前处于近期波动区间的什么水平。
@@ -3079,6 +3344,9 @@ factors:
   expression:
     qlib: Rank($close, 60)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格相对排位 (Rank)：当前价格在过去60天价格中的百分比排位。反映当前处于近期波动区间的什么水平。
@@ -3101,6 +3369,9 @@ factors:
   expression:
     qlib: Resi($close, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势残差 (Residual)：过去10天价格线性回归的残差相对值。衡量价格偏离其线性趋势的程度，反映短期超买或超卖。
@@ -3125,6 +3396,9 @@ factors:
   expression:
     qlib: Resi($close, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势残差 (Residual)：过去20天价格线性回归的残差相对值。衡量价格偏离其线性趋势的程度，反映短期超买或超卖。
@@ -3149,6 +3423,9 @@ factors:
   expression:
     qlib: Resi($close, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势残差 (Residual)：过去30天价格线性回归的残差相对值。衡量价格偏离其线性趋势的程度，反映短期超买或超卖。
@@ -3173,6 +3450,9 @@ factors:
   expression:
     qlib: Resi($close, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势残差 (Residual)：过去5天价格线性回归的残差相对值。衡量价格偏离其线性趋势的程度，反映短期超买或超卖。
@@ -3197,6 +3477,9 @@ factors:
   expression:
     qlib: Resi($close, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格趋势残差 (Residual)：过去60天价格线性回归的残差相对值。衡量价格偏离其线性趋势的程度，反映短期超买或超卖。
@@ -3221,6 +3504,9 @@ factors:
   expression:
     qlib: Ref($close, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     收益率 (Rate of Change)：过去10天的价格变动率。反映股票在10天内的动量或反转特性。
@@ -3243,6 +3529,9 @@ factors:
   expression:
     qlib: Ref($close, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     收益率 (Rate of Change)：过去20天的价格变动率。反映股票在20天内的动量或反转特性。
@@ -3265,6 +3554,9 @@ factors:
   expression:
     qlib: Ref($close, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     收益率 (Rate of Change)：过去30天的价格变动率。反映股票在30天内的动量或反转特性。
@@ -3287,6 +3579,9 @@ factors:
   expression:
     qlib: Ref($close, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     收益率 (Rate of Change)：过去5天的价格变动率。反映股票在5天内的动量或反转特性。
@@ -3309,6 +3604,9 @@ factors:
   expression:
     qlib: Ref($close, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     收益率 (Rate of Change)：过去60天的价格变动率。反映股票在60天内的动量或反转特性。
@@ -3441,6 +3739,9 @@ factors:
   expression:
     qlib: ($close-Min($low, 10))/(Max($high, 10)-Min($low, 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     未成熟随机值 (Raw Stochastic Value)：KDJ指标的计算基础，(当前价-最低价)/(最高价-最低价)，反映当前价格在过去10天极值区间的相对强弱。
@@ -3463,6 +3764,9 @@ factors:
   expression:
     qlib: ($close-Min($low, 20))/(Max($high, 20)-Min($low, 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     未成熟随机值 (Raw Stochastic Value)：KDJ指标的计算基础，(当前价-最低价)/(最高价-最低价)，反映当前价格在过去20天极值区间的相对强弱。
@@ -3485,6 +3789,9 @@ factors:
   expression:
     qlib: ($close-Min($low, 30))/(Max($high, 30)-Min($low, 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     未成熟随机值 (Raw Stochastic Value)：KDJ指标的计算基础，(当前价-最低价)/(最高价-最低价)，反映当前价格在过去30天极值区间的相对强弱。
@@ -3507,6 +3814,9 @@ factors:
   expression:
     qlib: ($close-Min($low, 5))/(Max($high, 5)-Min($low, 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     未成熟随机值 (Raw Stochastic Value)：KDJ指标的计算基础，(当前价-最低价)/(最高价-最低价)，反映当前价格在过去5天极值区间的相对强弱。
@@ -3529,6 +3839,9 @@ factors:
   expression:
     qlib: ($close-Min($low, 60))/(Max($high, 60)-Min($low, 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     未成熟随机值 (Raw Stochastic Value)：KDJ指标的计算基础，(当前价-最低价)/(最高价-最低价)，反映当前价格在过去60天极值区间的相对强弱。
@@ -3551,6 +3864,9 @@ factors:
   expression:
     qlib: Std($close, 10)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格波动率 (Standard Deviation)：过去10天价格的相对标准差。衡量股票在该窗口期内的波动风险和活跃度。
@@ -3571,6 +3887,9 @@ factors:
   expression:
     qlib: Std($close, 20)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格波动率 (Standard Deviation)：过去20天价格的相对标准差。衡量股票在该窗口期内的波动风险和活跃度。
@@ -3591,6 +3910,9 @@ factors:
   expression:
     qlib: Std($close, 30)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格波动率 (Standard Deviation)：过去30天价格的相对标准差。衡量股票在该窗口期内的波动风险和活跃度。
@@ -3611,6 +3933,9 @@ factors:
   expression:
     qlib: Std($close, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格波动率 (Standard Deviation)：过去5天价格的相对标准差。衡量股票在该窗口期内的波动风险和活跃度。
@@ -3631,6 +3956,9 @@ factors:
   expression:
     qlib: Std($close, 60)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     价格波动率 (Standard Deviation)：过去60天价格的相对标准差。衡量股票在该窗口期内的波动风险和活跃度。
@@ -3651,6 +3979,9 @@ factors:
   expression:
     qlib: (Sum(Greater($close-Ref($close, 1), 0), 10)-Sum(Greater(Ref($close, 1)-$close, 0), 10))/(Sum(Abs($close-Ref($close, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     多空收益差占比 (Sum Difference)：过去10天中多头与空头收益绝对量之和的差值占比。反映区间内多空绝对力量的净差。
@@ -3673,6 +4004,9 @@ factors:
   expression:
     qlib: (Sum(Greater($close-Ref($close, 1), 0), 20)-Sum(Greater(Ref($close, 1)-$close, 0), 20))/(Sum(Abs($close-Ref($close, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     多空收益差占比 (Sum Difference)：过去20天中多头与空头收益绝对量之和的差值占比。反映区间内多空绝对力量的净差。
@@ -3695,6 +4029,9 @@ factors:
   expression:
     qlib: (Sum(Greater($close-Ref($close, 1), 0), 30)-Sum(Greater(Ref($close, 1)-$close, 0), 30))/(Sum(Abs($close-Ref($close, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     多空收益差占比 (Sum Difference)：过去30天中多头与空头收益绝对量之和的差值占比。反映区间内多空绝对力量的净差。
@@ -3717,6 +4054,9 @@ factors:
   expression:
     qlib: (Sum(Greater($close-Ref($close, 1), 0), 5)-Sum(Greater(Ref($close, 1)-$close, 0), 5))/(Sum(Abs($close-Ref($close, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     多空收益差占比 (Sum Difference)：过去5天中多头与空头收益绝对量之和的差值占比。反映区间内多空绝对力量的净差。
@@ -3739,6 +4079,9 @@ factors:
   expression:
     qlib: (Sum(Greater($close-Ref($close, 1), 0), 60)-Sum(Greater(Ref($close, 1)-$close, 0), 60))/(Sum(Abs($close-Ref($close, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     多空收益差占比 (Sum Difference)：过去60天中多头与空头收益绝对量之和的差值占比。反映区间内多空绝对力量的净差。
@@ -3761,6 +4104,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($close, 1)-$close, 0), 10)/(Sum(Abs($close-Ref($close, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     负收益绝对值占比 (Sum Negative)：过去10天中所有负收益之和占总绝对收益的比例。反映空头砸盘的绝对力量。
@@ -3783,6 +4129,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($close, 1)-$close, 0), 20)/(Sum(Abs($close-Ref($close, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     负收益绝对值占比 (Sum Negative)：过去20天中所有负收益之和占总绝对收益的比例。反映空头砸盘的绝对力量。
@@ -3805,6 +4154,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($close, 1)-$close, 0), 30)/(Sum(Abs($close-Ref($close, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     负收益绝对值占比 (Sum Negative)：过去30天中所有负收益之和占总绝对收益的比例。反映空头砸盘的绝对力量。
@@ -3827,6 +4179,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($close, 1)-$close, 0), 5)/(Sum(Abs($close-Ref($close, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     负收益绝对值占比 (Sum Negative)：过去5天中所有负收益之和占总绝对收益的比例。反映空头砸盘的绝对力量。
@@ -3849,6 +4204,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($close, 1)-$close, 0), 60)/(Sum(Abs($close-Ref($close, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     负收益绝对值占比 (Sum Negative)：过去60天中所有负收益之和占总绝对收益的比例。反映空头砸盘的绝对力量。
@@ -3871,6 +4229,9 @@ factors:
   expression:
     qlib: Sum(Greater($close-Ref($close, 1), 0), 10)/(Sum(Abs($close-Ref($close, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     正收益绝对值占比 (Sum Positive)：过去10天中所有正收益之和占总绝对收益的比例。反映多头拉升的绝对力量（类似RSI的核心思想）。
@@ -3893,6 +4254,9 @@ factors:
   expression:
     qlib: Sum(Greater($close-Ref($close, 1), 0), 20)/(Sum(Abs($close-Ref($close, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     正收益绝对值占比 (Sum Positive)：过去20天中所有正收益之和占总绝对收益的比例。反映多头拉升的绝对力量（类似RSI的核心思想）。
@@ -3915,6 +4279,9 @@ factors:
   expression:
     qlib: Sum(Greater($close-Ref($close, 1), 0), 30)/(Sum(Abs($close-Ref($close, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     正收益绝对值占比 (Sum Positive)：过去30天中所有正收益之和占总绝对收益的比例。反映多头拉升的绝对力量（类似RSI的核心思想）。
@@ -3937,6 +4304,9 @@ factors:
   expression:
     qlib: Sum(Greater($close-Ref($close, 1), 0), 5)/(Sum(Abs($close-Ref($close, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     正收益绝对值占比 (Sum Positive)：过去5天中所有正收益之和占总绝对收益的比例。反映多头拉升的绝对力量（类似RSI的核心思想）。
@@ -3959,6 +4329,9 @@ factors:
   expression:
     qlib: Sum(Greater($close-Ref($close, 1), 0), 60)/(Sum(Abs($close-Ref($close, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     正收益绝对值占比 (Sum Positive)：过去60天中所有正收益之和占总绝对收益的比例。反映多头拉升的绝对力量（类似RSI的核心思想）。
@@ -4091,6 +4464,9 @@ factors:
   expression:
     qlib: Std($volume, 10)/($volume+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     成交量波动率 (Volume STD)：过去10天成交量的相对标准差。衡量交投活跃度的稳定性。
@@ -4111,6 +4487,9 @@ factors:
   expression:
     qlib: Std($volume, 20)/($volume+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     成交量波动率 (Volume STD)：过去20天成交量的相对标准差。衡量交投活跃度的稳定性。
@@ -4131,6 +4510,9 @@ factors:
   expression:
     qlib: Std($volume, 30)/($volume+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     成交量波动率 (Volume STD)：过去30天成交量的相对标准差。衡量交投活跃度的稳定性。
@@ -4151,6 +4533,9 @@ factors:
   expression:
     qlib: Std($volume, 5)/($volume+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     成交量波动率 (Volume STD)：过去5天成交量的相对标准差。衡量交投活跃度的稳定性。
@@ -4171,6 +4556,9 @@ factors:
   expression:
     qlib: Std($volume, 60)/($volume+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     成交量波动率 (Volume STD)：过去60天成交量的相对标准差。衡量交投活跃度的稳定性。
@@ -4191,6 +4579,9 @@ factors:
   expression:
     qlib: (Sum(Greater($volume-Ref($volume, 1), 0), 10)-Sum(Greater(Ref($volume, 1)-$volume, 0), 10))/(Sum(Abs($volume-Ref($volume, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放缩量净差占比 (Volume Sum Difference)：过去10天成交量增加与减少部分的净差占比。
@@ -4213,6 +4604,9 @@ factors:
   expression:
     qlib: (Sum(Greater($volume-Ref($volume, 1), 0), 20)-Sum(Greater(Ref($volume, 1)-$volume, 0), 20))/(Sum(Abs($volume-Ref($volume, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放缩量净差占比 (Volume Sum Difference)：过去20天成交量增加与减少部分的净差占比。
@@ -4235,6 +4629,9 @@ factors:
   expression:
     qlib: (Sum(Greater($volume-Ref($volume, 1), 0), 30)-Sum(Greater(Ref($volume, 1)-$volume, 0), 30))/(Sum(Abs($volume-Ref($volume, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放缩量净差占比 (Volume Sum Difference)：过去30天成交量增加与减少部分的净差占比。
@@ -4257,6 +4654,9 @@ factors:
   expression:
     qlib: (Sum(Greater($volume-Ref($volume, 1), 0), 5)-Sum(Greater(Ref($volume, 1)-$volume, 0), 5))/(Sum(Abs($volume-Ref($volume, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放缩量净差占比 (Volume Sum Difference)：过去5天成交量增加与减少部分的净差占比。
@@ -4279,6 +4679,9 @@ factors:
   expression:
     qlib: (Sum(Greater($volume-Ref($volume, 1), 0), 60)-Sum(Greater(Ref($volume, 1)-$volume, 0), 60))/(Sum(Abs($volume-Ref($volume, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放缩量净差占比 (Volume Sum Difference)：过去60天成交量增加与减少部分的净差占比。
@@ -4301,6 +4704,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($volume, 1)-$volume, 0), 10)/(Sum(Abs($volume-Ref($volume, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     缩量绝对值占比 (Volume Sum Negative)：过去10天中成交量减少部分的绝对量占比。
@@ -4323,6 +4729,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($volume, 1)-$volume, 0), 20)/(Sum(Abs($volume-Ref($volume, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     缩量绝对值占比 (Volume Sum Negative)：过去20天中成交量减少部分的绝对量占比。
@@ -4345,6 +4754,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($volume, 1)-$volume, 0), 30)/(Sum(Abs($volume-Ref($volume, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     缩量绝对值占比 (Volume Sum Negative)：过去30天中成交量减少部分的绝对量占比。
@@ -4367,6 +4779,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($volume, 1)-$volume, 0), 5)/(Sum(Abs($volume-Ref($volume, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     缩量绝对值占比 (Volume Sum Negative)：过去5天中成交量减少部分的绝对量占比。
@@ -4389,6 +4804,9 @@ factors:
   expression:
     qlib: Sum(Greater(Ref($volume, 1)-$volume, 0), 60)/(Sum(Abs($volume-Ref($volume, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     缩量绝对值占比 (Volume Sum Negative)：过去60天中成交量减少部分的绝对量占比。
@@ -4411,6 +4829,9 @@ factors:
   expression:
     qlib: Sum(Greater($volume-Ref($volume, 1), 0), 10)/(Sum(Abs($volume-Ref($volume, 1)), 10)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放量绝对值占比 (Volume Sum Positive)：过去10天中成交量增加部分的绝对量占比。
@@ -4433,6 +4854,9 @@ factors:
   expression:
     qlib: Sum(Greater($volume-Ref($volume, 1), 0), 20)/(Sum(Abs($volume-Ref($volume, 1)), 20)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放量绝对值占比 (Volume Sum Positive)：过去20天中成交量增加部分的绝对量占比。
@@ -4455,6 +4879,9 @@ factors:
   expression:
     qlib: Sum(Greater($volume-Ref($volume, 1), 0), 30)/(Sum(Abs($volume-Ref($volume, 1)), 30)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放量绝对值占比 (Volume Sum Positive)：过去30天中成交量增加部分的绝对量占比。
@@ -4477,6 +4904,9 @@ factors:
   expression:
     qlib: Sum(Greater($volume-Ref($volume, 1), 0), 5)/(Sum(Abs($volume-Ref($volume, 1)), 5)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放量绝对值占比 (Volume Sum Positive)：过去5天中成交量增加部分的绝对量占比。
@@ -4499,6 +4929,9 @@ factors:
   expression:
     qlib: Sum(Greater($volume-Ref($volume, 1), 0), 60)/(Sum(Abs($volume-Ref($volume, 1)), 60)+1e-12)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     放量绝对值占比 (Volume Sum Positive)：过去60天中成交量增加部分的绝对量占比。
@@ -4679,7 +5112,7 @@ factors:
       FROM s3
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
   logic:
-    expected_direction: positive
+    expected_direction: negative
     direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\nRANK(DELTA(((((HIGH+LOW)/2)0.2)+(VWAP*0.8)),4)-1\n\n【核心含义】\n国泰君安191因子体系中的 Alpha8 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
@@ -5252,6 +5685,9 @@ factors:
       SELECT ts_code, trade_date, CAST(((-1) * f2) AS DOUBLE) AS value
       FROM s2
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(-1*CORR(HIGH,RANK(VOLUME),5))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha62 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5378,7 +5814,7 @@ factors:
       FROM s10
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
   logic:
-    expected_direction: positive
+    expected_direction: negative
     direction_source: unknown_backfill
   meaning: "【原始公式】\n(RANK(CORR(SUM(((LOW*0.35)+(VWAP*0.65)),20),SUM(MEAN(VOLUME,40),20),7))+RANK(CORR(RANK(VWAP),RANK(VOLUME),6)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha74 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
@@ -5699,6 +6135,9 @@ factors:
       SELECT ts_code, trade_date, CAST(((-1) * f3) AS DOUBLE) AS value
       FROM s3
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(-1*CORR(RANK(OPEN),RANK(VOLUME),10))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha105 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5904,7 +6343,7 @@ factors:
       FROM s2
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
   logic:
-    expected_direction: negative
+    expected_direction: positive
     direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(RANK((VWAP-CLOSE))/RANK((VWAP+CLOSE)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha120 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
@@ -6655,6 +7094,9 @@ factors:
       SELECT ts_code, trade_date, CAST(f5 AS DOUBLE) AS value
       FROM s5
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\nCORR(RANK(((CLOSE-TSMIN(LOW,12))/(TSMAX(HIGH,12)-TSMIN(LOW,12)))),RANK(VOLUME),6)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha176 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"

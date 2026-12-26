@@ -1,6 +1,6 @@
 # docs 索引（2026-12-25 建，随改动维护）
 
-24 篇文档按"**先用哪份**"分组。标注含义：
+26 篇文档按"**先用哪份**"分组。标注含义：
 - **现行**：与当前代码一致，改代码时需同步更新；
 - **参考**：方法论/对标，长期有效但与具体实现解耦；
 - **历史**：一次性盘点或已完成的计划，仅留档，不要据此判断现状。
@@ -22,6 +22,8 @@
 | `因子库结构性不可算修复_20261226.md` | 59 条单参 `Rank` 改 `CSRank`（口径与 duckdb 截面排名对齐）+ 5 个 legacy 算子名折叠：可算 241→286、L1 通过 42→52、短名单 12→19；含刻意不折叠名单（HIGHDAY/LOWDAY/SUMAC/REGBETA/PROD）与剩余 20 条根因 |
 | `候选深评准入_20261226.md` | 8 条候选深评 + 三关准入实测：0 入池（4 watch、3 因与 M_628D1775/M_430D2BC5 高相关被拒、CORD20 进观察池）；暴露 `candidate_direction_missing` 与 Walk-Forward 折数两个系统性死门；附 factor_screen 准入循环 UnboundLocalError 修复 |
 | `方向元数据补齐_20261226.md` | 19 条短名单补 `logic.expected_direction`+`direction_source`（覆盖率 10→29/415）；CORD20 边际门从 `candidate_direction_missing` 变成真实负边际 −1.291；修 `_factor_metadata_fields` 的 `direction_source` 透传缺口（防止 `unknown_backfill` 被伪装成预评估先验）；附 22 条护栏 |
+| `方向元数据铺开_20261226.md` | 方向判定规则表（T1 原型 / T2 决策表 / T3 结构 / T0 人工签字）一次铺开 194 条（覆盖率 29→223/415，53.7%），192 条保守拒判的完整原因分布；含 5 条口径修正（Alpha8/120/LOW0/MIN5/Alpha74）与 `direction_backfill.py` 用法、24 条护栏 |
+| `WalkForward折数自适应_20261226.md` | 解除 `min_windows=2` 在 735 天隔离窗口上必然 fail-closed 的死门：折数方案按可用时长自适应收缩（735 天 → 2 折），CORD20 准入链 WF 由 fail-closed 变通过（ICIR 8.678 / 窗口 2），挡它的只剩真实负边际 −1.291 |
 | `scripts_归档清单.md` | `scripts/` 三档判定（保留 / 归档 / 待定）与迁移记录 |
 
 ## 二、结构与治理决策（现行，带结论）

@@ -34,6 +34,9 @@ factors:
   expression:
     qlib: $beta
     duckdb: WITH daily_ret AS (SELECT ts_code, trade_date, close / NULLIF(LAG(close,1) OVER (PARTITION BY ts_code ORDER BY trade_date),0) - 1 AS stock_ret FROM _raw), mkt_ret AS (SELECT trade_date, AVG(stock_ret) AS mkt_ret FROM daily_ret WHERE stock_ret IS NOT NULL GROUP BY trade_date), combined AS (SELECT r.ts_code, r.trade_date, r.stock_ret, m.mkt_ret FROM daily_ret r JOIN mkt_ret m ON r.trade_date = m.trade_date WHERE r.stock_ret IS NOT NULL AND m.mkt_ret IS NOT NULL), rolled AS (SELECT ts_code, trade_date, CAST(COUNT(*) OVER w AS DOUBLE) AS n, SUM(stock_ret*mkt_ret) OVER w AS sum_xy, SUM(stock_ret) OVER w AS sum_x, SUM(mkt_ret) OVER w AS sum_y, SUM(mkt_ret*mkt_ret) OVER w AS sum_y2 FROM combined WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)) SELECT ts_code, trade_date, CASE WHEN n*sum_y2-sum_y*sum_y>0 THEN (n*sum_xy-sum_x*sum_y)/(n*sum_y2-sum_y*sum_y) END AS value FROM rolled WHERE n>=20 ORDER BY ts_code, trade_date
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: Beta系数。DuckDB 滚动60日协方差回归计算。
   usage_scenario: 风控、过滤庄股
   strategy_hint: 视策略而定
@@ -43,6 +46,9 @@ factors:
   expression:
     qlib: $pledge_ratio
     duckdb: pledge_ratio
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 股权质押比例。大股东质押股份占总股本比例，高质押=爆仓风险。
   usage_scenario: A股特色风险排雷，高质押股在下跌时容易强平。
   strategy_hint: 反向因子（质押比例高=风险大=回避），季度频。
@@ -51,6 +57,9 @@ factors:
   category: 波动与风险
   expression:
     qlib: $stk_holdernumber / Ref($stk_holdernumber, 20) - 1
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 股东人数变化。需 forward-fill 后做 LAG，走 Qlib 兜底。
   usage_scenario: 筹码集中度分析
   strategy_hint: 负向（减少代表集中）
@@ -84,6 +93,9 @@ factors:
   expression:
     qlib: Mean(Abs($close/Ref($close, 1) - 1) / $amount, 20)
     duckdb: WITH daily_illiq AS (SELECT ts_code, trade_date, abs(CAST(close AS DOUBLE) / CAST(LAG(close, 1) OVER (PARTITION BY ts_code ORDER BY trade_date) AS DOUBLE) - CAST(1 AS DOUBLE)) / CAST(amount AS DOUBLE) AS daily_val FROM _raw) SELECT ts_code, trade_date, CAST(AVG(daily_val) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS DOUBLE) AS value FROM daily_illiq WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL ORDER BY ts_code, trade_date
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: Amihud 非流动性指标
   usage_scenario: 非流动性溢价：流动性越差的股票，投资者要求更高的预期收益补偿。
   strategy_hint: 适合中低频、容量较小的策略，赚取流动性折价。
@@ -93,6 +105,9 @@ factors:
   expression:
     qlib: Log($total_mv)
     duckdb: CASE WHEN total_mv>0 THEN ln(total_mv) END
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 总市值对数（负向）
   usage_scenario: 小市值策略
   strategy_hint: 控制暴露不直接参与打分
@@ -125,6 +140,9 @@ factors:
   category: 流动性
   expression:
     qlib: 'CH: MA20(|pct_chg|/amount)'
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: Amihud非流动性指标20日均值。|日收益|/成交额，值高=流动性差。
   usage_scenario: 流动性溢价选股，非流动性高的股票要求更高收益补偿。
   strategy_hint: 正向因子（流动性差=长期收益补偿高），日频周调仓。
@@ -144,6 +162,9 @@ factors:
   category: 流动性
   expression:
     qlib: 'CH: turnover_rate / MA60(turnover_rate) - 1'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 换手率相对60日均值偏离度。交投活跃度突变=资金关注度变化。
   usage_scenario: 识别放量启动/缩量冷却，配合价格方向判断。
   strategy_hint: 正向因子（放量上涨=资金关注），需结合价格方向。
@@ -152,6 +173,9 @@ factors:
   category: 风格
   expression:
     qlib: 'CH: days since list_date'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 上市天数（自然日）。次新股（<250天）有显著溢价效应。
   usage_scenario: 次新股溢价/破发风险识别，上市初期波动大。
   strategy_hint: 非线性因子：上市<250天为次新股，需单独分组合并。
@@ -160,6 +184,9 @@ factors:
   category: 风险
   expression:
     tushare: 'sum(float_ratio) 未来60日'
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 未来60日限售解禁比例合计。解禁=潜在抛压。
   usage_scenario: 解禁前抛压预判，大额解禁前1-2月股价承压。
   strategy_hint: 反向因子（解禁压力大=回避），日频监控。
