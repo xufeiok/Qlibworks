@@ -123,6 +123,7 @@ node_modules/
 
 # 因子仓库数据（可重新计算）
 factor_data/warehouse/
+factor_data/warehouse_orphans/
 factor_data/warehouse_backup_*/
 factor_data/warehouse_bak_*/
 factor_data/warehouse_rebuild_*/
