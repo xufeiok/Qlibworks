@@ -1,14 +1,4 @@
 {
-  "accruals_sloan": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2006-01-24",
-    "end_date": "2026-10-31",
-    "total_records": 209298,
-    "archived_data_bytes": 1591399,
-    "archived_at": "2026-12-19 20:21:00"
-  },
   "Alpha1": {
     "status": "metadata_only",
     "data_retained": false,
@@ -3452,52 +3442,6 @@
     "archived_data_bytes": 8343807,
     "archived_at": "2026-12-19 20:21:04"
   },
-  "amihud_illiq_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1991-01-10",
-    "end_date": "2026-12-11",
-    "total_records": 15179391,
-    "archived_data_bytes": 67192666,
-    "archived_at": "2026-12-19 20:21:04"
-  },
-  "basic_eps_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1042718,
-    "archived_at": "2026-12-19 20:21:04"
-  },
-  "beta": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5246481,
-    "archived_data_bytes": 21756171,
-    "archived_at": "2026-12-19 20:21:04"
-  },
   "BETA10": {
     "status": "metadata_only",
     "data_retained": false,
@@ -3586,57 +3530,6 @@
     "end_date": "2026-12-11",
     "total_records": 5255246,
     "archived_data_bytes": 23046477,
-    "archived_at": "2026-12-19 20:21:04"
-  },
-  "block_trade_premium_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2015-01-05",
-    "end_date": "2026-12-11",
-    "total_records": 165619,
-    "archived_data_bytes": 1230084,
-    "archived_at": "2026-12-19 20:21:04"
-  },
-  "break_count_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-09-12",
-    "end_date": "2026-12-11",
-    "total_records": 7569,
-    "archived_data_bytes": 32169,
-    "archived_at": "2026-12-19 20:21:04"
-  },
-  "circ_mv": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 19784966,
     "archived_at": "2026-12-19 20:21:04"
   },
   "CNTD10": {
@@ -4091,180 +3984,6 @@
     "archived_data_bytes": 22526612,
     "archived_at": "2026-12-19 20:21:05"
   },
-  "current_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1112709,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "debt_to_assets": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      1993,
-      1994,
-      1995,
-      1996,
-      1997,
-      1998,
-      1999,
-      2000,
-      2001,
-      2002,
-      2003,
-      2004,
-      2005,
-      2006,
-      2007,
-      2008,
-      2009,
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "1993-06-26",
-    "end_date": "2026-12-11",
-    "total_records": 339016,
-    "archived_data_bytes": 2286711,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "dt_profit_growth_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      1993,
-      1994,
-      1995,
-      1996,
-      1997,
-      1998,
-      1999,
-      2000,
-      2001,
-      2002,
-      2003,
-      2004,
-      2005,
-      2006,
-      2007,
-      2008,
-      2009,
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "1993-06-26",
-    "end_date": "2026-12-11",
-    "total_records": 339016,
-    "archived_data_bytes": 1488614,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "dv_ttm": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 8847065,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "ep_ind_neutral": {
-    "status": "ok",
-    "years": [
-      1991,
-      1992,
-      1993,
-      1994,
-      1995,
-      1996,
-      1997,
-      1998,
-      1999,
-      2000,
-      2001,
-      2002,
-      2003,
-      2004,
-      2005,
-      2006,
-      2007,
-      2008,
-      2009,
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "1991-04-04",
-    "end_date": "2026-12-11",
-    "total_records": 15359013,
-    "null_count": 0,
-    "zero_count": 41,
-    "valid_count": 15358972,
-    "data_retained": true
-  },
   "EXTREME_REV": {
     "status": "metadata_only",
     "data_retained": false,
@@ -4283,45 +4002,6 @@
     "archived_data_bytes": 961426,
     "archived_at": "2026-12-19 20:21:05"
   },
-  "gross_margin_chg_4q": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1995-07-22",
-    "end_date": "2026-10-31",
-    "total_records": 207379,
-    "archived_data_bytes": 1254713,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "grossprofit_margin": {
-    "status": "ok",
-    "years": [
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 12196629,
-    "null_count": 0,
-    "zero_count": 7639864,
-    "valid_count": 4556765,
-    "data_retained": true
-  },
   "HIGH0": {
     "status": "metadata_only",
     "data_retained": false,
@@ -4339,65 +4019,6 @@
     "total_records": 5255736,
     "archived_data_bytes": 14219959,
     "archived_at": "2026-12-19 20:21:05"
-  },
-  "holder_num_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1996-04-20",
-    "end_date": "2026-12-11",
-    "total_records": 433482,
-    "archived_data_bytes": 3002850,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "holder_num_trend_4q": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1991-12-30",
-    "end_date": "2026-12-11",
-    "total_records": 475032,
-    "archived_data_bytes": 897630,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "hot_money_net_rate_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-09-29",
-    "end_date": "2026-12-11",
-    "total_records": 13095,
-    "archived_data_bytes": 108391,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "hot_rank_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-10-19",
-    "end_date": "2026-12-11",
-    "total_records": 5602,
-    "archived_data_bytes": 15735,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "illiquidity_amihud": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "null_count": 474,
-    "zero_count": 1,
-    "valid_count": 5255265,
-    "data_retained": true
   },
   "IMAX10": {
     "status": "metadata_only",
@@ -4687,24 +4308,6 @@
     "archived_data_bytes": 22725230,
     "archived_at": "2026-12-19 20:21:05"
   },
-  "inv_turn": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-04-08",
-    "end_date": "2026-12-11",
-    "total_records": 5123707,
-    "archived_data_bytes": 880855,
-    "archived_at": "2026-12-19 20:21:05"
-  },
   "KLEN": {
     "status": "metadata_only",
     "data_retained": false,
@@ -4887,84 +4490,6 @@
     "archived_data_bytes": 35193933,
     "archived_at": "2026-12-19 20:21:05"
   },
-  "lhb_count_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-09-29",
-    "end_date": "2026-12-11",
-    "total_records": 1129248,
-    "archived_data_bytes": 79903,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "lhb_org_net_rate": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-09-29",
-    "end_date": "2026-12-11",
-    "total_records": 15961,
-    "archived_data_bytes": 115133,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "limit_down_count_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2025-09-12",
-    "end_date": "2026-12-11",
-    "total_records": 6126,
-    "archived_data_bytes": 23021,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "limit_seal_strength": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-07-23",
-    "end_date": "2026-12-11",
-    "total_records": 104412,
-    "archived_data_bytes": 790353,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "limit_up_height_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-07-23",
-    "end_date": "2026-12-11",
-    "total_records": 104417,
-    "archived_data_bytes": 209932,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "list_age_days": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1990-12-19",
-    "end_date": "2026-12-11",
-    "total_records": 17681115,
-    "archived_data_bytes": 20681400,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "long_momentum": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5226554,
-    "archived_data_bytes": 22358501,
-    "archived_at": "2026-12-19 20:21:05"
-  },
   "LOW0": {
     "status": "metadata_only",
     "data_retained": false,
@@ -5000,6 +4525,362 @@
     "total_records": 5179675,
     "archived_data_bytes": 21826845,
     "archived_at": "2026-12-19 20:21:05"
+  },
+  "MA10": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 20166836,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "MA20": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 20593145,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "MA30": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 20761655,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MA5": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 19183800,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MA60": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 20967164,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MAX10": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 17482116,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MAX20": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 18604988,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MAX30": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 19084822,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MAX5": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 16332094,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MAX60": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 19669814,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MIN10": {
+    "status": "ok",
+    "years": [
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 10525504,
+    "null_count": 0,
+    "zero_count": 0,
+    "valid_count": 10525504,
+    "data_retained": true
+  },
+  "MIN20": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 18472518,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MIN30": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 19016221,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MIN5": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "archived_data_bytes": 16444698,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MIN60": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255736,
+    "null_count": 0,
+    "zero_count": 0,
+    "valid_count": 5255736,
+    "data_retained": true
+  },
+  "MOM_12m": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5046270,
+    "null_count": 0,
+    "zero_count": 2763,
+    "valid_count": 5043507,
+    "data_retained": true
+  },
+  "MOM_6m": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5193057,
+    "archived_data_bytes": 22524247,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MOM_ACCEL": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5193057,
+    "archived_data_bytes": 22796988,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "MOM_skip1m": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5136974,
+    "null_count": 0,
+    "zero_count": 3146,
+    "valid_count": 5133828,
+    "data_retained": true
   },
   "M_00EB4BF3": {
     "status": "metadata_only",
@@ -5077,6 +4958,22 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_0BFD6650": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5262641
+  },
   "M_0CDE32E3": {
     "status": "metadata_only",
     "data_retained": false,
@@ -5102,6 +4999,22 @@
     "start_date": "",
     "end_date": "",
     "total_records": 0
+  },
+  "M_0ED9ED49": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5654394
   },
   "M_0EF547C8": {
     "status": "ok",
@@ -5389,6 +5302,22 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_38BA1C3F": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5259349
+  },
   "M_394E5697": {
     "status": "metadata_only",
     "data_retained": false,
@@ -5595,6 +5524,22 @@
     "start_date": "",
     "end_date": "",
     "total_records": 0
+  },
+  "M_55C3AB30": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 8351348
   },
   "M_56C527E4": {
     "status": "metadata_only",
@@ -5969,6 +5914,14 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_8F30BAEB": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "",
+    "end_date": "",
+    "total_records": 0
+  },
   "M_90ADA205": {
     "status": "metadata_only",
     "data_retained": false,
@@ -6107,6 +6060,22 @@
     "start_date": "2020-01-02",
     "end_date": "2026-12-11",
     "total_records": 5267644
+  },
+  "M_A27B34F3": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5267122
   },
   "M_A37452D5": {
     "status": "metadata_only",
@@ -6494,6 +6463,22 @@
     "end_date": "",
     "total_records": 0
   },
+  "M_E80EC0C5": {
+    "status": "ok",
+    "data_retained": true,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5209646
+  },
   "M_E8A5E519": {
     "status": "metadata_only",
     "data_retained": false,
@@ -6650,473 +6635,6 @@
     "end_date": "",
     "total_records": 0
   },
-  "MA10": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 20166836,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "MA20": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 20593145,
-    "archived_at": "2026-12-19 20:21:05"
-  },
-  "MA30": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 20761655,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MA5": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 19183800,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MA60": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 20967164,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "ma_cross_5_20": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 23023623,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MAX10": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 17482116,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MAX20": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 18604988,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MAX30": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 19084822,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MAX5": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 16332094,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MAX60": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 19669814,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MIN10": {
-    "status": "ok",
-    "years": [
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 10525504,
-    "null_count": 0,
-    "zero_count": 0,
-    "valid_count": 10525504,
-    "data_retained": true
-  },
-  "MIN20": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 18472518,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MIN30": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 19016221,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MIN5": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "archived_data_bytes": 16444698,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MIN60": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255736,
-    "null_count": 0,
-    "zero_count": 0,
-    "valid_count": 5255736,
-    "data_retained": true
-  },
-  "MOM_12m": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5046270,
-    "null_count": 0,
-    "zero_count": 2763,
-    "valid_count": 5043507,
-    "data_retained": true
-  },
-  "MOM_6m": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5193057,
-    "archived_data_bytes": 22524247,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MOM_ACCEL": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5193057,
-    "archived_data_bytes": 22796988,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "MOM_skip1m": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5136974,
-    "null_count": 0,
-    "zero_count": 3146,
-    "valid_count": 5133828,
-    "data_retained": true
-  },
-  "momentum_1m": {
-    "status": "ok",
-    "years": [
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 10460300,
-    "null_count": 0,
-    "zero_count": 54279,
-    "valid_count": 10406021,
-    "data_retained": true
-  },
-  "netprofit_margin": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1192549,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "netprofit_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1202045,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "north_hold_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2017-01-03",
-    "end_date": "2026-08-11",
-    "total_records": 3715412,
-    "archived_data_bytes": 8993653,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "ocf_to_netprofit": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 2227723,
-    "archived_data_bytes": 1003878,
-    "archived_at": "2026-12-19 20:21:06"
-  },
   "OPEN0": {
     "status": "metadata_only",
     "data_retained": false,
@@ -7133,159 +6651,6 @@
     "end_date": "2026-12-11",
     "total_records": 5255736,
     "archived_data_bytes": 15773417,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "pb_lf": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "null_count": 0,
-    "zero_count": 46182,
-    "valid_count": 5209558,
-    "data_retained": true
-  },
-  "pb_mrq": {
-    "status": "ok",
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 7768142,
-    "null_count": 0,
-    "zero_count": 0,
-    "valid_count": 7768142,
-    "data_retained": true
-  },
-  "pe_ttm": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 17380816,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "pledge_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2014-03-07",
-    "end_date": "2026-12-11",
-    "total_records": 1355885,
-    "archived_data_bytes": 1163674,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "profit_growth_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      1993,
-      1994,
-      1995,
-      1996,
-      1997,
-      1998,
-      1999,
-      2000,
-      2001,
-      2002,
-      2003,
-      2004,
-      2005,
-      2006,
-      2007,
-      2008,
-      2009,
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "1993-06-26",
-    "end_date": "2026-12-11",
-    "total_records": 339016,
-    "archived_data_bytes": 2419165,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "ps_ttm": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 14683939,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "q_revenue_growth_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1993-06-26",
-    "end_date": "2026-10-31",
-    "total_records": 234466,
-    "archived_data_bytes": 1664084,
     "archived_at": "2026-12-19 20:21:06"
   },
   "QTLD10": {
@@ -7659,69 +7024,6 @@
     "archived_data_bytes": 23051363,
     "archived_at": "2026-12-19 20:21:06"
   },
-  "revenue_growth_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      1993,
-      1994,
-      1995,
-      1996,
-      1997,
-      1998,
-      1999,
-      2000,
-      2001,
-      2002,
-      2003,
-      2004,
-      2005,
-      2006,
-      2007,
-      2008,
-      2009,
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "1993-06-26",
-    "end_date": "2026-12-11",
-    "total_records": 339016,
-    "archived_data_bytes": 2346140,
-    "archived_at": "2026-12-19 20:21:06"
-  },
-  "roa_ttm": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1148554,
-    "archived_at": "2026-12-19 20:21:06"
-  },
   "ROC10": {
     "status": "metadata_only",
     "data_retained": false,
@@ -7811,35 +7113,6 @@
     "total_records": 5226345,
     "archived_data_bytes": 20630195,
     "archived_at": "2026-12-19 20:21:07"
-  },
-  "roe_ttm": {
-    "status": "ok",
-    "years": [
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 12196629,
-    "null_count": 0,
-    "zero_count": 7481441,
-    "valid_count": 4715188,
-    "data_retained": true
   },
   "RSQR10": {
     "status": "metadata_only",
@@ -8019,132 +7292,6 @@
     "end_date": "2026-12-11",
     "total_records": 5255736,
     "archived_data_bytes": 20216991,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "rzye_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2010-03-31",
-    "end_date": "2026-12-11",
-    "total_records": 6350092,
-    "archived_data_bytes": 27847227,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_elg_net_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 10744198,
-    "archived_data_bytes": 47441122,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_lg_net_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 14287061,
-    "archived_data_bytes": 64201807,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_margin_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5440822,
-    "archived_data_bytes": 16767127,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_md_net_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 14343577,
-    "archived_data_bytes": 64338918,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_mf_net_ratio": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 6032719,
-    "archived_data_bytes": 26394907,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_mf_strength_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2010-01-15",
-    "end_date": "2026-12-11",
-    "total_records": 14298313,
-    "archived_data_bytes": 63082856,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_north_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-01-02",
-    "end_date": "2024-09-30",
-    "total_records": 4921982,
-    "archived_data_bytes": 5564033,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "sent_turnover_dev": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 6105799,
-    "archived_data_bytes": 26689260,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "shareholder_change": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 2840962,
-    "archived_data_bytes": 2035035,
-    "archived_at": "2026-12-19 20:21:07"
-  },
-  "short_reversal": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5253364,
-    "archived_data_bytes": 20967431,
     "archived_at": "2026-12-19 20:21:07"
   },
   "STD10": {
@@ -8544,104 +7691,6 @@
     "archived_data_bytes": 21425709,
     "archived_at": "2026-12-19 20:21:08"
   },
-  "total_mv_log": {
-    "status": "ok",
-    "years": [
-      2010,
-      2011,
-      2012,
-      2013,
-      2014,
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2010-01-04",
-    "end_date": "2026-12-11",
-    "total_records": 10525508,
-    "null_count": 0,
-    "zero_count": 0,
-    "valid_count": 10525508,
-    "data_retained": true
-  },
-  "tr_yoy": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5634715,
-    "archived_data_bytes": 1198421,
-    "archived_at": "2026-12-19 20:21:08"
-  },
-  "turnover_chg_20d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1991-02-07",
-    "end_date": "2026-12-11",
-    "total_records": 18348375,
-    "archived_data_bytes": 83457115,
-    "archived_at": "2026-12-19 20:21:08"
-  },
-  "turnover_rate_1m": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 22113664,
-    "archived_at": "2026-12-19 20:21:08"
-  },
-  "unlock_pressure_60d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2015,
-      2016,
-      2017,
-      2018,
-      2019,
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2015-01-05",
-    "end_date": "2026-12-11",
-    "total_records": 859448,
-    "archived_data_bytes": 362838,
-    "archived_at": "2026-12-19 20:21:08"
-  },
   "VMA10": {
     "status": "metadata_only",
     "data_retained": false,
@@ -8771,52 +7820,6 @@
     "zero_count": 0,
     "valid_count": 10515734,
     "data_retained": true
-  },
-  "volatility_1m": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255266,
-    "archived_data_bytes": 21965641,
-    "archived_at": "2026-12-19 20:21:08"
-  },
-  "volume_ratio_5d": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [],
-    "start_date": "1990-12-21",
-    "end_date": "2026-12-11",
-    "total_records": 18449353,
-    "archived_data_bytes": 30466812,
-    "archived_at": "2026-12-19 20:21:08"
-  },
-  "volume_surge": {
-    "status": "metadata_only",
-    "data_retained": false,
-    "years": [
-      2020,
-      2021,
-      2022,
-      2023,
-      2024,
-      2025,
-      2026
-    ],
-    "start_date": "2020-01-02",
-    "end_date": "2026-12-11",
-    "total_records": 5255740,
-    "archived_data_bytes": 21959056,
-    "archived_at": "2026-12-19 20:21:08"
   },
   "VSTD10": {
     "status": "metadata_only",
@@ -9284,6 +8287,1107 @@
     "end_date": "2026-12-11",
     "total_records": 5266032,
     "archived_data_bytes": 21777951,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "accruals_sloan": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2006-01-24",
+    "end_date": "2026-10-31",
+    "total_records": 209298,
+    "archived_data_bytes": 1591399,
+    "archived_at": "2026-12-19 20:21:00"
+  },
+  "amihud_illiq_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1991-01-10",
+    "end_date": "2026-12-11",
+    "total_records": 15179391,
+    "archived_data_bytes": 67192666,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "basic_eps_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1042718,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "beta": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5246481,
+    "archived_data_bytes": 21756171,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "block_trade_premium_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2015-01-05",
+    "end_date": "2026-12-11",
+    "total_records": 165619,
+    "archived_data_bytes": 1230084,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "break_count_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-09-12",
+    "end_date": "2026-12-11",
+    "total_records": 7569,
+    "archived_data_bytes": 32169,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "circ_mv": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 19784966,
+    "archived_at": "2026-12-19 20:21:04"
+  },
+  "current_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1112709,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "debt_to_assets": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      1993,
+      1994,
+      1995,
+      1996,
+      1997,
+      1998,
+      1999,
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005,
+      2006,
+      2007,
+      2008,
+      2009,
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "1993-06-26",
+    "end_date": "2026-12-11",
+    "total_records": 339016,
+    "archived_data_bytes": 2286711,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "dt_profit_growth_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      1993,
+      1994,
+      1995,
+      1996,
+      1997,
+      1998,
+      1999,
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005,
+      2006,
+      2007,
+      2008,
+      2009,
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "1993-06-26",
+    "end_date": "2026-12-11",
+    "total_records": 339016,
+    "archived_data_bytes": 1488614,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "dv_ttm": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 8847065,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "ep_ind_neutral": {
+    "status": "ok",
+    "years": [
+      1991,
+      1992,
+      1993,
+      1994,
+      1995,
+      1996,
+      1997,
+      1998,
+      1999,
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005,
+      2006,
+      2007,
+      2008,
+      2009,
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "1991-04-04",
+    "end_date": "2026-12-11",
+    "total_records": 15359013,
+    "null_count": 0,
+    "zero_count": 41,
+    "valid_count": 15358972,
+    "data_retained": true
+  },
+  "gross_margin_chg_4q": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1995-07-22",
+    "end_date": "2026-10-31",
+    "total_records": 207379,
+    "archived_data_bytes": 1254713,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "grossprofit_margin": {
+    "status": "ok",
+    "years": [
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 12196629,
+    "null_count": 0,
+    "zero_count": 7639864,
+    "valid_count": 4556765,
+    "data_retained": true
+  },
+  "holder_num_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1996-04-20",
+    "end_date": "2026-12-11",
+    "total_records": 433482,
+    "archived_data_bytes": 3002850,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "holder_num_trend_4q": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1991-12-30",
+    "end_date": "2026-12-11",
+    "total_records": 475032,
+    "archived_data_bytes": 897630,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "hot_money_net_rate_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-09-29",
+    "end_date": "2026-12-11",
+    "total_records": 13095,
+    "archived_data_bytes": 108391,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "hot_rank_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-10-19",
+    "end_date": "2026-12-11",
+    "total_records": 5602,
+    "archived_data_bytes": 15735,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "illiquidity_amihud": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "null_count": 474,
+    "zero_count": 1,
+    "valid_count": 5255265,
+    "data_retained": true
+  },
+  "inv_turn": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-04-08",
+    "end_date": "2026-12-11",
+    "total_records": 5123707,
+    "archived_data_bytes": 880855,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "lhb_count_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-09-29",
+    "end_date": "2026-12-11",
+    "total_records": 1129248,
+    "archived_data_bytes": 79903,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "lhb_org_net_rate": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-09-29",
+    "end_date": "2026-12-11",
+    "total_records": 15961,
+    "archived_data_bytes": 115133,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "limit_down_count_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2025-09-12",
+    "end_date": "2026-12-11",
+    "total_records": 6126,
+    "archived_data_bytes": 23021,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "limit_seal_strength": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-07-23",
+    "end_date": "2026-12-11",
+    "total_records": 104412,
+    "archived_data_bytes": 790353,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "limit_up_height_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-07-23",
+    "end_date": "2026-12-11",
+    "total_records": 104417,
+    "archived_data_bytes": 209932,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "list_age_days": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1990-12-19",
+    "end_date": "2026-12-11",
+    "total_records": 17681115,
+    "archived_data_bytes": 20681400,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "long_momentum": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5226554,
+    "archived_data_bytes": 22358501,
+    "archived_at": "2026-12-19 20:21:05"
+  },
+  "ma_cross_5_20": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 23023623,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "momentum_1m": {
+    "status": "ok",
+    "years": [
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 10460300,
+    "null_count": 0,
+    "zero_count": 54279,
+    "valid_count": 10406021,
+    "data_retained": true
+  },
+  "netprofit_margin": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1192549,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "netprofit_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1202045,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "north_hold_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2017-01-03",
+    "end_date": "2026-08-11",
+    "total_records": 3715412,
+    "archived_data_bytes": 8993653,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "ocf_to_netprofit": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 2227723,
+    "archived_data_bytes": 1003878,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "pb_lf": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "null_count": 0,
+    "zero_count": 46182,
+    "valid_count": 5209558,
+    "data_retained": true
+  },
+  "pb_mrq": {
+    "status": "ok",
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 7768142,
+    "null_count": 0,
+    "zero_count": 0,
+    "valid_count": 7768142,
+    "data_retained": true
+  },
+  "pe_ttm": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 17380816,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "pledge_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2014-03-07",
+    "end_date": "2026-12-11",
+    "total_records": 1355885,
+    "archived_data_bytes": 1163674,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "profit_growth_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      1993,
+      1994,
+      1995,
+      1996,
+      1997,
+      1998,
+      1999,
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005,
+      2006,
+      2007,
+      2008,
+      2009,
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "1993-06-26",
+    "end_date": "2026-12-11",
+    "total_records": 339016,
+    "archived_data_bytes": 2419165,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "ps_ttm": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 14683939,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "q_revenue_growth_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1993-06-26",
+    "end_date": "2026-10-31",
+    "total_records": 234466,
+    "archived_data_bytes": 1664084,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "revenue_growth_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      1993,
+      1994,
+      1995,
+      1996,
+      1997,
+      1998,
+      1999,
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005,
+      2006,
+      2007,
+      2008,
+      2009,
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "1993-06-26",
+    "end_date": "2026-12-11",
+    "total_records": 339016,
+    "archived_data_bytes": 2346140,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "roa_ttm": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1148554,
+    "archived_at": "2026-12-19 20:21:06"
+  },
+  "roe_ttm": {
+    "status": "ok",
+    "years": [
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 12196629,
+    "null_count": 0,
+    "zero_count": 7481441,
+    "valid_count": 4715188,
+    "data_retained": true
+  },
+  "rzye_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2010-03-31",
+    "end_date": "2026-12-11",
+    "total_records": 6350092,
+    "archived_data_bytes": 27847227,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_elg_net_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 10744198,
+    "archived_data_bytes": 47441122,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_lg_net_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 14287061,
+    "archived_data_bytes": 64201807,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_margin_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5440822,
+    "archived_data_bytes": 16767127,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_md_net_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 14343577,
+    "archived_data_bytes": 64338918,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_mf_net_ratio": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 6032719,
+    "archived_data_bytes": 26394907,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_mf_strength_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2010-01-15",
+    "end_date": "2026-12-11",
+    "total_records": 14298313,
+    "archived_data_bytes": 63082856,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_north_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-01-02",
+    "end_date": "2024-09-30",
+    "total_records": 4921982,
+    "archived_data_bytes": 5564033,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "sent_turnover_dev": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 6105799,
+    "archived_data_bytes": 26689260,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "shareholder_change": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 2840962,
+    "archived_data_bytes": 2035035,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "short_reversal": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5253364,
+    "archived_data_bytes": 20967431,
+    "archived_at": "2026-12-19 20:21:07"
+  },
+  "total_mv_log": {
+    "status": "ok",
+    "years": [
+      2010,
+      2011,
+      2012,
+      2013,
+      2014,
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2010-01-04",
+    "end_date": "2026-12-11",
+    "total_records": 10525508,
+    "null_count": 0,
+    "zero_count": 0,
+    "valid_count": 10525508,
+    "data_retained": true
+  },
+  "tr_yoy": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5634715,
+    "archived_data_bytes": 1198421,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "turnover_chg_20d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1991-02-07",
+    "end_date": "2026-12-11",
+    "total_records": 18348375,
+    "archived_data_bytes": 83457115,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "turnover_rate_1m": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 22113664,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "unlock_pressure_60d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2015,
+      2016,
+      2017,
+      2018,
+      2019,
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2015-01-05",
+    "end_date": "2026-12-11",
+    "total_records": 859448,
+    "archived_data_bytes": 362838,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "volatility_1m": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255266,
+    "archived_data_bytes": 21965641,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "volume_ratio_5d": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [],
+    "start_date": "1990-12-21",
+    "end_date": "2026-12-11",
+    "total_records": 18449353,
+    "archived_data_bytes": 30466812,
+    "archived_at": "2026-12-19 20:21:08"
+  },
+  "volume_surge": {
+    "status": "metadata_only",
+    "data_retained": false,
+    "years": [
+      2020,
+      2021,
+      2022,
+      2023,
+      2024,
+      2025,
+      2026
+    ],
+    "start_date": "2020-01-02",
+    "end_date": "2026-12-11",
+    "total_records": 5255740,
+    "archived_data_bytes": 21959056,
     "archived_at": "2026-12-19 20:21:08"
   }
 }
