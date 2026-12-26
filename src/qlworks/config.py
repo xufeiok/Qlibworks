@@ -11,7 +11,10 @@ try:
     _p = Path(__file__).resolve().parents[2] / '.env'
     if not hasattr(load_dotenv, '_already_loaded'):
         if _p.exists():
-            load_dotenv(dotenv_path=str(_p), override=True)
+            # override=False：进程环境变量优先于 .env。
+            # 目的：多进程并行评测时可用 DUCKDB_PATH / FS_CACHE_DIR 为每个进程指定独立缓存，
+            # 避免共用 DuckDB 文件触发独占锁（"File is already open"）。
+            load_dotenv(dotenv_path=str(_p), override=False)
         load_dotenv._already_loaded = True
 except ImportError:
     pass

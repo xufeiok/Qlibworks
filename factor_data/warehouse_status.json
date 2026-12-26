@@ -5500,8 +5500,8 @@
     "total_records": 0
   },
   "M_52ECEE13": {
-    "status": "metadata_only",
-    "data_retained": false,
+    "status": "ok",
+    "data_retained": true,
     "years": [
       2020,
       2021,
@@ -5513,9 +5513,7 @@
     ],
     "start_date": "2020-01-02",
     "end_date": "2026-12-11",
-    "total_records": 5259349,
-    "archived_data_bytes": 22153094,
-    "archived_at": "2026-12-19 20:14:45"
+    "total_records": 5259349
   },
   "M_53F233E0": {
     "status": "metadata_only",
