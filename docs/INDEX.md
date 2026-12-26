@@ -21,6 +21,7 @@
 | `因子库未入池粗筛_20261225.md` | 库内 415 条中 386 条从未入池：抽样面板五级粗筛后只剩 8 条值得送审（7 量价 + 1 quality 边缘），并列出 145 条结构性不可算的真实原因（单参 Rank 35 条、legacy 算子 25 条） |
 | `因子库结构性不可算修复_20261226.md` | 59 条单参 `Rank` 改 `CSRank`（口径与 duckdb 截面排名对齐）+ 5 个 legacy 算子名折叠：可算 241→286、L1 通过 42→52、短名单 12→19；含刻意不折叠名单（HIGHDAY/LOWDAY/SUMAC/REGBETA/PROD）与剩余 20 条根因 |
 | `候选深评准入_20261226.md` | 8 条候选深评 + 三关准入实测：0 入池（4 watch、3 因与 M_628D1775/M_430D2BC5 高相关被拒、CORD20 进观察池）；暴露 `candidate_direction_missing` 与 Walk-Forward 折数两个系统性死门；附 factor_screen 准入循环 UnboundLocalError 修复 |
+| `方向元数据补齐_20261226.md` | 19 条短名单补 `logic.expected_direction`+`direction_source`（覆盖率 10→29/415）；CORD20 边际门从 `candidate_direction_missing` 变成真实负边际 −1.291；修 `_factor_metadata_fields` 的 `direction_source` 透传缺口（防止 `unknown_backfill` 被伪装成预评估先验）；附 22 条护栏 |
 | `scripts_归档清单.md` | `scripts/` 三档判定（保留 / 归档 / 待定）与迁移记录 |
 
 ## 二、结构与治理决策（现行，带结论）

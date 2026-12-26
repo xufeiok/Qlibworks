@@ -387,10 +387,20 @@ def _factor_metadata_fields(fd: dict) -> dict:
         or mining_meta.get("direction")
         or ""
     )
+    # [2026-12-26] 方向溯源也要一并承接：因子库把 source 写在 logic.direction_source，
+    # 而候选池组装读的是 factor_info["direction_source"]；不透传会被默认成
+    # pre_evaluation_metadata，把 unknown_backfill 条目伪装成预评估先验（审计口径错误）。
+    direction_source = (
+        fd.get("direction_source")
+        or logic.get("direction_source")
+        or mining_meta.get("direction_source")
+        or ""
+    )
     return {
         "logic": logic,
         "direction": fd.get("direction") or "",
         "expected_direction": expected_direction,
+        "direction_source": direction_source,
         "mining_meta": mining_meta,
         "parameters": parameters,
         "label_horizon": (
