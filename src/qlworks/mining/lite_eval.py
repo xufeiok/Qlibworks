@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import sys
 import hashlib
 import tempfile
@@ -116,6 +117,34 @@ def _digest_files(paths: Sequence[Path]) -> str:
 # （那是生成器的算术原子池，行业编码参与加减乘除会产出无意义表达式）。
 AXIS_FIELDS = ("$sw_l1",)
 
+# 缓存文件名里的窗口片段：<start>_<end>（形如 2010-01-01_2019-12-31）
+_CACHE_WINDOW_RE = re.compile(r"_(2\d{3}-\d{2}-\d{2})_(2\d{3}-\d{2}-\d{2})_")
+
+
+def _cache_window_specs(cache: Path) -> set[tuple[str, str]]:
+    """从缓存文件名解析出实际存在过的 (start, end) 窗口。
+
+    入参:
+        cache: 缓存目录。
+    出参:
+        去重后的窗口集合；目录不可读时返回空集合。
+    边界:
+        只解析文件名，不读文件内容；窗口之外的数字（股票数/种子）由正则锚点排除。
+    异常:
+        无（目录读取失败返回空集合，调用方退化为默认窗口判定）。
+    """
+    spec: set[tuple[str, str]] = set()
+    try:
+        entries = list(cache.iterdir())
+    except OSError:
+        return spec
+    for path in entries:
+        if not path.is_file():
+            continue
+        for start, end in _CACHE_WINDOW_RE.findall(path.name):
+            spec.add((start, end))
+    return spec
+
 
 def cleanup_stale_cache(
     cache_dir: Optional[str | Path] = None,
@@ -133,7 +162,11 @@ def cleanup_stale_cache(
         含 stale/deleted/freed_bytes/freed_mb/files/errors 的统计字典。
     边界:
         只处理 panel_/label/ref_/elig_ 前缀的已知缓存文件及超过 1 小时的孤儿 .tmp；
-        其他文件保持不动。当前签名的缓存不会被删除。
+        其他文件保持不动。判据分两类：
+          - panel_/ref_/elig_ 只要求文件名含**当前字段签名**（字段变更才是"缺列→全 NaN"
+            的真实隐患）；股票池/数据/窗口签名不匹配时保留——文件名已带日期与股票数，
+            不会串用，删掉只省磁盘却白扔可复用的复核面板。
+          - label* 无字段签名，仍按已知 sample_sig 判定（标签口径变化必须失效）。
     异常:
         单个文件删除失败记录到 errors，不阻断其余清理。
     """
@@ -150,8 +183,10 @@ def cleanup_stale_cache(
         n_instruments=1, start=DEFAULT_START, end=DEFAULT_END, cache_dir=str(cache)
     )
     fields_sig = probe._fields_sig()
-    # strict 与 window 两种作用域各自有一组合法签名，二者都要保留：
-    # 只按 strict 判定会把复核面板的 window 缓存误删，下次复核立刻退回分钟级重建。
+    # 签名集合必须是"当前实例 + 缓存目录里实际出现过的每个窗口"，两个作用域都算：
+    # 只按默认窗口判定，会把用 --start/--end 或其它股票数跑出的有效面板一律误删，
+    # 下次复用立刻退回分钟级重建。窗口从文件名解析（文件名自带 start/end），
+    # 因此"数据快照/股票池已变"的旧面板仍会因签名不可复现而被清掉。
     sample_sigs = {probe._sample_sig()}
     try:
         sample_sigs.add(LiteEval(
@@ -160,6 +195,15 @@ def cleanup_stale_cache(
         )._sample_sig())
     except Exception:
         pass
+    for start, end in sorted(_cache_window_specs(cache) - {(DEFAULT_START, DEFAULT_END)}):
+        for scope in CACHE_SCOPES:
+            try:
+                sample_sigs.add(LiteEval(
+                    n_instruments=1, start=start, end=end,
+                    cache_dir=str(cache), cache_scope=scope,
+                )._sample_sig())
+            except Exception:
+                continue
     now = time.time()
     stale = []
     errors = []
@@ -170,6 +214,8 @@ def cleanup_stale_cache(
         age = now - path.stat().st_mtime
         if age < float(min_age_seconds or 0.0):
             continue
+        # 面板按 字段签名 × 作用域签名 判定保留：签名集合覆盖"缓存目录里实际出现的窗口"
+        # （见上方 windows 枚举），因此跨窗口/跨股票数的有效面板不会被误删。
         is_panel = (
             name.startswith("panel_")
             and any(
@@ -1767,10 +1813,17 @@ class LiteEval:
 
         [2026-12-17 向量化] 原实现逐列 pd.concat + corr（444 列 × 每条候选），
         改为一次性成对剔除缺失后算 Pearson，口径不变（|corr|、n≥30 才参评）。
+
+        [2026-12-26 长度守卫] 周频 IC 的索引是按批切分后重新算出来的：某批若丢了
+        没有信号的周，周数会比另一批少（实测 501 vs 512）。长度不一致时无法按日期
+        对齐，返回 NaN（不做冗余判定）——绝不能按位置硬拼，那会拿错位的周做比较。
         """
         if ic_weekly is None or ref is None or ref.empty or len(ic_weekly) == 0:
             return float("nan"), ""
-        s = pd.Series(np.asarray(ic_weekly, dtype=float), index=weekly_index)
+        values = np.asarray(ic_weekly, dtype=float)
+        if weekly_index is None or len(values) != len(weekly_index):
+            return float("nan"), ""
+        s = pd.Series(values, index=weekly_index)
         r = ref.reindex(s.index)
         if r.empty:
             return float("nan"), ""

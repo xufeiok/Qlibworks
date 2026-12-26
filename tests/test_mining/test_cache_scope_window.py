@@ -92,3 +92,32 @@ def test_elig_path_naming():
     name = window._elig_path().name
     assert name.startswith("elig_1_")  # 探针实例 n_instruments=1
     assert name.endswith(f"_{window._fields_sig()}_{window._sample_sig()}.npz")
+
+
+def test_cleanup_keeps_other_windows(tmp_path):
+    """非默认窗口的有效面板必须保留：判据要从文件名里枚举出实际窗口的签名。
+
+    背景：清理只按默认窗口（2010-01-01~2019-12-31）算签名，用 --start/--end
+    或别的股票数跑出的面板签名不可复现，会被当成 stale 每天删一次。
+    """
+    other = LiteEval(n_instruments=1, start="2010-01-01", end="2022-12-31",
+                     cache_scope="window")
+    fields, sig = other._fields_sig(), other._sample_sig()
+    keep_other = tmp_path / f"panel_500_2010-01-01_2022-12-31_s13_{fields}_{sig}.parquet"
+    keep_other.write_bytes(b"x")
+
+    info = lite_mod.cleanup_stale_cache(tmp_path, dry_run=True, min_age_seconds=0.0)
+    listed = {Path(item).name for item in info["files"]}
+    assert keep_other.name not in listed
+
+
+def test_cleanup_still_drops_unknown_signature(tmp_path):
+    """签名不可复现（数据快照/股票池已变）的面板仍必须删掉，枚举窗口不能放宽这一点。"""
+    window = LiteEval(n_instruments=1, cache_scope="window")
+    fields = window._fields_sig()
+    stale = tmp_path / f"panel_800_2010-01-01_2019-12-31_s13_{fields}_ffffffff.parquet"
+    stale.write_bytes(b"x")
+
+    info = lite_mod.cleanup_stale_cache(tmp_path, dry_run=True, min_age_seconds=0.0)
+    listed = {Path(item).name for item in info["files"]}
+    assert stale.name in listed

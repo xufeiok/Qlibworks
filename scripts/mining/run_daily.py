@@ -466,6 +466,9 @@ def main(argv=None) -> int:
             "deleted": cache_info.get("deleted", 0),
             "freed_bytes": cache_info.get("freed_bytes", 0),
             "freed_mb": cache_info.get("freed_mb", 0.0),
+            # 删除必须可追溯：只记总数时无法判断"删的是旧签名还是有效面板"
+            "files_total": len(cache_info.get("files", []) or []),
+            "files_sample": (cache_info.get("files", []) or [])[:20],
             "errors": cache_info.get("errors", []),
         }
         try:

@@ -24,6 +24,7 @@
 | `方向元数据补齐_20261226.md` | 19 条短名单补 `logic.expected_direction`+`direction_source`（覆盖率 10→29/415）；CORD20 边际门从 `candidate_direction_missing` 变成真实负边际 −1.291；修 `_factor_metadata_fields` 的 `direction_source` 透传缺口（防止 `unknown_backfill` 被伪装成预评估先验）；附 22 条护栏 |
 | `方向元数据铺开_20261226.md` | 方向判定规则表（T1 原型 / T2 决策表 / T3 结构 / T0 人工签字）一次铺开 194 条（覆盖率 29→223/415，53.7%），192 条保守拒判的完整原因分布；含 5 条口径修正（Alpha8/120/LOW0/MIN5/Alpha74）与 `direction_backfill.py` 用法、24 条护栏 |
 | `WalkForward折数自适应_20261226.md` | 解除 `min_windows=2` 在 735 天隔离窗口上必然 fail-closed 的死门：折数方案按可用时长自适应收缩（735 天 → 2 折），CORD20 准入链 WF 由 fail-closed 变通过（ICIR 8.678 / 窗口 2），挡它的只剩真实负边际 −1.291 |
+| `挖掘缓存与周频对齐修复_20261226.md` | 两处真实缺陷：① 缓存清理只按默认窗口算签名，非默认窗口的有效面板被日批每天误删（改为从文件名枚举实际窗口）；② 快筛周频 IC 批间长度不一致（501 vs 512）在冗余判定处抛 ValueError 打断整批（改为长度守卫生成 NaN + 候选自带 dates 对齐）。含 300 预算实测放行率 3/300=1.0%、深评入池 0/3 |
 | `scripts_归档清单.md` | `scripts/` 三档判定（保留 / 归档 / 待定）与迁移记录 |
 
 ## 二、结构与治理决策（现行，带结论）

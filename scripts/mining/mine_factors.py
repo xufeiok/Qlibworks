@@ -1957,7 +1957,13 @@ def main() -> None:
         widx_h = widx_by_h.get(r["h"])
         if (verdict in ("deferred", "risk_deferred") and ref_weekly is not None
                 and not ref_weekly.empty and widx_h is not None):
-            max_corr, max_corr_name = lite.max_corr_with_refs(r["weekly"], widx_h, ref_weekly)
+            # 周频索引按批切分：本批丢过没信号的周时，行数会少于首片（实测 501 vs 512），
+            # 优先用候选自带的 weekly_dates 对齐，避免拿别的批次的索引硬拼导致长度不符。
+            widx_use = widx_h
+            if r.get("weekly") is not None and r.get("weekly_dates") \
+                    and len(r["weekly_dates"]) == len(r["weekly"]):
+                widx_use = pd.DatetimeIndex(pd.to_datetime(r["weekly_dates"]))
+            max_corr, max_corr_name = lite.max_corr_with_refs(r["weekly"], widx_use, ref_weekly)
             if amp_ok(max_corr, args.max_corr):
                 verdict, rejected["redundant"] = "redundant", rejected["redundant"] + 1
 
