@@ -50,6 +50,121 @@ from .risk_analysis import calc_var_cvar
 from .config import EXTREME_EVENTS
 
 
+def plan_walk_forward_windows(
+    total_days: int,
+    train_days: int,
+    valid_days: int,
+    step_days: int,
+    purge_days: int,
+    embargo_days: int,
+    min_folds: int = 2,
+    min_train_days: int = 252,
+    min_valid_days: int = 63,
+    adaptive: bool = True,
+):
+    """按可用样本长度规划 Walk-Forward 窗口，必要时收缩每折长度以凑够折数。
+
+    入参:
+        total_days: 面板覆盖的交易日总数。
+        train_days / valid_days / step_days: 标准配置下的训练段、验证段、滑动步长（交易日）。
+        purge_days / embargo_days: 训练尾剔除与验证前冷却（交易日），收缩时一律保留。
+        min_folds: 最少折数（准入门槛）。
+        min_train_days / min_valid_days: 收缩时的最短训练段与最短验证段。
+        adaptive: 标准配置折不达标时是否允许收缩。
+
+    出参:
+        (windows, plan)。windows 是 [(start, train_end, valid_start, valid_end)] 的位置索引；
+        plan 记录 mode（default / adaptive / insufficient）、实际使用的段长与折数。
+
+    边界:
+        - 保留 purge/embargo；验证段末尾按 total_days-1 截断，不制造越界窗口。
+        - 收缩只降验证段长度（并按固定比例同步降训练段），步长取验证段长度使验证段不重叠。
+        - 收缩到 min_train_days / min_valid_days 仍凑不够 min_folds 时 mode=insufficient，
+          返回可行折数最多的方案（供门槛 fail-closed 并打印真实原因）。
+    异常:
+        不抛异常；非法入参按 1 折兜底。
+    注意:
+        该函数只做窗口规划，不做任何数据读取，方向签名与 IC 计算仍由调用方负责。
+    """
+    total_days = int(total_days)
+    train_days = max(int(train_days), 1)
+    valid_days = max(int(valid_days), 1)
+    step_days = max(int(step_days), 1)
+    purge_days = max(int(purge_days), 0)
+    embargo_days = max(int(embargo_days), 0)
+    min_folds = max(int(min_folds), 1)
+
+    def _build(t_days: int, v_days: int, s_days: int):
+        out = []
+        start = 0
+        while start + t_days + v_days <= total_days:
+            train_end = start + t_days - 1 - purge_days
+            valid_start = start + t_days + embargo_days
+            if train_end < 0 or valid_start >= total_days:
+                break
+            out.append((
+                start,
+                train_end,
+                valid_start,
+                min(valid_start + v_days - 1, total_days - 1),
+            ))
+            start += s_days
+        return out
+
+    windows = _build(train_days, valid_days, step_days)
+    plan = {
+        "mode": "default",
+        "train_days": train_days,
+        "valid_days": valid_days,
+        "step_days": step_days,
+        "purge_days": purge_days,
+        "embargo_days": embargo_days,
+        "n_folds": len(windows),
+        "min_folds": min_folds,
+        "total_days": total_days,
+    }
+    if len(windows) >= min_folds or not adaptive:
+        if len(windows) < min_folds:
+            plan["mode"] = "insufficient"
+        return windows, plan
+
+    # 自适应收缩：验证段按 21 交易日（约一个月）为步长向下试探，取第一个满足 min_folds 的方案，
+    # 即"能满足折数前提下尽量长的验证段"，避免把验证段压到最短而让 ICIR 剧烈波动。
+    ratio = train_days / float(valid_days)
+    best_windows = windows
+    best_plan = dict(plan)
+    v = int(valid_days) - 21
+    while v >= int(min_valid_days):
+        t = max(int(min_train_days), int(round(v * ratio)))
+        cand = _build(t, v, v)
+        if len(cand) >= min_folds:
+            return cand, {
+                "mode": "adaptive",
+                "train_days": t,
+                "valid_days": v,
+                "step_days": v,
+                "purge_days": purge_days,
+                "embargo_days": embargo_days,
+                "n_folds": len(cand),
+                "min_folds": min_folds,
+                "total_days": total_days,
+                "shrunk": True,
+            }
+        if len(cand) >= len(best_windows):
+            best_windows, best_plan = cand, {
+                **best_plan,
+                "mode": "insufficient",
+                "train_days": t,
+                "valid_days": v,
+                "step_days": v,
+                "n_folds": len(cand),
+            }
+        v -= 21
+    best_plan["mode"] = "insufficient"
+    best_plan["n_folds"] = len(best_windows)
+    return best_windows, best_plan
+
+
 class FactorEvaluator:
     """单因子评测器（集成生命周期 + 候选池 + 三级分类导出）。"""
 
@@ -856,22 +971,33 @@ ORDER BY p.ts_code, p.trade_date"""
         purge_days = max(int(getattr(config, "wf_purge_days", 5) or 0), horizon)
         embargo_days = max(int(getattr(config, "wf_embargo_days", 10) or 0), 0)
         if total_days < train_days + valid_days + purge_days + embargo_days:
-            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
-        windows = []
-        start_idx = 0
-        while start_idx + train_days + valid_days <= total_days:
-            # [P1-4] Purging + Embargo：train 尾剔除标签重叠窗（purge），valid 起点后推冷却期（embargo）
-            train_end_pos = start_idx + train_days - 1 - purge_days
-            valid_start_pos = start_idx + train_days + embargo_days
-            if train_end_pos < 0 or valid_start_pos >= total_days:
-                break
-            windows.append((
-                all_dates[start_idx],
-                all_dates[train_end_pos],
-                all_dates[valid_start_pos],
-                all_dates[min(valid_start_pos + valid_days - 1, total_days - 1)],
-            ))
-            start_idx += step_days
+            logger.warning(
+                "[WF] %s: 样本长度 %d 不足标准配置 %d，转入折数自适应",
+                factor_name, total_days, train_days + valid_days + purge_days + embargo_days,
+            )
+        windows_pos, fold_plan = plan_walk_forward_windows(
+            total_days=total_days,
+            train_days=train_days,
+            valid_days=valid_days,
+            step_days=step_days,
+            purge_days=purge_days,
+            embargo_days=embargo_days,
+            min_folds=int(getattr(config, "wf_min_folds", 2) or 2),
+            min_train_days=int(getattr(config, "wf_min_train_days", 252) or 252),
+            min_valid_days=int(getattr(config, "wf_min_valid_days", 63) or 63),
+            adaptive=bool(getattr(config, "wf_adaptive_folds", True)),
+        )
+        windows = [
+            (all_dates[s], all_dates[te], all_dates[vs], all_dates[ve])
+            for s, te, vs, ve in windows_pos
+        ]
+        if fold_plan["mode"] != "default":
+            logger.info(
+                "[WF] %s: 折数方案 %s（train=%d, valid=%d, step=%d, folds=%d/%d）",
+                factor_name, fold_plan["mode"], fold_plan["train_days"],
+                fold_plan["valid_days"], fold_plan["step_days"],
+                fold_plan["n_folds"], fold_plan["min_folds"],
+            )
         from .ic_analysis import calc_daily_ic, calc_ic_stats
         all_ic = []          # 按签名方向调整后的 valid IC（外推检验口径）
         wf_rows = []
@@ -910,7 +1036,20 @@ ORDER BY p.ts_code, p.trade_date"""
                 'direction_match': round(match, 4),
             })
         if not all_ic:
-            return self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
+            # 折叠不足或窗口内有效样本不足：保留 fold_plan 供审计，不伪造 WF 指标
+            result = self.evaluate(factor_name, df, report_extras=report_extras, factor_expr=factor_expr)
+            result['walk_forward'] = {
+                'windows': [],
+                'n_windows': len(windows),
+                'n_evaluated': 0,
+                'fold_plan': fold_plan,
+                'note': '无可用外推窗口，Walk-Forward 指标缺失',
+            }
+            logger.warning(
+                "[WF] %s: 无可用外推窗口（方案 %s, folds=%d），WF 指标缺失",
+                factor_name, fold_plan["mode"], fold_plan["n_folds"],
+            )
+            return result
         wf_mean = float(np.mean(all_ic))
         wf_std = float(np.std(all_ic, ddof=1)) if len(all_ic) > 1 else 1.0
         wf_icir = wf_mean / wf_std * np.sqrt(config.ic_annual_factor) if wf_std > 1e-12 else 0.0
@@ -924,6 +1063,7 @@ ORDER BY p.ts_code, p.trade_date"""
             'wf_icir': round(wf_icir, 4),
             'n_windows': len(windows),
             'n_evaluated': len(signs),
+            'fold_plan': fold_plan,
             'direction_sign': 1.0 if sign_consistency >= 0 else -1.0,
             'direction_sign_ratio': round(sign_consistency, 4),
             'direction_match_ratio': round(direction_match_ratio, 4),

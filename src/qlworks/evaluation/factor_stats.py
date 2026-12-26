@@ -1611,7 +1611,14 @@ def check_walk_forward_gate(
     except (TypeError, ValueError):
         return False, "Walk-Forward 结果字段非法"
     if n_eval < int(min_windows):
-        return False, f"Walk-Forward 有效窗口不足: {n_eval} < {int(min_windows)}"
+        plan = walk_forward.get("fold_plan") or {}
+        extra = ""
+        if isinstance(plan, dict) and plan:
+            extra = (
+                f"（方案 {plan.get('mode')}: train={plan.get('train_days')}, "
+                f"valid={plan.get('valid_days')}, step={plan.get('step_days')}）"
+            )
+        return False, f"Walk-Forward 有效窗口不足: {n_eval} < {int(min_windows)}{extra}"
     if not np.isfinite(wf_icir) or wf_icir < float(min_icir):
         return False, f"Walk-Forward ICIR 不足: {wf_icir:.3f} < {float(min_icir):.3f}"
     if not np.isfinite(match) or match < float(min_direction_match):

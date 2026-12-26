@@ -91,6 +91,12 @@ class EvalConfig:
     # 验证起点向后推移，消除 OOS ICIR 虚高
     wf_purge_days: int = 5   # 标签窗口长度（LABEL_5D → 5 交易日）
     wf_embargo_days: int = 10  # 2 周冷却期（对齐 5 日标签 + 周频换手）
+    # [2026-12-26] 折数自适应：隔离窗口不足（如 2020-2022 三年只能切 1 折）时，
+    # 按可用时长收缩每折长度以凑够门槛折数，并保留 purge/embargo。
+    wf_adaptive_folds: bool = True
+    wf_min_folds: int = 2
+    wf_min_train_days: int = 252   # 最短训练段（约 1 年）
+    wf_min_valid_days: int = 63    # 最短验证段（约 1 季度）
 
     enable_bootstrap: bool = True
     bootstrap_n: int = 1000
