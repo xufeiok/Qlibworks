@@ -60,6 +60,9 @@ factors:
   expression:
     qlib: Std(Abs($close/Ref($close,1)-1), 20)
     duckdb: WITH daily_ret AS (SELECT ts_code, trade_date, close / NULLIF(LAG(close,1) OVER (PARTITION BY ts_code ORDER BY trade_date), 0) - 1 AS stock_ret FROM _raw) SELECT ts_code, trade_date, stddev(abs(stock_ret)) OVER (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS value FROM daily_ret WHERE stock_ret IS NOT NULL ORDER BY ts_code, trade_date
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 过去20个交易日的日收益率标准差。低波动率异象：A股中历史波动率低的股票，未来收益往往更高且回撤小。
   usage_scenario: 低波动率异象、多因子模型风控端、低波动率增强策略。
   strategy_hint: 负向因子，常用于剔除高波动个股，或构建低波红利策略。
@@ -69,6 +72,9 @@ factors:
   expression:
     qlib: Log($circ_mv)
     duckdb: ln(circ_mv)
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 流通市值的自然对数。反映公司的体量大小。
   usage_scenario: 市值因子是A股最显著的风格因子之一（小市值效应）。
   strategy_hint: 通常作为负向因子，在小市值策略、微盘股策略中作为核心筛选指标。
@@ -96,6 +102,9 @@ factors:
   expression:
     qlib: Mean($turnover_rate, 20)
     duckdb: avg(turnover_rate) over (partition by ts_code order by trade_date rows between 19 preceding and current row)
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 过去20个交易日换手率均值。
   usage_scenario: 量价背离、量价齐升。温和放量通常是资金介入的信号。
   strategy_hint: A股常存在高换手率折价现象，通常将极高换手作为负向因子剔除过度炒作的股票。
@@ -105,6 +114,9 @@ factors:
   expression:
     qlib: Mean($volume, 5) / Mean($volume, 60)
     duckdb: (avg(vol) over (partition by ts_code order by trade_date rows between 4 preceding and current row)) / (avg(vol) over (partition by ts_code order by trade_date rows between 59 preceding and current row))
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: 5日均量除以60日均量。捕捉近期资金温和活跃的标的，避免买入死水股。
   usage_scenario: 量价配合策略，验证价格反弹的有效性。
   strategy_hint: 正向因子，反转必须有资金配合，但要避免极端放量（如单日换手过高）。
@@ -121,6 +133,9 @@ factors:
   category: 杠杆
   expression:
     qlib: $debt_to_assets
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: 资产负债率。总负债/总资产，财务杠杆水平。
   usage_scenario: 财务风险排雷，高杠杆公司在衰退期/加息周期脆弱。
   strategy_hint: 反向因子（高杠杆=财务风险高），季度频。

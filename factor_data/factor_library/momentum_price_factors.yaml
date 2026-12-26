@@ -538,6 +538,9 @@ factors:
   expression:
     qlib: ($close+$high+$low)/3*$volume
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     (CLOSE+HIGH+LOW)/3*VOLUME
@@ -890,6 +893,9 @@ factors:
   expression:
     qlib: (Mean($close,3)+Mean($close,6)+Mean($close,12)+Mean($close,24))/(4*$close)
     duckdb: DuckDB暂未实现完整的GTJA191对应逻辑
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     (MEAN(CLOSE,3)+MEAN(CLOSE,6)+MEAN(CLOSE,12)+MEAN(CLOSE,24))/(4*CLOSE)
@@ -1379,6 +1385,9 @@ factors:
   expression:
     qlib: $low/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     相对收盘的最低价：衡量今日最低价相对于最新收盘价的位置，反映日内低点反弹的幅度。
@@ -1892,6 +1901,9 @@ factors:
   expression:
     qlib: Corr($close/Ref($close,1), Log($volume/Ref($volume, 1)+1), 20)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价收益率相关性 (Corr of Return/Volume)：过去20天价格收益率与成交量的相关系数。衡量上涨是否伴随放量。
@@ -1936,6 +1948,9 @@ factors:
   expression:
     qlib: Corr($close/Ref($close,1), Log($volume/Ref($volume, 1)+1), 5)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价收益率相关性 (Corr of Return/Volume)：过去5天价格收益率与成交量的相关系数。衡量上涨是否伴随放量。
@@ -1980,6 +1995,9 @@ factors:
   expression:
     qlib: Corr($close, Log($volume+1), 10)
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     量价相关性 (Correlation)：过去10天价格与成交量的相关系数。反映''量增价涨''或''量缩价跌''等量价配合关系的紧密程度。
@@ -2706,6 +2724,9 @@ factors:
   expression:
     qlib: Min($low, 5)/$close
     duckdb: DuckDB暂未实现完整的Alpha158对应逻辑
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: '【核心含义】
 
     区间最低价相对值 (Min)：过去5天的最低价相对当前价格的比值。反映当前价格距离前期低点的距离（支撑位）。
@@ -4625,6 +4646,9 @@ factors:
       SELECT ts_code, trade_date, CAST(((-1) * f5) AS DOUBLE) AS value
       FROM s5
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(-1 * CORR(RANK(DELTA(LOG(VOLUME),1)),RANK(((CLOSE-OPEN)/OPEN)),6)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha1 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -4654,6 +4678,9 @@ factors:
       SELECT ts_code, trade_date, CAST((f3 - 1) AS DOUBLE) AS value
       FROM s3
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\nRANK(DELTA(((((HIGH+LOW)/2)0.2)+(VWAP*0.8)),4)-1\n\n【核心含义】\n国泰君安191因子体系中的 Alpha8 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -4965,6 +4992,9 @@ factors:
       SELECT ts_code, trade_date, CAST((f3 * (-1)) AS DOUBLE) AS value
       FROM s3
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(RANK(MAX(DELTA((VWAP),3),5))*-1)\n\n【核心含义】\n国泰君安191因子体系中的 Alpha41 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5347,6 +5377,9 @@ factors:
       SELECT ts_code, trade_date, CAST((f6 + f10) AS DOUBLE) AS value
       FROM s10
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: unknown_backfill
   meaning: "【原始公式】\n(RANK(CORR(SUM(((LOW*0.35)+(VWAP*0.65)),20),SUM(MEAN(VOLUME,40),20),7))+RANK(CORR(RANK(VWAP),RANK(VOLUME),6)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha74 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5587,6 +5620,9 @@ factors:
       SELECT ts_code, trade_date, CAST(((-1) * f4) AS DOUBLE) AS value
       FROM s4
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(-1*RANK(COVIANCE(RANK(CLOSE),RANK(VOLUME),5)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha99 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5777,6 +5813,9 @@ factors:
       SELECT ts_code, trade_date, CAST(((f4 * f6) / NULLIF((((high - low) / NULLIF((f1 / NULLIF(5, 0)), 0)) / NULLIF((vwap - close), 0)), 0)) AS DOUBLE) AS value
       FROM s6
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: positive
+    direction_source: unknown_backfill
   meaning: "【原始公式】\n((RANK(DELAY(((HIGH-LOW)/(SUM(CLOSE,5)/5)),2))*RANK(RANK(VOLUME)))/(((HIGH-LOW)/(SUM(CLOSE,5)/5))/(VWAP-CLOSE)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha114 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
@@ -5864,6 +5903,9 @@ factors:
       SELECT ts_code, trade_date, CAST((f1 / NULLIF(f2, 0)) AS DOUBLE) AS value
       FROM s2
       WHERE ts_code IS NOT NULL AND trade_date IS NOT NULL
+  logic:
+    expected_direction: negative
+    direction_source: pre_evaluation_hypothesis
   meaning: "【原始公式】\n(RANK((VWAP-CLOSE))/RANK((VWAP+CLOSE)))\n\n【核心含义】\n国泰君安191因子体系中的 Alpha120 因子。具体业务含义参考原始研报公式解析。"
   usage_scenario: "短周期多空博弈、量价背离与动量反转。"
   strategy_hint: "高频与中频量价特征。建议作为 LightGBM / CatBoost 等树模型的特征集。"
