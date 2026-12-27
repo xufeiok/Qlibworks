@@ -27,6 +27,8 @@
 | `挖掘缓存与周频对齐修复_20261226.md` | 两处真实缺陷：① 缓存清理只按默认窗口算签名，非默认窗口的有效面板被日批每天误删（改为从文件名枚举实际窗口）；② 快筛周频 IC 批间长度不一致（501 vs 512）在冗余判定处抛 ValueError 打断整批（改为长度守卫生成 NaN + 候选自带 dates 对齐）。含 300 预算实测放行率 3/300=1.0%、深评入池 0/3 |
 | `全链批次结果_20261226.md` | 464 条未走完全链因子推进到各自关卡的结果：61 条实跑（19 短名单 + 43 深评目标去重），0 新入池 / 2 观察池 / 4 拒绝 / 20 被准入前同质审计拦下 / 22 档位不足 / 1 计算失败；暴露 `simulation_error`、`candidate_direction_missing`、`$pb_mrq` 缺失三处基础设施问题；`--admit` 与 `--deep-eval` 互斥 + 共用 DuckDB 锁导致并行不可用 |
 | `因子仓库状态口径与孤儿归档_20261226.md` | **判断"某因子是否已入库"的唯一入口**：warehouse 目录 / meta.verdict / 账本 status / 候选池分桶 四层状态判定表；修 `M_D9D1045C` 的 admit→risk_staged（数据保留，退休=迁风控池）；90 个 computed 定义壳归档到 `warehouse_orphans/20261226/`（25 条可追溯试次 / 65 条纯定义壳，82,723 字节）；新增只读审计脚本 `scripts/mining/warehouse_audit.py` |
+| `准入基础设施修复_20261227.md` | 三处基础设施问题的落地：① 净边际 `simulation_error` 根因是**停牌持仓**（非退市），改为停牌按前收估值 + 无价占比超 20% 仍 fail-closed，LOW0 从异常变为真实负边际（25bp −26.30%、边际 −4.15%）、pb_lf 转观察池；② Alpha42 补方向元数据（T2 决策表，按研报口径非 IC 反推），准入从 `candidate_direction_missing` 变观察池；③ 准入前审计逐因子原因落盘 CSV（含 `peer` 同质对家）+ 历史 29 条回捞脚本 |
+| `无YAML定义因子处置_20261227.md` | 4 条库内有数据但无 YAML 定义的因子处置：`Alpha7` 与 `Alpha1` 同式重复（曾补入被 `test_alpha7_removed_and_alpha1_kept` 拦下，已回退）、`profit_growth_yoy`≡`netprofit_yoy`、`revenue_growth_yoy`≡`tr_yoy`、`q_revenue_growth_yoy` 依赖 `q_sales_yoy` 不在字段白名单；另含 `status: disabled` 条目在名单解析阶段跳过（`pb_mrq` 不再白跑） |
 | `scripts_归档清单.md` | `scripts/` 三档判定（保留 / 归档 / 待定）与迁移记录 |
 
 ## 二、结构与治理决策（现行，带结论）

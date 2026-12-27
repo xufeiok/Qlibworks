@@ -153,6 +153,12 @@ NAME_DECISIONS = {
     "long_momentum": ("negative", "60日涨幅（值大=中期强势）→ 5日反转回落"),
     "momentum_1m": ("negative", "20日涨幅（值大=月度强势）→ 5日反转回落"),
     "short_reversal": ("negative", "5日涨幅（值大=短期强势）→ 反转回落（与 meaning 负相关口径一致）"),
+    # GTJA191 复合量价因子：原式已内置负号，按原研报"因子值越大越优"口径定向
+    "Alpha42": (
+        "positive",
+        "GTJA191 原式 -1*RANK(STD(HIGH,10))*CORR(HIGH,VOLUME,10)：外层负号惩罚高波动，"
+        "研报口径为因子值越大越优；顶层为乘积结构，结构规则无法唯一判定，故走显式决策表",
+    ),
 }
 
 

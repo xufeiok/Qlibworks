@@ -914,6 +914,9 @@ factors:
   expression:
     qlib: ((-1*CSRank(Std($high,10)))*Corr($high,$volume,10))
     duckdb: "WITH s1 AS (\n  SELECT ts_code, trade_date,\n         STDDEV_SAMP(high) OVER w AS std_high,\n         CORR(high, volume) OVER w AS corr_hv\n  FROM _raw\n  WINDOW w AS (PARTITION BY ts_code ORDER BY trade_date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW)\n)\nSELECT ts_code, trade_date,\n       (-1 * PERCENT_RANK() OVER (PARTITION BY trade_date ORDER BY std_high) * corr_hv) AS value\nFROM s1\nWHERE std_high IS NOT NULL\n"
+  logic:
+    expected_direction: positive
+    direction_source: pre_evaluation_hypothesis
   meaning: '【原始公式】
 
     (-1*RANK(STD(HIGH,10)))*CORR(HIGH,VOLUME,10))
