@@ -1320,6 +1320,68 @@ def _screen_family_in_window(fam, fs, feature_cache, name_expr_map, label_series
 # [单脚本化 2026-10-12] 模块 B/C：深评 + 三关准入（唯一评测脚本模式）
 # ==============================================================================
 
+def _write_pre_admit_report(passed, blocked, cands, corr_mats, out_dir):
+    """把准入前审计的逐因子结论落盘为 CSV，供事后追查（此前只有汇总计数）。
+
+    入参：
+        passed: 通过审计的候选列表（dict，含 name/horizon/family）
+        blocked: 被拦下的候选列表（dict，含 name/horizon/family、_pre_admit_skip、_pre_admit_reasons）
+        cands: 全部候选（用于补齐未出现在两者中的条目，理论上不会出现）
+        corr_mats: {horizon: DataFrame}，同质相关矩阵，用于反查"与谁同质"
+        out_dir: 输出目录（factor_data/mining）
+    出参：写入的 CSV 路径（Path）
+    边界：矩阵缺失时 max_abs_corr/peer 记空；文件名带运行时间（同日多次运行各存一份，不覆盖）。
+    异常：写盘失败抛给调用方（调用方已 try/except，不阻断准入）。
+    """
+    import csv as _csv
+    import datetime as _dt
+    from pathlib import Path as _Path
+
+    out_dir = _Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"pre_admit_audit_{_dt.datetime.now():%Y%m%d_%H%M%S}.csv"
+
+    horizon_of = {str(c.get("name")): int(c.get("horizon") or 5) for c in cands}
+    family_of = {str(c.get("name")): str(c.get("family") or "") for c in cands}
+
+    def _peer_and_corr(name, horizon):
+        mat = corr_mats.get(horizon)
+        if mat is None or getattr(mat, "empty", True):
+            return None, ""
+        if name not in mat.index or name not in mat.columns:
+            return None, ""
+        row = mat.abs().loc[name].drop(labels=[name], errors="ignore")
+        row = row[row.notna()]
+        if row.empty:
+            return None, ""
+        return float(row.max()), str(row.idxmax())
+
+    rows = []
+    for item in list(blocked) + list(passed):
+        name = str(item.get("name"))
+        horizon = int(item.get("horizon") or horizon_of.get(name, 5))
+        max_corr, peer = _peer_and_corr(name, horizon)
+        rows.append({
+            "name": name,
+            "family": str(item.get("family") or family_of.get(name, "")),
+            "horizon": horizon,
+            "status": "skip" if "_pre_admit_skip" in item else "pass",
+            "skip_code": str(item.get("_pre_admit_skip") or ""),
+            "reasons": "；".join(str(x) for x in (item.get("_pre_admit_reasons") or [])),
+            "max_abs_corr": "" if max_corr is None else f"{max_corr:.4f}",
+            "peer": peer,
+        })
+    with out_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = _csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else [
+            "name", "family", "horizon", "status", "skip_code", "reasons",
+            "max_abs_corr", "peer",
+        ])
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"  [准入前审计] 逐因子原因已落盘: {out_path}（{len(rows)} 条）")
+    return out_path
+
+
 def _find_factor_in_library(m, name, mining_dir=None):
     """在因子库全部策略中查找因子定义（含 duckdb_expr 自动计算字段）。"""
     for s in [s for s in m.list_strategies() if "dictionary" not in s]:
@@ -1338,6 +1400,8 @@ def _find_factor_in_library(m, name, mining_dir=None):
                             "_item_category": fd.get("category", ""),
                             "sub_category": fd.get("sub_category", ""),
                             "meaning": fd.get("meaning", ""),
+                            # YAML 条目状态：disabled 为死条目（字段不可算等），名单解析阶段应跳过
+                            "status": str(fd.get("status", "") or ""),
                             "_source_file": fd.get("_source_file", ""),
                             **_factor_metadata_fields(fd),
                             "label_horizon": _deep_eval.factor_label_horizon(fd)}
@@ -1565,12 +1629,23 @@ def _run_deep_eval_mode(args, cfg):
     factors: list[dict] = []
     if args.factor_list:
         names = _deep_eval.read_factor_list(args.factor_list)
+        skipped_disabled: list[str] = []
         for name in names:
             info = _find_factor_in_library(m, name)
             if info:
+                # status=disabled 的是已判死的条目（如 $pb_mrq 字段不可算），
+                # 不应随名单进入评测，否则每条都要白跑一次加载再报计算失败。
+                if str(info.get("status", "")).lower() == "disabled":
+                    skipped_disabled.append(name)
+                    continue
                 factors.append(info)
             else:
                 log.warning(f"{name}: 因子库中未找到定义，跳过")
+        if skipped_disabled:
+            log.warning(
+                "跳过 status=disabled 的因子 %d 条: %s",
+                len(skipped_disabled), ", ".join(skipped_disabled[:10]),
+            )
     elif args.factor:
         info = _find_factor_in_library(m, args.factor)
         if info:
@@ -2100,6 +2175,8 @@ def _run_deep_eval_mode(args, cfg):
                     )
                     if _mat is None or _mat.empty:
                         return {}
+                    # 保留矩阵，供审计落盘时反查"与谁同质"（最大 |corr| 的对家）
+                    _corr_mats[horizon] = _mat
                     _arr = _mat.abs().to_numpy(dtype="float64")
                     np.fill_diagonal(_arr, np.nan)
                     return {
@@ -2107,6 +2184,7 @@ def _run_deep_eval_mode(args, cfg):
                         for nm, v in zip(_mat.index, np.nanmax(_arr, axis=1))
                     }
 
+                _corr_mats: dict = {}
                 _passed, _blocked = _apply_pre_admit(
                     _cands, enabled=_pre_admit_on, cache_dir=_cache_dir,
                     homogeneity_fn=_homogeneity_fn,
@@ -2119,6 +2197,13 @@ def _run_deep_eval_mode(args, cfg):
                             _r["_pre_admit_skip"] = _skip_of[_r["name"]]
                     _admit_queue = [_r for _r in _admit_queue
                                     if _r.get("name") not in _skip_of]
+                # 因子级拦截原因落盘（此前只有汇总行"通过 X / 拦下 Y"，逐因子原因随时间丢失）
+                try:
+                    _write_pre_admit_report(
+                        _passed, _blocked, _cands, _corr_mats, _fd_root / "mining",
+                    )
+                except Exception as _exc:  # noqa: BLE001
+                    print(f"  [准入前审计] 原因落盘失败（不影响准入）: {_exc}")
             except Exception as _exc:  # noqa: BLE001
                 # 前移校验是附加门，失败不阻断准入主流程（保持原口径继续）
                 print(f"  [准入前审计] 跳过（{_exc}），按原口径继续准入")

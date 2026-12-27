@@ -1219,10 +1219,17 @@ def check_marginal_contribution(new_factor: str, existing_factors: list[dict],
                 include_periods=cfg["include_periods"],
             )
         except Exception as exc:
+            # 异常即失败，但必须留下可复核证据：此前只存 str(exc)，
+            # 空消息会退化成 "simulation_error:ValueError"，无法定位根因。
+            import traceback
+
             detail = f"可实施组合净边际评估异常: {type(exc).__name__}: {exc}"
             report = {
                 "gate_mode": "error",
-                "constraints": {"simulation_error": str(exc)},
+                "constraints": {
+                    "simulation_error": f"{type(exc).__name__}: {exc}",
+                    "simulation_traceback": traceback.format_exc(),
+                },
                 "gate": {
                     "passed": False,
                     "status": "failed",

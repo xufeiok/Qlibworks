@@ -1401,8 +1401,58 @@ def test_portfolio_net_marginal_blocks_gap_and_uses_actual_buy_weight():
     assert missing_first["holdings_count"] == 1
 
 
-def test_simulate_long_only_fails_closed_when_held_forward_return_missing():
-    """已持有标的后续 forward return 缺失时必须 fail-closed，不得按零收益继续持有。"""
+def test_simulate_long_only_liquidates_holding_without_next_day_row():
+    """退市/摘牌标的次日面板无行情行时按最后可得收盘价清仓，不再 fail-closed。
+
+    背景：既有持仓在 T+1 已不在面板（退市/摘牌）时，此前 raise ValueError 会让
+    整段组合模拟失败，准入门退化为 data_error。现在改为强制清仓并写审计计数，
+    而有行但缺收益（停牌当天）仍保持 fail-closed。
+    """
+    from qlworks.evaluation.ashare_portfolio import simulate_long_only
+
+    dates = pd.bdate_range("2020-01-02", periods=2)
+    rows = []
+    for di, dt in enumerate(dates):
+        stocks = (("A", 1.0), ("B", 0.0)) if di == 0 else (("B", 0.0),)
+        for stock, score in stocks:
+            rows.append({
+                "datetime": dt,
+                "instrument": stock,
+                "score": score,
+                "ret": 0.001,
+                "industry": stock,
+                "amount": 1e9,
+                "volume": 1e7,
+                "change_pct": 0.0,
+                "is_st": False,
+                "listed_days": 500,
+                "delisted": False,
+                "suspended": False,
+            })
+    panel = pd.DataFrame(rows).set_index(["datetime", "instrument"]).sort_index()
+    result = simulate_long_only(
+        panel,
+        pd.Series(0.0, index=dates),
+        top_k=1,
+        max_position_weight=1.0,
+        max_industry_weight=1.0,
+        rebalance_days=2,
+        cost_bps=0.0,
+    )
+    assert result["forced_liquidation_days"] == 1
+    assert result["forced_liquidation_names_sample"] == ["A"]
+    # 清仓后不再持有该标的，缺失行不会被当成持仓估值
+    assert "A" not in (result.get("final_holdings") or {})
+
+
+def test_simulate_long_only_holds_suspended_position_at_last_close():
+    """停牌持仓按 A 股回测标准口径处理：按前收盘估值、当日 0 收益，不中断整段模拟。
+
+    2026-12-27 变更：此前"持仓缺 forward return 即 raise"会让准入门退化成
+    data_error（实测 LOW0/pb_lf 因停牌标的整门失败）。现改为停牌持仓按前收盘
+    估值并记账（suspended_hold_days / names_sample），单日无价持仓占比超过
+    SUSPENDED_HOLD_MAX_RATIO(20%) 时才 fail-closed。
+    """
     from qlworks.evaluation.ashare_portfolio import simulate_long_only
 
     dates = pd.bdate_range("2020-01-02", periods=2)
@@ -1424,12 +1474,50 @@ def test_simulate_long_only_fails_closed_when_held_forward_return_missing():
                 "suspended": di == 1 and stock == "A",
             })
     panel = pd.DataFrame(rows).set_index(["datetime", "instrument"]).sort_index()
-    with pytest.raises(ValueError, match="持仓缺少 forward return"):
+    result = simulate_long_only(
+        panel,
+        pd.Series(0.0, index=dates),
+        top_k=1,
+        max_position_weight=1.0,
+        max_industry_weight=1.0,
+        rebalance_days=1,
+        cost_bps=0.0,
+    )
+    assert result["suspended_hold_days"] >= 1
+    assert "A" in result["suspended_hold_names_sample"]
+    # 停牌标的仍在持仓中（按前收盘估值持有），未被清仓
+    assert "A" in (result.get("final_holdings") or {})
+
+
+def test_simulate_long_only_fails_closed_when_unpriced_ratio_too_high():
+    """单日无价持仓占比超过阈值时仍 fail-closed，避免用零收益掩盖系统性数据缺口。"""
+    from qlworks.evaluation.ashare_portfolio import simulate_long_only
+
+    dates = pd.bdate_range("2020-01-02", periods=2)
+    rows = []
+    for di, dt in enumerate(dates):
+        for stock, score in (("A", 1.0), ("B", 0.5)):
+            rows.append({
+                "datetime": dt,
+                "instrument": stock,
+                "score": score,
+                "ret": np.nan if di == 1 else 0.001,
+                "industry": stock,
+                "amount": 1e9,
+                "volume": 1e7,
+                "change_pct": 0.0,
+                "is_st": False,
+                "listed_days": 500,
+                "delisted": False,
+                "suspended": di == 1,
+            })
+    panel = pd.DataFrame(rows).set_index(["datetime", "instrument"]).sort_index()
+    with pytest.raises(ValueError, match="系统性数据缺口"):
         simulate_long_only(
             panel,
             pd.Series(0.0, index=dates),
-            top_k=1,
-            max_position_weight=1.0,
+            top_k=2,
+            max_position_weight=0.5,
             max_industry_weight=1.0,
             rebalance_days=1,
             cost_bps=0.0,

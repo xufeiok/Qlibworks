@@ -59,6 +59,32 @@ _SIGNAL_ALIGNED_EXECUTION_FIELDS = (
     "industry",
 )
 
+# 停牌持仓容忍上限：单日"无价持仓"（停牌缺跳空/缺 forward return）占持仓只数的比例。
+# 低于该比例时按 A 股回测标准口径"停牌期间按前收盘估值、当日 0 收益"持有；
+# 超过则视为系统性数据缺口，维持 fail-closed（不用零收益掩盖大面积缺数据）。
+SUSPENDED_HOLD_MAX_RATIO = 0.2
+
+
+def _unpriced_guard(held_mask, unpriced_mask) -> tuple[float, bool]:
+    """判定"无价持仓"是否属可容忍的个别停牌，还是系统性数据缺口。
+
+    容忍口径：无价持仓只数 ≤ max(1, SUSPENDED_HOLD_MAX_RATIO × 持仓只数)。
+    单只持仓停牌（如持有 1 只且停牌）属于可容忍的个别事件；过半持仓同时无价
+    则视为数据缺口，调用方应 fail-closed。
+
+    入参：
+        held_mask: 布尔数组，True 表示该标的当日有权重；
+        unpriced_mask: 布尔数组，True 表示该标的当日无可用价格（缺跳空/缺收益）。
+    出参：(无价持仓占持仓只数的比例, 是否在容忍范围内)；无持仓时比例为 0 且容忍。
+    """
+    held = int(np.count_nonzero(held_mask))
+    if held <= 0:
+        return 0.0, True
+    bad = int(np.count_nonzero(unpriced_mask & held_mask))
+    ratio = float(bad) / float(held)
+    allowed = bad <= max(1, int(math.floor(SUSPENDED_HOLD_MAX_RATIO * held)))
+    return ratio, allowed
+
 
 def _normalise_panel(
     panel: pd.DataFrame,
@@ -308,26 +334,83 @@ def simulate_long_only(
     max_industry_weight_seen = 0.0
     max_participation_seen = 0.0
     deferred_sell_names: set[str] = set()
+    # 退市/摘牌导致"当日面板无该标的行"的强制清仓审计计数：
+    # 这类标的按最后可得收盘价清仓（0 跳空、0 当日收益），不再中断整段模拟。
+    forced_liquidation_names: set[str] = set()
+    forced_liquidation_days = 0
+    # 停牌持仓的审计计数：A 股回测标准口径为"停牌期间按前收盘估值、当日 0 收益、
+    # 不可交易"，故缺跳空/缺 forward return 的停牌持仓按 0 收益持有并记账；
+    # 但若单日无价持仓占持仓数超过 SUSPENDED_HOLD_MAX_RATIO，视为系统性数据缺口，
+    # 仍 fail-closed，避免用零收益把大面积数据缺失伪装成正常行情。
+    suspended_hold_days = 0
+    suspended_hold_names: set[str] = set()
+    max_unpriced_holding_ratio = 0.0
 
     for di, dt in enumerate(dates):
         day = frame.xs(dt, level="datetime").reindex(all_inst)
         returns = day["ret"].to_numpy(dtype=float)
+        # 行缺失判定必须在任何 fillna 之前：suspended 列 NaN == 面板当日无该标的
+        has_row = (
+            day["suspended"].notna().to_numpy(dtype=bool)
+            if "suspended" in day.columns
+            else np.ones(len(all_inst), dtype=bool)
+        )
         gap_ret = 0.0
         gap_series = None
+        # 退市/摘牌：既有持仓在当日面板已无行情行 → 按最后可得收盘价强制清仓
+        # （开盘=前收、当日 0 收益、权重归零并记审计计数）。此判定不依赖 entry_gap 列。
+        prev_vec = weights.to_numpy(dtype=float)
+        prev_held = prev_vec > 1e-12
+        delisted_held = prev_held & ~has_row
+        if delisted_held.any():
+            exited = [str(n) for n, bad in zip(all_inst, delisted_held) if bad]
+            for _name in exited:
+                weights[_name] = 0.0
+            forced_liquidation_names.update(exited)
+            forced_liquidation_days += 1
+            prev_vec = weights.to_numpy(dtype=float)
+            prev_held = prev_vec > 1e-12
+        # 停牌标记（缺列时视为"全部可交易"，保持旧口径）。
+        # 口径：任何非 False 值（含 NaN/True）都按停牌处理，避免对 object 列 fillna 的降级告警。
+        day_suspended = (
+            (day["suspended"] != False).to_numpy(dtype=bool)  # noqa: E712
+            if "suspended" in day.columns
+            else np.zeros(len(all_inst), dtype=bool)
+        )
         if "entry_gap" in day.columns:
             gap_series = pd.to_numeric(day["entry_gap"], errors="coerce")
             gap_values = gap_series.to_numpy(dtype=float)
-            prev_vec = weights.to_numpy(dtype=float)
-            prev_held = prev_vec > 1e-12
             missing_gap = prev_held & ~np.isfinite(gap_values)
             if missing_gap.any():
-                missing_names = [
-                    str(name) for name, bad in zip(all_inst, missing_gap) if bad
-                ]
-                raise ValueError(
-                    "既有持仓缺少 T+1 开盘跳空，无法计算隔夜收益: "
-                    + ", ".join(missing_names[:5])
-                )
+                # 停牌持仓：T+1 无成交、按前收盘估值 → 跳空记 0 并计入审计计数。
+                susp_mask = missing_gap & has_row & day_suspended
+                _ratio, _allowed = _unpriced_guard(prev_held, susp_mask)
+                max_unpriced_holding_ratio = max(max_unpriced_holding_ratio, _ratio)
+                if not _allowed:
+                    bad_names = [
+                        str(name) for name, bad in zip(all_inst, susp_mask) if bad
+                    ]
+                    raise ValueError(
+                        "停牌持仓占比超过阈值("
+                        f"{_ratio:.1%}>{SUSPENDED_HOLD_MAX_RATIO:.0%})，"
+                        "疑似系统性数据缺口: " + ", ".join(bad_names[:5])
+                    )
+                if susp_mask.any():
+                    gap_values = np.where(susp_mask, 0.0, gap_values)
+                    suspended_hold_days += int(susp_mask.sum())
+                    suspended_hold_names.update(
+                        str(name) for name, bad in zip(all_inst, susp_mask) if bad
+                    )
+                # 有行、可交易却缺 T+1 开盘跳空 → 属数据缺口，维持 fail-closed。
+                bad_mask = missing_gap & ~susp_mask
+                if bad_mask.any():
+                    bad_names = [
+                        str(name) for name, bad in zip(all_inst, bad_mask) if bad
+                    ]
+                    raise ValueError(
+                        "既有持仓缺少 T+1 开盘跳空，无法计算隔夜收益: "
+                        + ", ".join(bad_names[:5])
+                    )
             gap_vec = np.where(prev_held, gap_values, 0.0)
             gap_ret = float(np.dot(prev_vec, gap_vec)) if len(prev_vec) else 0.0
             if abs(1.0 + gap_ret) > 1e-12 and weights.sum() > 0.0:
@@ -482,14 +565,37 @@ def simulate_long_only(
         held_mask = w_vec > 1e-12
         missing_held = held_mask & ~np.isfinite(returns)
         if missing_held.any():
-            missing_names = [
-                str(name) for name, bad in zip(all_inst, missing_held) if bad
+            # 停牌持仓：当日无成交/无收盘价 → 按前收盘估值，收益记 0 并计入审计计数；
+            # 但占比超过阈值视为系统性数据缺口，仍 fail-closed。
+            susp_mask = missing_held & day_suspended
+            _ratio, _allowed = _unpriced_guard(held_mask, missing_held)
+            max_unpriced_holding_ratio = max(max_unpriced_holding_ratio, _ratio)
+            if not _allowed:
+                bad_names = [
+                    str(name) for name, bad in zip(all_inst, missing_held) if bad
+                ]
+                raise ValueError(
+                    "持仓缺少 forward return 占比超过阈值("
+                    f"{_ratio:.1%}>{SUSPENDED_HOLD_MAX_RATIO:.0%})，"
+                    "疑似系统性数据缺口: " + ", ".join(bad_names[:5])
+                )
+            if susp_mask.any():
+                suspended_hold_days += int(susp_mask.sum())
+                suspended_hold_names.update(
+                    str(name) for name, bad in zip(all_inst, susp_mask) if bad
+                )
+            # 有行、可交易却缺 forward return → 属数据缺口，维持 fail-closed。
+            bad_mask = missing_held & ~susp_mask
+            bad_names = [
+                str(name) for name, bad in zip(all_inst, bad_mask) if bad
             ]
-            raise ValueError(
-                "持仓缺少 forward return，无法按 LABEL_EXPR 计收益: "
-                + ", ".join(missing_names[:5])
-            )
+            if bad_names:
+                raise ValueError(
+                    "持仓缺少 forward return，无法按 LABEL_EXPR 计收益: "
+                    + ", ".join(bad_names[:5])
+                )
         safe_returns = np.where(held_mask, returns, 0.0)
+        safe_returns = np.where(np.isfinite(safe_returns), safe_returns, 0.0)
         post_open_ret = float(np.dot(w_vec, safe_returns)) if len(w_vec) else 0.0
         gross_ret = (1.0 + gap_ret) * (1.0 + post_open_ret) - 1.0
         net_ret = gross_ret - cost_rate
@@ -518,6 +624,7 @@ def simulate_long_only(
                 if float(weights.get(name, 0.0)) > 1e-12
             ),
             "unfilled_orders": len(day_unfilled_names),
+            "unpriced_holdings": int(missing_held.sum()),
             "constraint_violations": day_violations,
         })
 
@@ -564,6 +671,11 @@ def simulate_long_only(
         "industry_violations": int(industry_violations),
         "deferred_holding_days": int(deferred_holding_days),
         "unfilled_orders": int(unfilled_orders),
+        "forced_liquidation_days": int(forced_liquidation_days),
+        "forced_liquidation_names_sample": sorted(forced_liquidation_names)[:5],
+        "suspended_hold_days": int(suspended_hold_days),
+        "suspended_hold_names_sample": sorted(suspended_hold_names)[:5],
+        "max_unpriced_holding_ratio": float(max_unpriced_holding_ratio),
         "participation_violations": int(participation_violations),
         "eligibility_summary": eligibility_summary,
         "max_participation": (
@@ -1105,6 +1217,11 @@ def _arm_period_report(
         "industry_violations": sim_result.get("industry_violations"),
         "deferred_holding_days": sim_result.get("deferred_holding_days"),
         "unfilled_orders": sim_result.get("unfilled_orders"),
+        "forced_liquidation_days": sim_result.get("forced_liquidation_days"),
+        "forced_liquidation_names_sample": sim_result.get("forced_liquidation_names_sample") or [],
+        "suspended_hold_days": sim_result.get("suspended_hold_days"),
+        "suspended_hold_names_sample": sim_result.get("suspended_hold_names_sample") or [],
+        "max_unpriced_holding_ratio": sim_result.get("max_unpriced_holding_ratio"),
         "participation_violations": sim_result.get("participation_violations"),
         "eligibility_summary": sim_result.get("eligibility_summary") or {},
     })
