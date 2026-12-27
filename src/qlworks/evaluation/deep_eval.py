@@ -969,6 +969,33 @@ def evaluate_factor_list(
             last_rows = f"({total_str}行, 至{last_dt})" if not recompute else ""
             print(f"  {icon} 等级={q['tier']:10s} IC={result['ic_stats']['ic_mean']:.4f} "
                   f"ICIR={result['ic_stats']['icir']:.2f} 评分={q['composite_score']:.1f} {last_rows}")
+            # 深评结论进事件流水（只增不改）：谁评的、什么档位、IC/ICIR/评分、证据报告在哪
+            try:
+                from qlworks.mining import stage_events as _SE
+
+                _tier = str(q.get("tier") or "")
+                _SE.record_event(
+                    name,
+                    "deep_eval",
+                    "pass" if _tier in ("core", "satellite") else "fail",
+                    reason_code=f"tier_{_tier}" if _tier not in ("core", "satellite") else "",
+                    reason_text=(
+                        f"评测档位={_tier}"
+                        + ("（非 core/satellite，不入候选池）" if _tier not in ("core", "satellite") else "")
+                    ),
+                    metrics={
+                        "tier": _tier,
+                        "ic_mean": result["ic_stats"].get("ic_mean"),
+                        "icir_nw": result["ic_stats"].get("icir_nw") or result["ic_stats"].get("icir"),
+                        "composite_score": q.get("composite_score"),
+                        "storage_source": storage_source,
+                    },
+                    thresholds={"horizon": result.get("horizon")},
+                    engine="factor_screen.py --deep-eval",
+                    run_id=str(result.get("experiment_id") or ""),
+                )
+            except Exception as _exc:  # noqa: BLE001 旁路审计不得打断评测
+                log.warning(f"[阶段事件] {name} 深评结论落库失败: {_exc}")
             _t_total = time.perf_counter() - t_factor_start
             _t_load = t_load_end - t_factor_start
             _t_eval = t_eval_end - t_load_end

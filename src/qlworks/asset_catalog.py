@@ -294,6 +294,27 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 """
 
+# 因子阶段事件流水（只增不改）：记录"每个因子在每一关被怎么判、用什么阈值、证据在哪"。
+# 单独定义为常量，供 asset_catalog 建表与 qlworks.mining.stage_events 复用，避免 DDL 漂移。
+_STAGE_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS factor_stage_events (
+    event_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    stage          TEXT NOT NULL,
+    verdict        TEXT NOT NULL DEFAULT '',
+    reason_code    TEXT NOT NULL DEFAULT '',
+    reason_text    TEXT NOT NULL DEFAULT '',
+    metrics_json   TEXT NOT NULL DEFAULT '{}',
+    thresholds_json TEXT NOT NULL DEFAULT '{}',
+    engine         TEXT NOT NULL DEFAULT '',
+    run_id         TEXT NOT NULL DEFAULT '',
+    artifact_path  TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stage_events_name ON factor_stage_events(name, created_at);
+CREATE INDEX IF NOT EXISTS idx_stage_events_stage ON factor_stage_events(stage, verdict);
+"""
+
 
 # 人工核准的伪公式改写：原库中存的是自然语言/伪代码文本，用现有 DSL 语义等价重写。
 _CURATED_EXPR_REWRITES = {
@@ -571,6 +592,8 @@ class FactorAssetCatalog:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_SCHEMA)
+        # 事件流水表（只增不改）单独建，旧库无需 ALTER 即可用
+        self.conn.executescript(_STAGE_EVENTS_DDL)
         # ── 列级迁移：只加列不改语义，可重复执行 ──
         # 资产表此前把 AST/后端只塞在 definition_json 里，无法索引也无法核对
         # "这条资产到底由哪个引擎执行"。这里把 4 个可审计字段提升为一等列，

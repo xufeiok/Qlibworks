@@ -29,6 +29,7 @@
 | `因子仓库状态口径与孤儿归档_20261226.md` | **判断"某因子是否已入库"的唯一入口**：warehouse 目录 / meta.verdict / 账本 status / 候选池分桶 四层状态判定表；修 `M_D9D1045C` 的 admit→risk_staged（数据保留，退休=迁风控池）；90 个 computed 定义壳归档到 `warehouse_orphans/20261226/`（25 条可追溯试次 / 65 条纯定义壳，82,723 字节）；新增只读审计脚本 `scripts/mining/warehouse_audit.py` |
 | `准入基础设施修复_20261227.md` | 三处基础设施问题的落地：① 净边际 `simulation_error` 根因是**停牌持仓**（非退市），改为停牌按前收估值 + 无价占比超 20% 仍 fail-closed，LOW0 从异常变为真实负边际（25bp −26.30%、边际 −4.15%）、pb_lf 转观察池；② Alpha42 补方向元数据（T2 决策表，按研报口径非 IC 反推），准入从 `candidate_direction_missing` 变观察池；③ 准入前审计逐因子原因落盘 CSV（含 `peer` 同质对家）+ 历史 29 条回捞脚本 |
 | `无YAML定义因子处置_20261227.md` | 4 条库内有数据但无 YAML 定义的因子处置：`Alpha7` 与 `Alpha1` 同式重复（曾补入被 `test_alpha7_removed_and_alpha1_kept` 拦下，已回退）、`profit_growth_yoy`≡`netprofit_yoy`、`revenue_growth_yoy`≡`tr_yoy`、`q_revenue_growth_yoy` 依赖 `q_sales_yoy` 不在字段白名单；另含 `status: disabled` 条目在名单解析阶段跳过（`pb_mrq` 不再白跑） |
+| `因子阶段事件流水_20261227.md` | 单表事件流水 `factor_stage_events`（discovered→screened→deep_eval→pre_admit_audit→admission→monitor→retired，只增不改）+ 粗筛落盘口改造（不再只留 CSV，同时写事件与 `meta.verdict`）+ 历史回填（477 discovered / 386 screened / 191 账本事件 / 31 审计事件）+ 查询 CLI `stage_events_query.py` |
 | `scripts_归档清单.md` | `scripts/` 三档判定（保留 / 归档 / 待定）与迁移记录 |
 
 ## 二、结构与治理决策（现行，带结论）

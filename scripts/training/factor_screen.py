@@ -1379,7 +1379,40 @@ def _write_pre_admit_report(passed, blocked, cands, corr_mats, out_dir):
         writer.writeheader()
         writer.writerows(rows)
     print(f"  [准入前审计] 逐因子原因已落盘: {out_path}（{len(rows)} 条）")
+    # 同一批结论同步进事件流水（stage=pre_admit_audit），便于按因子翻时间线
+    for row in rows:
+        _record_stage(
+            row["name"], "pre_admit_audit",
+            "pass" if row["status"] == "pass" else "fail",
+            reason_code=row["skip_code"],
+            reason_text=row["reasons"],
+            metrics={
+                "max_abs_corr": row["max_abs_corr"] or None,
+                "peer": row["peer"],
+                "family": row["family"],
+                "horizon": row["horizon"],
+            },
+            artifact_path=str(out_path),
+        )
     return out_path
+
+
+def _record_stage(name, stage, verdict, **kw):
+    """把一条阶段事件写入事件流水（旁路审计，失败只告警，绝不影响主流程）。
+
+    入参：
+        name/stage/verdict: 因子名、阶段（screened/deep_eval/pre_admit_audit/admission…）、判定。
+        **kw: 透传给 qlworks.mining.stage_events.record_event 的其余字段
+              （reason_code/reason_text/metrics/thresholds/engine/run_id/artifact_path）。
+    出参：写入成功与否（bool）；异常全部内部消化。
+    """
+    try:
+        from qlworks.mining import stage_events as _SE
+
+        return _SE.record_event(name, stage, verdict, engine="factor_screen.py", **kw)
+    except Exception as _exc:  # noqa: BLE001
+        print(f"  [阶段事件] {name}/{stage} 写入失败（不影响主流程）: {_exc}")
+        return False
 
 
 def _find_factor_in_library(m, name, mining_dir=None):
@@ -2222,6 +2255,13 @@ def _run_deep_eval_mode(args, cfg):
                 r["_pre_admit_skip"] = f"tier_{tier}_not_admittable"
                 print(f"  [admit] {name}: 评测档位={tier}（非 core/satellite），不入候选池"
                       f"——先调因子再评测（机构范式：reject 不进 Alpha Book）")
+                _record_stage(
+                    name, "admission", "na",
+                    reason_code=f"tier_{tier}_not_admittable",
+                    reason_text=f"评测档位={tier}，未进入准入三关",
+                    metrics={"tier": tier, "ic_mean": r.get("ic_mean"), "icir_nw": r.get("icir_nw")},
+                    thresholds=thresholds,
+                )
                 continue
             if args.admit_only:
                 ic_mean, icir_nw = _read_registry_metrics(name)

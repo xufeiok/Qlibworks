@@ -29,7 +29,9 @@ def _load_script_module():
     return mod
 
 
-def test_write_pre_admit_report_persists_per_factor_reasons(tmp_path):
+def test_write_pre_admit_report_persists_per_factor_reasons(tmp_path, monkeypatch):
+    """落盘 CSV 字段正确；阶段事件重定向到临时库，不污染正式账本。"""
+    monkeypatch.setenv("QLWORKS_STAGE_EVENTS_DB", str(tmp_path / "events.db"))
     mod = _load_script_module()
     cands = [
         {"name": "PA_A", "horizon": 5, "family": "momentum_price"},
@@ -63,8 +65,9 @@ def test_write_pre_admit_report_persists_per_factor_reasons(tmp_path):
     assert pass_row["skip_code"] == ""
 
 
-def test_write_pre_admit_report_tolerates_missing_matrix(tmp_path):
+def test_write_pre_admit_report_tolerates_missing_matrix(tmp_path, monkeypatch):
     """同质矩阵缺失（未参与相关计算的候选）时留空即可，不得抛异常。"""
+    monkeypatch.setenv("QLWORKS_STAGE_EVENTS_DB", str(tmp_path / "events.db"))
     mod = _load_script_module()
     out = mod._write_pre_admit_report(
         [{"name": "PA_C", "horizon": 20, "family": "value"}],

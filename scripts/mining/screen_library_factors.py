@@ -45,6 +45,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 from datetime import date
@@ -228,7 +229,79 @@ def stage_one(args) -> int:
     print(f"  可算 {len(ok)} | 解析失败 {sum(r['status']=='parse_fail' for r in results)} | "
           f"求值失败 {sum(r['status']=='eval_fail' for r in results)} | "
           f"缺字段 {sum(r['status']=='no_field' for r in results)} | L1 通过 {len(l1)}")
+    # [落盘口 2026-12-27] 粗筛结论必须进账本，否则"筛过被否"与"从没筛过"无法区分：
+    # ① 事件流水 stage=screened（逐条记录 status/reason/指标/证据路径）
+    # ② warehouse/<name>/meta.json 回写 verdict（fast_reject 或 screened_pass），
+    #    只写原本为空的 verdict，不覆盖已有结论。
+    _persist_screen_results(results, out_path)
     return 0
+
+
+def _persist_screen_results(results: list[dict], csv_path: Path) -> None:
+    """把粗筛结果写进事件流水与因子仓库 verdict 字段（幂等、只补空值）。
+
+    入参：
+        results: 阶段一逐因子记录（含 name/family/horizon/status/reason/gate_l1 等）。
+        csv_path: 本次粗筛 CSV 路径，写入事件的 artifact_path 便于回溯证据。
+    出参：无（失败只打印提示，不影响粗筛本身）。
+    边界：
+        未在 warehouse 下建目录的因子只写事件，不新建目录（避免造空壳）；
+        已有非空 verdict 的因子不覆盖，仅在事件流水追加新一条，保留历史结论。
+    """
+    try:
+        from qlworks.mining import stage_events as SE
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [落盘] 事件流水不可用，仅保留 CSV: {exc}")
+        return
+
+    root = Path(__file__).resolve().parents[2]
+    wh = root / "factor_data" / "warehouse"
+    n_event = 0
+    n_verdict = 0
+    for r in results:
+        name = str(r.get("name") or "")
+        if not name:
+            continue
+        status = str(r.get("status") or "")
+        l1_pass = bool(r.get("gate_l1"))
+        passed = status == "ok" and l1_pass
+        reason_code = status if status != "ok" else ("l1_fail" if not l1_pass else "")
+        metrics = {
+            k: r.get(k) for k in ("coverage", "nunique", "ic", "icir_nw", "win_rate", "n_weeks",
+                                  "gate_cov", "gate_nunique", "gate_ic", "gate_icir", "gate_winrate")
+            if r.get(k) is not None and not pd.isna(r.get(k))
+        }
+        if SE.record_event(
+            name, "screened", "pass" if passed else "fail",
+            reason_code=reason_code,
+            reason_text=str(r.get("reason") or "")[:500],
+            metrics=metrics,
+            thresholds={"gate_l1": l1_pass},
+            engine="screen_library_factors.py",
+            artifact_path=str(csv_path),
+        ):
+            n_event += 1
+        meta_path = wh / name / "meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 单条脏 meta 不影响整批
+            continue
+        if str(meta.get("verdict") or ""):
+            continue
+        meta["verdict"] = "screened_pass" if passed else "fast_reject"
+        meta["verdict_reason"] = str(r.get("reason") or reason_code or "")[:300]
+        meta["verdict_source"] = "screen_library_factors.stage_one"
+        meta["screened_at"] = pd.Timestamp.now().isoformat(timespec="seconds")
+        try:
+            meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            n_verdict += 1
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [落盘] {name} verdict 回写失败: {exc}")
+    print(f"  [落盘] 事件 {n_event} 条 / verdict 回写 {n_verdict} 条")
 
 
 def stage_two(args) -> int:

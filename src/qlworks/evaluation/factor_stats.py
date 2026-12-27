@@ -2194,6 +2194,23 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
         _remove_from_other_pool_sections(pool, factor_name, "factors")
         pool["factors"].append(entry)
         print(f"   [准入] {factor_name} (tier={tier}, direction={entry['direction']}, icir={entry['latest_icir']:.2f})")
+        try:
+            from qlworks.mining import stage_events as _SE
+
+            _SE.record_event(
+                factor_name, "admission", "pass",
+                reason_text=f"三关全过（tier={tier}，direction={entry['direction']}）",
+                metrics={
+                    "tier": tier, "direction": entry.get("direction"),
+                    "ic_mean": ic_mean, "icir_nw": icir_nw,
+                    "corr_passed": result["corr_check"].get("passed"),
+                    "marginal_passed": result["marginal_check"].get("passed"),
+                    "direction_passed": result["direction_check"].get("passed"),
+                },
+                engine="factor_stats.run_admit_decision",
+            )
+        except Exception:  # noqa: BLE001 旁路审计不得影响入池
+            pass
     else:
         # 观察池分流：相关✓ + 方向✓ + 仅边际✗ + 信号本身达 satellite/core（≥70 分）
         # → 进 watchlist 替补池（池内同方向因子衰退时可重启用），而非冷宫 rejected
@@ -2219,6 +2236,23 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
             _remove_from_other_pool_sections(pool, factor_name, "watchlist")
             pool.setdefault("watchlist", []).append(result)
             print(f"   [观察池] {factor_name} (tier={tier}) 信号有效但边际共线 → watchlist 替补池")
+            try:
+                from qlworks.mining import stage_events as _SE
+
+                _SE.record_event(
+                    factor_name, "admission", "pass",
+                    reason_code="watchlist_collinear_marginal",
+                    reason_text=str(result.get("watch_reason") or ""),
+                    metrics={
+                        "tier": tier,
+                        "corr_passed": corr_ok, "direction_passed": dir_ok,
+                        "marginal_passed": marg_ok, "failure_class": failure_class,
+                        "ic_mean": ic_mean, "icir_nw": icir_nw,
+                    },
+                    engine="factor_stats.run_admit_decision",
+                )
+            except Exception:  # noqa: BLE001
+                pass
         else:
             if not marg_ok:
                 result["marginal_audit"] = {
@@ -2230,6 +2264,31 @@ def run_admit_decision(pool_path: Path, thresholds: dict,
             _remove_from_other_pool_sections(pool, factor_name, "rejected")
             pool["rejected"].append(result)
             print(f"   [拒绝] {factor_name} 原因: {'; '.join(result['reasons'])}")
+            try:
+                from qlworks.mining import stage_events as _SE
+
+                _SE.record_event(
+                    factor_name, "admission", "fail",
+                    reason_code=(
+                        "corr_fail" if not corr_ok else
+                        "marginal_fail" if not marg_ok else
+                        "direction_fail" if not dir_ok else "other"
+                    ),
+                    reason_text="; ".join(str(x) for x in result["reasons"]),
+                    metrics={
+                        "tier": tier,
+                        "corr_passed": corr_ok, "marginal_passed": marg_ok,
+                        "direction_passed": dir_ok, "failure_class": failure_class,
+                        "gate_mode": gate_mode,
+                        "ic_mean": ic_mean, "icir_nw": icir_nw,
+                        "max_correlation_existing": (result.get("corr_check") or {}).get(
+                            "max_correlation_existing"
+                        ),
+                    },
+                    engine="factor_stats.run_admit_decision",
+                )
+            except Exception:  # noqa: BLE001
+                pass
     # [类别归组排序] 候选池按类别分组，同类别内按因子有效性 |ICIR_NW| 降序，
     # 便于下游（train_tree-doubao.py）按类别读取并施加类别配额约束。
     pool["factors"].sort(
