@@ -124,7 +124,7 @@ LOCAL_CONFIG = {
     "model_type": "tree",  # 模型流派 (tree / linear / nn)
     "label_fields": [LABEL_EXPR],  # T+1开盘买入, T+5收盘卖出（共享配置）
     "label_names": [LABEL_NAME],  # 标签名称（共享配置）
-    "factor_files": ["quality_factors","value_factors","momentum_price_factors","risk_factors","sentiment_factors","other_factors",],  # 因子配置文件（2026-10-08 五大类归档：momentum_price 合并原 reversal_momentum/price_volume/rolling 三文件）
+    "factor_files": ["quality_factors","value_factors","momentum_price_factors","risk_factors","sentiment_factors","other_factors","mining_admitted",],  # 因子配置文件（2026-10-08 五大类归档：momentum_price 合并原 reversal_momentum/price_volume/rolling 三文件；mining_admitted 提供挖掘 M_ 因子表达式）
     "factor_cache_names": [],  # DuckDB + Parquet 预计算因子回退
     # [统一入口] 因子集合（Factor Set）：训练与选股唯一因子名单来源。
     # 支持候选池 Alpha Book（factor_data/registry/candidate_pool.json）或

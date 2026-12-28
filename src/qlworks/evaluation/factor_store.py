@@ -2476,6 +2476,16 @@ WHERE {date_col} >= '{lookback_start}' AND {date_col} <= '{ed}'"""
             df = self._try_qlib(name, expr, sd, ed, stocks)
             if df is not None:
                 return df
+            # [修复] 混合量价+财务字段会强走 Qlib，但表达式若含 Qlib 未注册的
+            # 原生算子（SafeDiv/DecayLinear/Beta 等），Qlib 兜底必然失败；
+            # 此前在这里直接 raise，导致这类候选在 to_warehouse 循环里永远算不出来。
+            # 注意不能只用 _requires_native_backend 判定：SafeDiv 被标为
+            # duckdb_support="translate"，native_only 会漏判，但 Qlib 同样没有注册它。
+            # 失败路径上直接试 grammar 直通（语义与快筛同源），再兜底报错。
+            df = self._try_grammar(name, expr, sd, ed, stocks, ast_json=ast_json)
+            if df is not None:
+                logger.info(f"[计算] {name} Qlib 失败后回退 grammar 直通")
+                return df
             raise RuntimeError(f"无法计算因子 {name}: {expr}")
 
         if compute_backend in {"auto", "duckdb"} and not force_qlib:

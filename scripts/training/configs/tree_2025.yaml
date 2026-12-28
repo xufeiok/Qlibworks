@@ -19,6 +19,7 @@ factor_files:
   - risk_factors
   - sentiment_factors
   - other_factors
+  - mining_admitted  # 挖掘 M_ 因子表达式源（factor_data/factor_library/mining_admitted.yaml）
 factor_cache_names: []
 
 # 因子集合（训练与选股唯一因子名单来源：候选池 JSON 或精选 CSV），
