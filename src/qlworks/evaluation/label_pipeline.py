@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import logging
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 
@@ -32,6 +34,53 @@ logger = logging.getLogger(__name__)
 _RIDGE_ALPHA = 1e-5
 # 截面中性化所需最少有效样本，不足则退化为去均值
 _MIN_NEUTRAL_SAMPLES = 20
+
+# 风格中性化口径标识：base = 行业+市值（历史口径）；extended = 追加 6 列风格暴露
+STYLE_SETS = ("base", "extended")
+
+
+def compute_style_exposures(flat: pd.DataFrame) -> pd.DataFrame:
+    """由原始日线特征计算 6 列风格暴露（extended 口径暴露矩阵追加列）。
+
+    功能：动量/反转/波动/换手/价值/Beta 六类风格暴露的时序滚动计算。
+    入参：flat 扁平 DataFrame，须含 instrument、datetime、close、
+          turnover_rate、pe_ttm 列（可由 Qlib D.features 拉取）。
+    出参：与 flat 同索引的 DataFrame，列为六列风格暴露，早期样本可为 NaN。
+    边界：min_periods 取窗口一半（下限 10），样本不足产出 NaN；
+          pe_ttm 非正置 NaN（亏损股价值暴露缺失，填 0 处理见 _ridge_residual_valid）。
+    异常：缺列直接抛 KeyError，调用方 fail-closed。
+    注意：beta 的市场组合用当日全截面等权均值收益近似（主板内代理），
+          与 Barra 指数回归口径有差异，仅用于暴露剥离用途。
+    """
+    need = {"instrument", "datetime", "close", "turnover_rate", "pe_ttm"}
+    missing = need - set(flat.columns)
+    if missing:
+        raise KeyError(f"风格暴露计算缺列: {sorted(missing)}")
+    df = flat.sort_values(["instrument", "datetime"]).copy()
+    close = pd.to_numeric(df["close"], errors="coerce")
+    ret1 = close / close.groupby(df["instrument"]).shift(1) - 1.0
+    g_close = close.groupby(df["instrument"])
+    out = pd.DataFrame(index=df.index)
+    out["momentum_20"] = g_close.pct_change(20, fill_method=None)
+    out["reversal_5"] = g_close.pct_change(5, fill_method=None)
+    out["volatility_20"] = ret1.groupby(df["instrument"]).rolling(
+        20, min_periods=10).std().reset_index(level=0, drop=True)
+    out["turnover_20"] = pd.to_numeric(df["turnover_rate"], errors="coerce") \
+        .groupby(df["instrument"]).rolling(
+            20, min_periods=10).mean().reset_index(level=0, drop=True)
+    pe = pd.to_numeric(df["pe_ttm"], errors="coerce")
+    out["value_ep"] = np.where(pe > 0, 1.0 / pe, np.nan)
+    # beta：个股收益与截面等权市场收益的 60 日滚动协方差 / 市场方差
+    # cov(r, m) = E[r*m] - E[r]E[m]，三列并入同一分组滚动保证索引对齐
+    mkt = ret1.groupby(df["datetime"]).transform("mean")
+    means = pd.DataFrame({"r": ret1, "m": mkt, "rm": ret1 * mkt}) \
+        .groupby(df["instrument"]).rolling(60, min_periods=30).mean()
+    cov = means["rm"] - means["r"] * means["m"]
+    cov = cov.reset_index(level=0, drop=True)
+    mkt_ts = ret1.groupby(df["datetime"]).mean()
+    mkt_var = mkt_ts.rolling(60, min_periods=30).var()
+    out["beta_60"] = cov / df["datetime"].map(mkt_var)
+    return out
 
 
 def _log_market_cap(mc: pd.Series) -> pd.Series:
@@ -54,11 +103,36 @@ def _encode_industry(values) -> tuple[Optional[np.ndarray], int]:
     return codes, int(len(cats))
 
 
+def _standardize_exposure(x: np.ndarray) -> np.ndarray:
+    """单截面风格暴露列标准化：±3σ 去极值后 z-score，NaN 填 0。
+
+    填 0 等价于截面均值（z-score 后），使暴露缺失样本不参与风格剥离
+    但保留在行业/市值剥离中，避免截面有效样本大幅缩水。
+    """
+    x = np.asarray(x, dtype=float).copy()
+    for j in range(x.shape[1]):
+        col = x[:, j]
+        valid = np.isfinite(col)
+        if not valid.any():
+            col[:] = 0.0
+            continue
+        v = col[valid]
+        med, mad = float(np.median(v)), float(np.median(np.abs(v - np.median(v))))
+        if mad > 0:
+            v = np.clip(v, med - 3 * mad * 1.4826, med + 3 * mad * 1.4826)
+        sd = float(v.std())
+        z = (v - v.mean()) / sd if sd > 1e-12 else np.zeros_like(v)
+        col[valid] = z
+        col[~valid] = 0.0
+    return x
+
+
 def _ridge_residual_valid(
     y: np.ndarray,
     industry_codes: Optional[np.ndarray],
     n_codes: int,
     mc_log: Optional[np.ndarray],
+    extra_x: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """对单个有效截面做中心化 Ridge 残差计算。"""
     m = len(y)
@@ -69,6 +143,8 @@ def _ridge_residual_valid(
         dummies = np.zeros((m, max(int(n_codes), 1)), dtype=float)
         dummies[np.arange(m), industry_codes] = 1.0
         parts.append(dummies)
+    if extra_x is not None and extra_x.shape[0] == m and extra_x.shape[1] > 0:
+        parts.append(_standardize_exposure(extra_x))
     if not parts:
         return y - y.mean()
     x = np.hstack(parts).astype(float, copy=False)
@@ -86,6 +162,14 @@ def _ridge_residual_valid(
     return yc - xc @ coef
 
 
+# extended 口径入矩阵的风格列：经 validate_style_model.py 实测筛选
+# （main_board 2018-2022 月度 IC，t≥2 且同号占比≥60%）：
+# momentum_20 / reversal_5 / beta_60 通过；
+# volatility_20 / turnover_20 / value_ep 在 5 日前瞻口径下不显著，不入矩阵
+# （compute_style_exposures 仍计算全部 6 列，便于后续换前瞻周期复评）。
+STYLE_EXPOSURE_COLS = ("momentum_20", "reversal_5", "beta_60")
+
+
 def _neutralize_arrays(
     y: np.ndarray,
     industry_codes: Optional[np.ndarray],
@@ -93,8 +177,13 @@ def _neutralize_arrays(
     mc_log: Optional[np.ndarray],
     group_codes: Optional[np.ndarray],
     strict: bool,
+    extra: Optional[pd.DataFrame] = None,
 ) -> np.ndarray:
-    """按截面分组执行 Ridge 中性化，避免逐日构造 Pandas dummy / sklearn 对象。"""
+    """按截面分组执行 Ridge 中性化，避免逐日构造 Pandas dummy / sklearn 对象。
+
+    extra: 与 y 等长的风格暴露 DataFrame（extended 口径），逐截面切片传入
+    _ridge_residual_valid 做去极值 + 标准化后并入回归矩阵。
+    """
     y = np.asarray(y, dtype=float)
     n = len(y)
     out = np.full(n, np.nan, dtype=float)
@@ -131,8 +220,11 @@ def _neutralize_arrays(
             continue
         codes_g = industry_codes[pos][valid] if industry_codes is not None else None
         mc_g = mc_log[pos][valid] if mc_log is not None else None
+        extra_g = None
+        if extra is not None:
+            extra_g = extra.to_numpy(dtype=float)[pos][valid]
         out[pos[valid]] = _ridge_residual_valid(
-            y_g[valid], codes_g, n_codes, mc_g
+            y_g[valid], codes_g, n_codes, mc_g, extra_g
         )
     return out
 
@@ -142,12 +234,13 @@ def _ridge_neutralize_slice(
     industry: pd.Series | None,
     mc_log: pd.Series | None,
     strict: bool = False,
+    extra: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
-    """单截面 Ridge 中性化：返回剥离行业 + 对数市值后的残差标签。"""
+    """单截面 Ridge 中性化：返回剥离行业 + 对数市值（+ 风格）后的残差标签。"""
     codes, n_codes = _encode_industry(industry) if industry is not None else (None, 0)
     mc_arr = mc_log.to_numpy(dtype=float) if mc_log is not None else None
     vals = _neutralize_arrays(
-        y.to_numpy(dtype=float), codes, n_codes, mc_arr, None, strict
+        y.to_numpy(dtype=float), codes, n_codes, mc_arr, None, strict, extra
     )
     return pd.Series(vals, index=y.index, dtype=float)
 
@@ -158,8 +251,10 @@ def neutralize_label_cross_sectional(
     industry_col: str = "sw_l1",
     mc_col: str = "circ_mv",
     strict_exposures: bool = False,
+    style_set: str = "base",
+    style_cols: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
-    """按交易日截面，对标签做行业 + 市值中性化。
+    """按交易日截面，对标签做行业 + 市值（+ 可选风格）中性化。
 
     Args:
         df: 扁平 DataFrame，须含 ``datetime`` 列、``label_col``，
@@ -168,10 +263,23 @@ def neutralize_label_cross_sectional(
         industry_col: 行业暴露列名。
         mc_col: 流通市值列名（函数内部取对数）。
         strict_exposures: True 时要求行业与市值暴露存在，否则抛异常。
+        style_set: "base"（行业+市值，历史口径）或 "extended"（追加风格列）。
+        style_cols: style_set="extended" 时的风格暴露 DataFrame，
+            须含 STYLE_EXPOSURE_COLS 六列且与 df 对齐；缺失时抛异常。
 
     Returns:
         中性化残差标签 Series，索引与 df 一致；暴露列缺失时退化为按日去均值。
     """
+    if style_set not in STYLE_SETS:
+        raise ValueError(f"未知 style_set: {style_set}")
+    extra = None
+    if style_set == "extended":
+        if style_cols is None:
+            raise ValueError("style_set=extended 需要传入 style_cols 风格暴露")
+        miss = [c for c in STYLE_EXPOSURE_COLS if c not in style_cols.columns]
+        if miss:
+            raise ValueError(f"style_cols 缺风格列: {miss}")
+        extra = style_cols[list(STYLE_EXPOSURE_COLS)]
     label = df[label_col]
     industry = df[industry_col] if industry_col in df.columns else None
     mc = df[mc_col] if mc_col in df.columns else None
@@ -188,12 +296,12 @@ def neutralize_label_cross_sectional(
     if "datetime" not in df.columns:
         # 无时间列：整表作为单个截面处理
         vals = _neutralize_arrays(
-            y_arr, codes, n_codes, mc_arr, None, strict_exposures
+            y_arr, codes, n_codes, mc_arr, None, strict_exposures, extra
         )
     else:
         group_codes, _ = pd.factorize(df["datetime"], sort=False)
         vals = _neutralize_arrays(
-            y_arr, codes, n_codes, mc_arr, group_codes, strict_exposures
+            y_arr, codes, n_codes, mc_arr, group_codes, strict_exposures, extra
         )
     return pd.Series(vals, index=df.index, dtype=float)
 
@@ -218,6 +326,8 @@ def build_dk_label(
     mc_col: str = "circ_mv",
     quantile_norm: bool = False,
     strict_exposures: bool = False,
+    style_set: str = "base",
+    style_cols: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
     """DK_L 标签管线：中性化（+ 可选分位化）。
 
@@ -228,6 +338,7 @@ def build_dk_label(
         quantile_norm: 是否在中性化后再做截面分位化；研究端 IC 默认 False，
             训练拟合场景可置 True。
         strict_exposures: True 时暴露缺失直接失败，用于深评/准入可信度链路。
+        style_set / style_cols: 风格中性化口径（见 neutralize_label_cross_sectional）。
 
     Returns:
         处理后的标签 Series，索引与 df 一致。
@@ -235,6 +346,7 @@ def build_dk_label(
     neu = neutralize_label_cross_sectional(
         df, label_col, industry_col, mc_col,
         strict_exposures=strict_exposures,
+        style_set=style_set, style_cols=style_cols,
     )
     if quantile_norm:
         # 分位化基于中性化残差截面排名
@@ -261,17 +373,26 @@ def neutralize_series(
     industry: Optional[pd.Series] = None,
     mc: Optional[pd.Series] = None,
     strict_exposures: bool = False,
+    style_cols: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
-    """Series 截面行业 + 市值中性化（核心实现，扁平 df 版本亦复用此口径）。
+    """Series 截面行业 + 市值（+ 可选风格）中性化（核心实现，扁平 df 版本亦复用此口径）。
 
     Args:
         label: 标签 Series，可为 MultiIndex (instrument, datetime)。
         industry / mc: 与 label 对齐的行业、流通市值 Series；可为 None。
         strict_exposures: True 时暴露缺失返回空结果。
+        style_cols: 与 label 对齐的风格暴露 DataFrame（extended 口径），
+            须含 STYLE_EXPOSURE_COLS 六列；None 表示不启用风格剥离。
 
     Returns:
         中性化残差 Series，索引与输入一致。
     """
+    extra = None
+    if style_cols is not None:
+        miss = [c for c in STYLE_EXPOSURE_COLS if c not in style_cols.columns]
+        if miss:
+            raise ValueError(f"style_cols 缺风格列: {miss}")
+        extra = style_cols.loc[label.index, list(STYLE_EXPOSURE_COLS)]
     if strict_exposures:
         if industry is None or not industry.notna().any():
             raise ValueError("行业暴露缺失")
@@ -294,6 +415,7 @@ def neutralize_series(
             mc_arr,
             None,
             strict_exposures,
+            extra,
         )
         return pd.Series(vals, index=label.index, dtype=float)
 
@@ -305,6 +427,7 @@ def neutralize_series(
         mc_arr,
         group_codes,
         strict_exposures,
+        extra,
     )
     return pd.Series(vals, index=label.index, dtype=float)
 
@@ -319,25 +442,45 @@ def rank_series(label: pd.Series) -> pd.Series:
     )
 
 
-def _fetch_exposures(label: pd.Series) -> tuple[Optional[pd.Series], Optional[pd.Series]]:
-    """从 Qlib 拉取行业 + 流通市值暴露并对齐到 label 索引；失败返回 (None, None)。"""
+def _fetch_exposures(
+    label: pd.Series,
+    style_set: str = "base",
+) -> tuple[Optional[pd.Series], Optional[pd.Series], Optional[pd.DataFrame]]:
+    """从 Qlib 拉取行业 + 流通市值（extended 时另拉风格原料）并对齐到 label 索引。
+
+    出参: (industry, circ_mv, style_cols)；style_set="base" 时 style_cols 恒为 None。
+    拉取或计算失败时对应项返回 None，调用方退化或显式失败。
+    """
     try:
         from qlworks.processors.neutralize import _fetch_features_direct
 
+        fields = ["$sw_l1", "$circ_mv"]
+        if style_set == "extended":
+            fields += ["$close", "$turnover_rate", "$pe_ttm"]
         insts = label.index.get_level_values("instrument").unique().tolist()
         dts = label.index.get_level_values("datetime")
         start, end = str(dts.min())[:10], str(dts.max())[:10]
-        exp = _fetch_features_direct(insts, ["$sw_l1", "$circ_mv"], start, end, freq="day")
+        exp = _fetch_features_direct(insts, fields, start, end, freq="day")
         if exp is None or exp.empty:
-            return None, None
-        exp.columns = ["sw_l1", "circ_mv"][:len(exp.columns)]
+            return None, None, None
+        exp.columns = (["sw_l1", "circ_mv", "close", "turnover_rate", "pe_ttm"]
+                       [:len(exp.columns)])
         if label.index.names != exp.index.names:
             exp = exp.swaplevel()
         exp = exp.reindex(label.index)
-        return exp.get("sw_l1"), exp.get("circ_mv")
+        style_cols = None
+        if style_set == "extended":
+            flat = exp.reset_index()
+            flat["instrument"] = flat["instrument"].astype(str).str.lower()
+            flat["datetime"] = pd.to_datetime(flat["datetime"])
+            styles = compute_style_exposures(flat)
+            style_cols = styles.set_index(
+                [flat["instrument"].values, flat["datetime"].values]
+            ).reindex(label.index)
+        return exp.get("sw_l1"), exp.get("circ_mv"), style_cols
     except Exception as e:
         logger.warning(f"[label_pipeline] 暴露度拉取失败，退化截面去均值: {e}")
-        return None, None
+        return None, None, None
 
 
 def apply_dk_label_series(
@@ -347,6 +490,7 @@ def apply_dk_label_series(
     quantile_norm: bool = True,
     fetch_exposures: bool = False,
     strict_exposures: bool = False,
+    style_set: str = "base",
 ) -> pd.Series:
     """DK_L 标签管线（Series 版）：中性化（+ 可选分位化）。
 
@@ -356,18 +500,25 @@ def apply_dk_label_series(
         quantile_norm: 是否中性化后再截面分位化（粗筛/训练拟合置 True）。
         fetch_exposures: 暴露列缺失时是否自动从 Qlib 拉取行业/市值。
         strict_exposures: True 时暴露拉取失败或缺失直接抛异常。
+        style_set: "base" 或 "extended"；extended 需 fetch_exposures=True 自动拉取。
 
     Returns:
         处理后的标签 Series，索引与输入一致。
     """
-    if fetch_exposures and (industry is None or mc is None):
-        exp_ind, exp_mc = _fetch_exposures(series)
+    if style_set not in STYLE_SETS:
+        raise ValueError(f"未知 style_set: {style_set}")
+    style_cols = None
+    if fetch_exposures and (industry is None or mc is None or style_set == "extended"):
+        exp_ind, exp_mc, style_cols = _fetch_exposures(series, style_set)
         industry = industry if industry is not None else exp_ind
         mc = mc if mc is not None else exp_mc
     if strict_exposures and (industry is None or mc is None):
         raise RuntimeError("标签中性化暴露拉取失败")
+    if style_set == "extended" and style_cols is None:
+        raise RuntimeError("风格暴露拉取失败，extended 口径不可用")
     neu = neutralize_series(
-        series, industry, mc, strict_exposures=strict_exposures
+        series, industry, mc, strict_exposures=strict_exposures,
+        style_cols=style_cols,
     )
     if quantile_norm:
         neu = rank_series(neu)

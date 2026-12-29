@@ -94,6 +94,8 @@ HOMOGENEITY_WARN = 0.50      # 同组两两相关预警线
 OOS_T_MIN = 2.0              # OOS 显著性下限（|t_nw|）
 OOS_DECAY_MIN = 0.50         # OOS IC 相对入池时 IC 保留率下限
 OOS_START = "2023-01-01"
+# OOS 标签中性化口径：base=行业+市值（历史）；extended=追加动量/反转/beta 风格列
+STYLE_SET = "base"
 EXPOSURE_PANEL_START = "2010-01-01"
 # 暴露面板结束日由准入截止日派生（截止日前一天），保证面板严格早于 ADMISSION_CUTOFF_DATE，
 # 避免 cutoff 变更后仍沿用硬编码日期造成前视泄漏。
@@ -474,6 +476,7 @@ def run_oos_audit(groups: dict[int, list[dict]], assets: dict[str, dict],
         lab = load_label_frame(
             expr, lname, pool, Path(qlib_data_dir or QLIB_DATA_DIR),
             OOS_START, oos_end, horizon=int(h), cache_dir=LABEL_CACHE_DIR,
+            style_set=STYLE_SET,
         )
         labels[h] = lab
         print(f"[OOS] horizon={h} 标签 {'就绪' if lab is not None else '构建失败'} "
@@ -1112,6 +1115,8 @@ def main(argv=None) -> int:
                         help="审计股票池名（默认取 pipeline_config.INSTRUMENTS；参与暴露/OOS 缓存键）")
     parser.add_argument("--qlib-data-dir", default=str(QLIB_DATA_DIR),
                         help="Qlib 数据根目录（默认取 config.QLIB_DATA_DIR；参与缓存键）")
+    parser.add_argument("--style-set", default="base", choices=("base", "extended"),
+                        help="OOS 标签中性化口径：extended 追加动量/反转/beta 风格列")
     parser.add_argument(
         "--allow-catalog-fallback",
         action="store_true",
@@ -1120,6 +1125,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     pool = str(args.instruments or INSTRUMENTS)
     qdir = str(args.qlib_data_dir or QLIB_DATA_DIR)
+    global STYLE_SET
+    STYLE_SET = str(args.style_set or "base")
 
     t_all = time.monotonic()
     if args.close_review:

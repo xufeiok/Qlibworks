@@ -326,6 +326,7 @@ def _label_cache_path(
     neutralize: bool = True,
     apply_eligibility_filter: bool = True,
     apply_execution_filter: bool = True,
+    style_set: str = "base",
 ) -> Path:
     """构造准入标签缓存路径；键包含完整口径与数据源版本。"""
     payload = "|".join([
@@ -341,6 +342,7 @@ def _label_cache_path(
         "neutralize=1" if neutralize else "neutralize=0",
         "eligibility=1" if apply_eligibility_filter else "eligibility=0",
         "execution=1" if apply_execution_filter else "execution=0",
+        f"style={style_set}",
     ])
     digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
     root = Path(cache_dir) if cache_dir is not None else _default_label_cache_dir()
@@ -370,20 +372,22 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
                      horizon: int = 5, cache_dir: Optional[Path] = None,
                      neutralize: bool = True,
                      apply_eligibility_filter: bool = True,
-                     apply_execution_filter: bool = True) -> Optional[pd.Series]:
+                     apply_execution_filter: bool = True,
+                     style_set: str = "base") -> Optional[pd.Series]:
     """准入窗口标签（DK_L 中性化 + 可交易过滤）。qlib.init 幂等。
 
     入参:
         apply_eligibility_filter: 是否把文件级 ST/IPO/退市资格写入标签 NaN。
         apply_execution_filter: 是否执行 T+1 跳空/一字板/期末停牌等未来执行过滤。
             生产 forward_returns 必须传 False，把未来执行约束留给 T+1 交易层。
+        style_set: "base"（行业+市值，历史口径）或 "extended"（追加 6 列风格暴露）。
     边界:
         默认两个过滤均开启以兼容 IC 标签；原始收益调用方可同时关闭两者，
         仅保留原始 forward return 与股票池范围。
     异常:
         读取或过滤失败返回 None，由调用方 fail-closed。
     注意:
-        中性化与过滤开关均进入缓存键，禁止复用不同口径的缓存。
+        中性化与过滤开关、style_set 均进入缓存键，禁止复用不同口径的缓存。
     """
     try:
         ins_file = qlib_data_dir / "instruments" / f"{instruments}.txt"
@@ -412,6 +416,7 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
             neutralize=neutralize,
             apply_eligibility_filter=apply_eligibility_filter,
             apply_execution_filter=apply_execution_filter,
+            style_set=style_set,
         )
         if cache_path.exists():
             try:
@@ -457,12 +462,17 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         _QCLIB_CONFIG.dataloader_workers = 1
 
         # 标签列置首：filter_untradeable_labels 仅按 columns[0] 置不可交易样本为 NaN
-        raw = D.features(insts, [label_expr, "$sw_l1", "$circ_mv"], start, end)
+        style_fields = ["$close", "$turnover_rate", "$pe_ttm"] \
+            if (neutralize and style_set == "extended") else []
+        raw = D.features(
+            insts, [label_expr, "$sw_l1", "$circ_mv", *style_fields], start, end
+        )
         if raw is None or raw.empty:
             return None
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.droplevel(1)
-        col_names = [label_name, "sw_l1", "circ_mv"][:len(raw.columns)]
+        col_names = [label_name, "sw_l1", "circ_mv",
+                     "close", "turnover_rate", "pe_ttm"][:len(raw.columns)]
         raw.columns = col_names
         if apply_execution_filter:
             raw = filter_untradeable_labels(
@@ -493,12 +503,19 @@ def load_label_frame(label_expr: str, label_name: str, instruments: str,
         flat["instrument"] = flat["instrument"].str.lower()
         flat["datetime"] = pd.to_datetime(flat["datetime"])
 
-        # 标签 DK_L 中性化（行业+市值）；失败按缺失处理，不退回原始标签。
+        # 标签 DK_L 中性化（行业+市值[+风格]）；失败按缺失处理，不退回原始标签。
         if neutralize:
             try:
+                style_cols = None
+                if style_set == "extended":
+                    from .label_pipeline import compute_style_exposures, STYLE_EXPOSURE_COLS
+
+                    styles = compute_style_exposures(flat)
+                    style_cols = styles[list(STYLE_EXPOSURE_COLS)]
                 neu = build_dk_label(
                     flat, label_name, "sw_l1", "circ_mv",
                     quantile_norm=False, strict_exposures=True,
+                    style_set=style_set, style_cols=style_cols,
                 )
                 if neu.notna().sum() < 30:
                     logger.error("[factor_stats] 准入标签中性化样本不足，返回 None")
