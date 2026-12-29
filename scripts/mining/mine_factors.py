@@ -99,8 +99,14 @@ _FAMILY_FLOOR = {
 }
 
 
+# 标签周期覆盖：None=按家族默认（FAMILY_DEFAULT_HORIZON）；设为 5/10/20 等则全家族统一
+_HORIZON_OVERRIDE: Optional[int] = None
+
+
 def _horizon_for_family(family: str) -> int:
-    """家族 → 评估标签周期。"""
+    """家族 → 评估标签周期；--label-horizon 覆盖时全家族统一用该周期。"""
+    if _HORIZON_OVERRIDE is not None:
+        return int(_HORIZON_OVERRIDE)
     return int(FAMILY_DEFAULT_HORIZON.get(family, FAST_LABEL_HORIZON))
 
 
@@ -1300,6 +1306,8 @@ def _load_warehouse_expression_fps(
 def main() -> None:
     ap = argparse.ArgumentParser(description="因子自动挖掘（生成 + 快筛 + 落地）")
     ap.add_argument("--budget", type=int, default=300, help="本批试次预算")
+    ap.add_argument("--label-horizon", type=int, default=None,
+                    help="覆盖家族默认标签周期（如 20）；不传则按 FAMILY_DEFAULT_HORIZON")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--panel-seed", type=int, default=7,
                     help="股票抽样/面板缓存的种子（与生成种子分开：固定它才能跨批次复用同一面板）")
@@ -1421,6 +1429,12 @@ def main() -> None:
     ap.add_argument("--no-bridge", action="store_true", help="只记账本，不写 YAML/名单")
     ap.add_argument("--force-rebuild", action="store_true", help="忽略面板缓存")
     args = ap.parse_args()
+    if args.label_horizon is not None:
+        if int(args.label_horizon) <= 0:
+            raise SystemExit("--label-horizon 必须为正整数")
+        global _HORIZON_OVERRIDE
+        _HORIZON_OVERRIDE = int(args.label_horizon)
+        print(f"[周期覆盖] 全家族统一标签周期 = {args.label_horizon}")
 
     t_start = time.time()
     ledger = Ledger()
