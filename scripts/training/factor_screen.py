@@ -1927,6 +1927,7 @@ def _run_deep_eval_mode(args, cfg):
                 instruments_dir=QLIB_DATA_DIR / "instruments",
                 log=log,
             ))
+            _sync_eval_failures()
         _order = {f["name"]: i for i, f in enumerate(factors)}
         results.sort(key=lambda r: _order.get(r.get("name"), 10**9))
         print(f"[深评] 完成（{time.monotonic() - _tm:.1f}s）")
@@ -2664,6 +2665,37 @@ def _archive_admitted(rec, name: str) -> None:
         )
     except Exception as exc:
         print(f"  [入池存档] {name} 失败（{exc}），候选池写入不受影响")
+
+
+def _sync_eval_failures() -> None:
+    """深评计算失败的挖掘因子 → 账本 reject（eval_error 记原因）。
+
+    功能：消费 deep_eval.EVAL_FAILURES，把无法计算的 to_warehouse 试次判 reject，
+    避免 promote 循环对同一条不可计算因子无限重评。
+    边界：仅处理 M_ 前缀挖掘因子；name 映射不到指纹的跳过；异常只打印不阻断。
+    """
+    try:
+        from qlworks.evaluation import deep_eval as _de
+        if not _de.EVAL_FAILURES:
+            return
+        from qlworks.mining.ledger import Ledger
+        from qlworks.mining.bridge import name_for
+        led = Ledger()
+        rows = led.conn.execute("SELECT fingerprint FROM trials").fetchall()
+        fp_of = {name_for(r[0]): r[0] for r in rows}
+        n = 0
+        for item in _de.EVAL_FAILURES:
+            fp = fp_of.get(item.get("name"))
+            if not fp:
+                continue
+            led.mark_verdict(fp, "reject", eval_error=f"深评计算失败: {item.get('error', '')[:500]}")
+            n += 1
+        led.flush()
+        led.close()
+        print(f"  [账本回写] 深评计算失败 → reject: {n} 条")
+        _de.EVAL_FAILURES.clear()
+    except Exception as exc:  # 回写失败不影响评测主流程
+        print(f"  [账本回写] 深评失败同步跳过（{exc}）")
 
 
 def _sync_mining_ledger(results, stage: str) -> None:

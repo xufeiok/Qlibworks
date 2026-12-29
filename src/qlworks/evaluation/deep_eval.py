@@ -25,6 +25,10 @@ import pandas as pd
 
 logger = logging.getLogger("deep_eval")
 
+# 深评计算失败清单：{"name","expr","error"}。由 evaluate_factor_list 的异常分支收集，
+# factor_screen 在每轮深评结束后消费并回写账本 reject，防止计算失败的 to_warehouse 死循环重评。
+EVAL_FAILURES: list[dict] = []
+
 _DEEP_CACHE_VERSION = "deep_eval_cache_v2"
 
 
@@ -1024,6 +1028,9 @@ def evaluate_factor_list(
             print(f"  [X] {name} 失败: {e}")
             import traceback
             traceback.print_exc()
+            # 记录失败供 factor_screen 回写账本 reject（expr 取不到时留空）：
+            # 否则计算失败的 to_warehouse 永远留在队列里被反复重评。
+            EVAL_FAILURES.append({"name": name, "expr": "", "error": str(e)})
 
     _ts = summarize_timings(results)
     if _ts["n"]:
