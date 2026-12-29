@@ -3,10 +3,10 @@
     "set_version": "mining_admitted_h20",
     "horizon": "h20",
     "count": 5,
-    "updated_at": "2026-12-28T11:44:16",
+    "updated_at": "2026-12-29T21:25:22",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
-    "audit_registry_updated_at": "2026-12-28T11:44:16",
+    "audit_registry_updated_at": "2026-12-29T21:25:22",
     "audit_registry_oos_end": "2026-12-11",
     "audit_skipped": [],
     "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
@@ -33,19 +33,19 @@
         "pre_cutoff_gate_pass": true,
         "price_ok": true,
         "price_r2": 0.03127339893375278,
-        "resid_keep": 0.6598385292407862,
+        "resid_keep": 0.6598385292407876,
         "orthogonality_ok": true,
         "indmv_keep": 1.0189717481953855,
         "homogeneity_level": "ok",
         "max_abs_corr": 0.3355,
         "oos_status": "通过",
-        "oos_ic": 0.054106,
-        "oos_icir_nw": 2.7927,
-        "oos_t_nw": 5.379,
-        "oos_decay": 1.5519,
+        "oos_ic": 0.054896,
+        "oos_icir_nw": 3.4115,
+        "oos_t_nw": 6.571,
+        "oos_decay": 1.5746,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -69,19 +69,19 @@
         "pre_cutoff_gate_pass": true,
         "price_ok": true,
         "price_r2": 0.028346064937375934,
-        "resid_keep": 0.8812818602102117,
+        "resid_keep": 0.8812818602102124,
         "orthogonality_ok": true,
         "indmv_keep": 1.2232817494166137,
         "homogeneity_level": "ok",
         "max_abs_corr": 0.3584,
         "oos_status": "通过",
-        "oos_ic": 0.07493,
-        "oos_icir_nw": 3.3776,
-        "oos_t_nw": 6.506,
-        "oos_decay": 1.2586,
+        "oos_ic": 0.073414,
+        "oos_icir_nw": 4.6405,
+        "oos_t_nw": 8.939,
+        "oos_decay": 1.2331,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -105,19 +105,19 @@
         "pre_cutoff_gate_pass": true,
         "price_ok": true,
         "price_r2": 0.004338634239271488,
-        "resid_keep": 0.9680951014092505,
+        "resid_keep": 0.9680951014092506,
         "orthogonality_ok": true,
         "indmv_keep": 0.8625210294695387,
         "homogeneity_level": "ok",
         "max_abs_corr": 0.1328,
         "oos_status": "通过",
-        "oos_ic": -0.03801,
-        "oos_icir_nw": -1.8943,
-        "oos_t_nw": -3.649,
-        "oos_decay": 0.834,
+        "oos_ic": -0.029531,
+        "oos_icir_nw": -1.8195,
+        "oos_t_nw": -3.505,
+        "oos_decay": 0.648,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -141,19 +141,19 @@
         "pre_cutoff_gate_pass": true,
         "price_ok": true,
         "price_r2": 0.008679308111174615,
-        "resid_keep": 0.8231709024840664,
+        "resid_keep": 0.8231709024840672,
         "orthogonality_ok": true,
         "indmv_keep": 0.7616471906329493,
         "homogeneity_level": "ok",
         "max_abs_corr": 0.3355,
         "oos_status": "通过",
-        "oos_ic": 0.068471,
-        "oos_icir_nw": 2.3811,
-        "oos_t_nw": 4.587,
-        "oos_decay": 1.675,
+        "oos_ic": 0.0699,
+        "oos_icir_nw": 3.0902,
+        "oos_t_nw": 5.952,
+        "oos_decay": 1.7099,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -177,19 +177,19 @@
         "pre_cutoff_gate_pass": true,
         "price_ok": true,
         "price_r2": 0.05448649972589852,
-        "resid_keep": 1.3262344199320553,
+        "resid_keep": 1.3262344199320537,
         "orthogonality_ok": true,
         "indmv_keep": 0.7074110974292604,
         "homogeneity_level": "ok",
         "max_abs_corr": 0.3584,
         "oos_status": "通过",
-        "oos_ic": 0.07262,
-        "oos_icir_nw": 3.4358,
-        "oos_t_nw": 6.618,
-        "oos_decay": 1.2731,
+        "oos_ic": 0.070546,
+        "oos_icir_nw": 4.4067,
+        "oos_t_nw": 8.488,
+        "oos_decay": 1.2367,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     }
   ]

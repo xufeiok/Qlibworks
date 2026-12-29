@@ -3,10 +3,10 @@
     "set_version": "mining_admitted_h5",
     "horizon": "h5",
     "count": 8,
-    "updated_at": "2026-12-28T11:44:16",
+    "updated_at": "2026-12-29T21:25:22",
     "source": "factor_data/mining/trials.db -> factor_assets[status='admitted']",
     "audited_only": true,
-    "audit_registry_updated_at": "2026-12-28T11:44:16",
+    "audit_registry_updated_at": "2026-12-29T21:25:22",
     "audit_registry_oos_end": "2026-12-11",
     "audit_skipped": [],
     "note": "仅包含对应周期已入 Alpha 候选池（admitted）且通过 2023 前自动审计的因子；2023+ OOS 结果仅作监测字段（audit.oos_status），不参与过滤；自动生成/更新"
@@ -39,15 +39,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.5418,
         "oos_status": "通过",
-        "oos_ic": -0.076686,
-        "oos_icir_nw": -5.6252,
-        "oos_t_nw": -10.876,
-        "oos_decay": 1.3499,
+        "oos_ic": -0.074364,
+        "oos_icir_nw": -8.4236,
+        "oos_t_nw": -16.286,
+        "oos_decay": 1.309,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.542)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -77,13 +77,13 @@
         "homogeneity_level": "ok",
         "max_abs_corr": 0.4349,
         "oos_status": "通过",
-        "oos_ic": -0.044421,
-        "oos_icir_nw": -5.6618,
-        "oos_t_nw": -10.947,
-        "oos_decay": 1.0411,
+        "oos_ic": -0.032893,
+        "oos_icir_nw": -8.1441,
+        "oos_t_nw": -15.746,
+        "oos_decay": 0.7709,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -113,15 +113,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.6576,
         "oos_status": "通过",
-        "oos_ic": -0.084107,
-        "oos_icir_nw": -5.847,
-        "oos_t_nw": -11.305,
-        "oos_decay": 1.4137,
+        "oos_ic": -0.081263,
+        "oos_icir_nw": -8.2559,
+        "oos_t_nw": -15.962,
+        "oos_decay": 1.3659,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -151,15 +151,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.5184,
         "oos_status": "通过",
-        "oos_ic": -0.048053,
-        "oos_icir_nw": -4.4446,
-        "oos_t_nw": -8.593,
-        "oos_decay": 0.7606,
+        "oos_ic": -0.04317,
+        "oos_icir_nw": -4.9863,
+        "oos_t_nw": -9.641,
+        "oos_decay": 0.6833,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.518)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -189,15 +189,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.5147,
         "oos_status": "通过",
-        "oos_ic": 0.074828,
-        "oos_icir_nw": 4.6867,
-        "oos_t_nw": 9.061,
-        "oos_decay": 1.3963,
+        "oos_ic": 0.07684,
+        "oos_icir_nw": 7.349,
+        "oos_t_nw": 14.209,
+        "oos_decay": 1.4339,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.515)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -227,13 +227,13 @@
         "homogeneity_level": "ok",
         "max_abs_corr": 0.4349,
         "oos_status": "通过",
-        "oos_ic": -0.049769,
-        "oos_icir_nw": -4.8588,
-        "oos_t_nw": -9.394,
-        "oos_decay": 1.0285,
+        "oos_ic": -0.044401,
+        "oos_icir_nw": -4.6376,
+        "oos_t_nw": -8.966,
+        "oos_decay": 0.9176,
         "red_flags": [],
         "warn_flags": [],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -263,15 +263,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.6576,
         "oos_status": "通过",
-        "oos_ic": -0.053392,
-        "oos_icir_nw": -4.1496,
-        "oos_t_nw": -8.023,
-        "oos_decay": 1.6775,
+        "oos_ic": -0.055919,
+        "oos_icir_nw": -6.2467,
+        "oos_t_nw": -12.077,
+        "oos_decay": 1.7569,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.658)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     },
     {
@@ -301,15 +301,15 @@
         "homogeneity_level": "warn",
         "max_abs_corr": 0.5793,
         "oos_status": "通过",
-        "oos_ic": 0.037033,
-        "oos_icir_nw": 5.552,
-        "oos_t_nw": 10.734,
-        "oos_decay": 0.9822,
+        "oos_ic": 0.035908,
+        "oos_icir_nw": 6.7144,
+        "oos_t_nw": 12.982,
+        "oos_decay": 0.9523,
         "red_flags": [],
         "warn_flags": [
           "同组相关偏高(最大|corr|=0.579)"
         ],
-        "audited_at": "2026-12-28T11:44:16"
+        "audited_at": "2026-12-29T21:25:22"
       }
     }
   ]
