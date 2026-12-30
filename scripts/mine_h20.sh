@@ -12,8 +12,8 @@ export PYTHONUTF8=1
 PY=E:/Conda_env/Qlib_env/python.exe
 
 count_pending() {
-  "$PY" - "$1" <<'SQL'
-import sqlite3, sys
+  "$PY" - <<'SQL'
+import sqlite3
 db = sqlite3.connect("file:factor_data/mining/trials.db?mode=ro", uri=True)
 print(db.execute("SELECT COUNT(*) FROM trials WHERE verdict='to_warehouse'").fetchone()[0])
 SQL
@@ -21,6 +21,7 @@ SQL
 
 drain() {
   local tag="$1"
+  mkdir -p "factor_data/mining/_runs/$(date +%Y%m%d)"
   for i in $(seq 1 20); do
     n=$(count_pending)
     echo "[$tag] 深评轮 $i：to_warehouse=$n"
